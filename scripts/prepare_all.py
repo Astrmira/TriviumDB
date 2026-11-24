@@ -24,10 +24,12 @@ QuIVer 数据集统一准备脚本。
 """
 
 import sys
-import os
+import json
 import time
 import numpy as np
 from pathlib import Path
+
+from ann_dataset import atomic_output, exact_groundtruth, sha256, unit_rows, verified_files
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -84,6 +86,7 @@ DATASETS = {
         "source": "hf_bin",
         "hf_id": "YoKONCy/Cohere-1M-wikipedia-768d",
         "prefix": "cohere",
+        "dim": 768,
         "desc": "Cohere Wikipedia embed-english-v2.0 (768-d)",
     },
     "bge_m3": {
@@ -141,49 +144,78 @@ DATASETS = {
 
 def l2_normalize(vecs):
     """L2 归一化到单位球面"""
-    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-    return vecs / np.maximum(norms, 1e-12)
+    result = np.empty(vecs.shape, dtype="<f4")
+    batch = max(1, (64 << 20) // (8 * vecs.shape[1]))
+    for start in range(0, len(vecs), batch):
+        result[start:start + batch] = unit_rows(vecs[start:start + batch])
+    return result
 
 
 def compute_groundtruth(train, test, top_k=TOP_K):
-    """基于 cosine 计算 ground truth（分块矩阵乘法避免 OOM）"""
-    from tqdm import tqdm
-
-    print(f"  计算 ground truth (top-{top_k})...")
-    train_n = l2_normalize(train)
-    test_n = l2_normalize(test)
-    n_test = len(test)
-    gt = np.zeros((n_test, top_k), dtype=np.int32)
-    batch_size = 100
-
-    for start in tqdm(range(0, n_test, batch_size), desc="  GT 计算"):
-        end = min(start + batch_size, n_test)
-        sims = test_n[start:end] @ train_n.T
-        if top_k < sims.shape[1]:
-            indices = np.argpartition(-sims, top_k, axis=1)[:, :top_k]
-            for i in range(end - start):
-                order = np.argsort(-sims[i, indices[i]])
-                indices[i] = indices[i, order]
-        else:
-            indices = np.argsort(-sims, axis=1)[:, :top_k]
-        gt[start:end] = indices.astype(np.int32)
-
-    return gt
+    return exact_groundtruth(train, test, top_k)
 
 
 def save_binary(path, data, dtype_str):
     """保存 raw binary 文件"""
-    data.tofile(str(path))
+    with atomic_output(path) as output:
+        data.tofile(output)
     mb = path.stat().st_size / 1024 / 1024
     print(f"  [OK] {path.name}: shape={data.shape}, {mb:.1f} MB")
 
 
-def check_exists(prefix):
-    """检查三文件是否都已存在"""
-    train = ROOT / f"{prefix}_train.f32"
-    test = ROOT / f"{prefix}_test.f32"
-    gt = ROOT / f"{prefix}_groundtruth.i32"
-    return train.exists() and test.exists() and gt.exists()
+def dataset_files(prefix):
+    return {key: ROOT / f"{prefix}_{key}.{suffix}" for key, suffix in
+            (("train", "f32"), ("test", "f32"), ("groundtruth", "i32"))}
+
+
+def dataset_sizes(train, test, dim, k):
+    return {"train": train * dim * 4, "test": test * dim * 4, "groundtruth": test * k * 4}
+
+
+def check_exists(cfg):
+    prefix = cfg["prefix"]
+    path = ROOT / f"{prefix}_manifest.json"
+    if not path.is_file():
+        return False
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(manifest, dict) or manifest.get("preparation") != cfg
+                or manifest.get("dim") != cfg["dim"]):
+            return False
+        train, test, k = manifest["n_train"], manifest["n_test"], manifest["groundtruth_k"]
+        if (any(type(n) is not int for n in (train, test, k)) or not TOP_K <= k <= train
+                or test < 1 or (cfg["source"] != "hf_bin" and k != TOP_K)):
+            return False
+        if cfg["source"] == "hdf5":
+            source = ROOT / cfg["hdf5"]
+            if source.is_file() and manifest.get("source_sha256") != sha256(source):
+                return False
+        return verified_files(manifest, dataset_files(prefix), dataset_sizes(train, test, cfg["dim"], k))
+    except (ValueError, KeyError):
+        return False
+
+
+def publish_manifest(cfg):
+    prefix, dim = cfg["prefix"], cfg["dim"]
+    paths = dataset_files(prefix)
+    train, extra_train = divmod(paths["train"].stat().st_size, dim * 4)
+    test, extra_test = divmod(paths["test"].stat().st_size, dim * 4)
+    if extra_train or extra_test or train < TOP_K or test < 1:
+        raise ValueError("数据集文件尺寸不一致 (Inconsistent dataset file sizes)")
+    k, extra = divmod(paths["groundtruth"].stat().st_size, test * 4)
+    if extra or not TOP_K <= k <= train or (cfg["source"] != "hf_bin" and k != TOP_K):
+        raise ValueError("参考答案矩阵尺寸不一致 (Inconsistent ground truth shape)")
+    gt = np.memmap(paths["groundtruth"], dtype="<i4", mode="r", shape=(test, k))
+    if gt.min() < 0 or gt.max() >= train:
+        raise ValueError("参考答案包含越界 ID (Ground truth ID out of range)")
+    manifest = {"schema_version": 1, "prefix": prefix, "preparation": cfg, "metric": "cosine",
+                "n_train": train, "n_test": test, "dim": dim, "groundtruth_k": k,
+                "files": {key: {"name": file.name, "sha256": sha256(file)} for key, file in paths.items()}}
+    path = ROOT / f"{prefix}_manifest.json"
+    if cfg["source"] == "hdf5":
+        manifest["source_sha256"] = sha256(ROOT / cfg["hdf5"])
+    with atomic_output(path) as output:
+        output.write((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
 
 def save_dataset(prefix, train, test, gt):
@@ -192,9 +224,12 @@ def save_dataset(prefix, train, test, gt):
     test_path = ROOT / f"{prefix}_test.f32"
     gt_path = ROOT / f"{prefix}_groundtruth.i32"
 
-    save_binary(train_path, train.astype(np.float32), "f32")
-    save_binary(test_path, test.astype(np.float32), "f32")
-    save_binary(gt_path, gt.astype(np.int32), "i32")
+    if (train.ndim != 2 or test.ndim != 2 or train.shape[1] != test.shape[1]
+            or gt.shape != (len(test), TOP_K)):
+        raise ValueError("数据集数组形状无效 (Invalid dataset array shapes)")
+    save_binary(train_path, train.astype("<f4", copy=False), "f32")
+    save_binary(test_path, test.astype("<f4", copy=False), "f32")
+    save_binary(gt_path, gt.astype("<i4", copy=False), "i32")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -207,15 +242,15 @@ def process_hdf5(cfg):
 
     hdf5_path = ROOT / cfg["hdf5"]
     if not hdf5_path.exists():
-        print(f"  [错误] HDF5 文件不存在: {hdf5_path.name}")
-        print(f"         请从 http://ann-benchmarks.com/ 下载后放到项目根目录")
-        return
+        raise FileNotFoundError(f"HDF5 输入缺失 (Missing HDF5 input): {hdf5_path}")
 
     with h5py.File(str(hdf5_path), "r") as f:
         train = np.array(f["train"], dtype=np.float32)
         test = np.array(f["test"], dtype=np.float32)
         neighbors = np.array(f["neighbors"], dtype=np.int32)
 
+    if train.ndim != 2 or train.shape[1] != cfg["dim"]:
+        raise ValueError("源数据维度不符 (Source vector dimension mismatch)")
     print(f"  训练集: {train.shape}, 测试集: {test.shape}")
 
     # 所有数据集都做 L2 归一化（QuIVer 统一使用 cosine）
@@ -323,7 +358,8 @@ def process_hf_bin(cfg):
             repo_type="dataset"
         )
         # 将缓存文件拷贝到目标位置
-        shutil.copy(downloaded_path, local_path)
+        with open(downloaded_path, "rb") as source, atomic_output(local_path) as output:
+            shutil.copyfileobj(source, output, length=8 << 20)
         mb = local_path.stat().st_size / 1024 / 1024
         print(f"  [OK] {repo_file} ({mb:.1f} MB)")
 
@@ -348,7 +384,7 @@ def process_one(name, cfg):
     print(f"  源: {cfg['source']} | 前缀: {prefix}")
     print(f"{'=' * 70}")
 
-    if check_exists(prefix):
+    if check_exists(cfg):
         # 打印已有文件大小
         train_mb = (ROOT / f"{prefix}_train.f32").stat().st_size / 1024 / 1024
         print(f"  [跳过] 三文件已存在 (train: {train_mb:.0f} MB)")
@@ -361,6 +397,7 @@ def process_one(name, cfg):
 
     t0 = time.time()
     processor(cfg)
+    publish_manifest(cfg)
     print(f"  [完成] 耗时 {time.time() - t0:.1f}s")
     return True
 
@@ -372,8 +409,9 @@ def main():
     if "--list" in args or "-l" in args:
         print("可用数据集:")
         for name, cfg in DATASETS.items():
-            exists = "✓" if check_exists(cfg["prefix"]) else " "
-            print(f"  [{exists}] {name:<14} {cfg['desc']}")
+            manifest = ROOT / f"{cfg['prefix']}_manifest.json"
+            status = "有清单" if manifest.is_file() else "待准备"
+            print(f"  [{status}] {name:<14} {cfg['desc']}")
         return
 
     if "--help" in args or "-h" in args:

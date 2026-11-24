@@ -16,6 +16,64 @@ fn number(value: &TqlValue<f32>) -> u64 {
 }
 
 #[test]
+fn 字段拼写在修改过滤和返回中保持一致() {
+    let root = TestDir::new("rank_field_case");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(
+        1,
+        &[1., 0.],
+        json!({"Rank":7,"rank":3,"RANK":9,"Matches":5,"matches":1}),
+    )
+    .unwrap();
+    assert_eq!(
+        db.tql_mut("MATCH (n {id:1}) SET n.Rank == 33")
+            .unwrap()
+            .affected,
+        1
+    );
+    assert_eq!(
+        db.get_payload(1).unwrap().unwrap(),
+        json!({"Rank":33,"rank":3,"RANK":9,"Matches":5,"matches":1})
+    );
+    let rows = db
+        .tql("FIND {RANK:9} WHERE _.Rank == 33 RETURN _.Rank AS a, _.rank AS b, _.RANK AS c")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(["a", "b", "c"].map(|k| number(&rows[0][k])), [33, 3, 9]);
+    let rows = db
+        .tql("MATCH (n) WHERE (n) mAtChEs {Matches:5} RETURN n.Matches AS x, n.matches AS y")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(["x", "y"].map(|k| number(&rows[0][k])), [5, 1]);
+}
+
+#[test]
+fn 计算出的节点别名保留所选绑定的排序指标() {
+    let root = TestDir::new("computed_metric");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    for (id, v) in [
+        (1, [1., 0.]),
+        (2, [0., 1.]),
+        (3, [0.6, 0.8]),
+        (4, [-1., 0.]),
+    ] {
+        db.insert_with_id(id, &v, json!({})).unwrap();
+    }
+    for suffix in [
+        "RETURN _.id AS i, COALESCE(null,_,_) AS v ORDER BY similarity(v) ASC",
+        "WITH COALESCE(null,_,_) AS v RETURN v.id AS i ORDER BY similarity(v) ASC",
+    ] {
+        let rows = db
+            .tql(&format!("SEARCH VECTOR [1,0] TOP 4 {suffix} LIMIT 2"))
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| number(&r["i"])).collect::<Vec<_>>(),
+            [4, 2]
+        );
+    }
+}
+
+#[test]
 fn 去重代表行与分页独立于索引访问顺序() {
     let root = TestDir::new("distinct-representative");
     let path = root.file("data.tdb");

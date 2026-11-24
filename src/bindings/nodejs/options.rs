@@ -10,6 +10,7 @@ use napi::{Env, JsUnknown};
 pub(super) fn parse_reachability_options(
     env: Env,
     options: Option<JsUnknown>,
+    exhaustion_policy: crate::graph::budget::BudgetExhaustionPolicy,
 ) -> napi::Result<crate::graph::reachability::ReachabilityConfig> {
     let object = match options {
         Some(value) => argument_object(env, value, "options", None)?,
@@ -62,7 +63,7 @@ pub(super) fn parse_reachability_options(
             "maxFrontierSize",
             false,
         )?,
-        exhaustion_policy: crate::graph::budget::BudgetExhaustionPolicy::Partial,
+        exhaustion_policy,
     })
 }
 

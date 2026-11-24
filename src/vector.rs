@@ -46,7 +46,6 @@ fn finish_cosine(dot: f32, norm_a: f32, norm_b: f32, a: &[f32], b: &[f32]) -> f3
 }
 
 // f64 覆盖全部有限 f32 分量的乘积与可寻址切片累加范围，异常幅值回退不改变原始向量。
-#[cold]
 fn cosine_similarity_wide(a: &[f32], b: &[f32]) -> f32 {
     cosine_components(a.iter().copied().zip(b.iter().copied()))
 }
@@ -542,7 +541,8 @@ pub(crate) fn cosine_similarity_f32_384_with_query_norm(
 impl VectorType for f32 {
     #[inline]
     fn similarity(a: &[f32], b: &[f32]) -> f32 {
-        cosine_similarity_f32(a, b)
+        // 精确排序和阈值共享一次 f32 舍入；ANN 导航继续使用专用快速评分。
+        cosine_similarity_wide(a, b)
     }
 
     #[inline]

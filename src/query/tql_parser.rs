@@ -180,7 +180,7 @@ impl TqlParser {
 
     fn expect(&mut self, expected: &TqlToken) -> Result<(), String> {
         let tok = self.advance();
-        if &tok == expected {
+        if Self::token_matches(&tok, expected) {
             Ok(())
         } else {
             Err(self.error_previous(format!("Expected {:?}, got {:?}", expected, tok)))
@@ -203,7 +203,15 @@ impl TqlParser {
     }
 
     fn at(&self, expected: &TqlToken) -> bool {
-        self.peek() == expected
+        Self::token_matches(self.peek(), expected)
+    }
+
+    fn token_matches(token: &TqlToken, expected: &TqlToken) -> bool {
+        match (token, expected) {
+            (TqlToken::Ident(s), TqlToken::Rank) => s.eq_ignore_ascii_case("rank"),
+            (TqlToken::Ident(s), TqlToken::Matches) => s.eq_ignore_ascii_case("matches"),
+            _ => token == expected,
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1516,7 +1524,10 @@ impl TqlParser {
                     self.finish_source("filter", filter_mark);
                 }
 
-                TqlToken::Ident(_) | TqlToken::StringLit(_) | TqlToken::Rank => {
+                TqlToken::Ident(_)
+                | TqlToken::StringLit(_)
+                | TqlToken::Rank
+                | TqlToken::Matches => {
                     let field = self.parse_field_name()?;
                     self.expect(&TqlToken::Colon)?;
 
@@ -1751,9 +1762,11 @@ impl TqlParser {
                                     | TqlToken::Gt
                                     | TqlToken::Gte
                                     | TqlToken::Is
-                                    | TqlToken::Matches
                             )
-                        );
+                        ) || self
+                            .tokens
+                            .get(i + 1)
+                            .is_some_and(|t| Self::token_matches(t, &TqlToken::Matches));
                     }
                 }
                 _ => {}
@@ -2116,18 +2129,11 @@ impl TqlParser {
                 self.expect(&TqlToken::RParen)?;
                 Ok(TqlExpr::Coalesce(values))
             }
-            TqlToken::Ident(_) | TqlToken::Rank => {
+            TqlToken::Ident(_) | TqlToken::Rank | TqlToken::Matches => {
                 let ident = self.parse_ident()?;
                 if self.at(&TqlToken::Dot) {
                     self.advance();
-                    let field = if self.at(&TqlToken::Matches) {
-                        let mark = self.source_mark();
-                        self.advance();
-                        self.finish_source("identifier", mark);
-                        "matches".to_owned()
-                    } else {
-                        self.parse_ident()?
-                    };
+                    let field = self.parse_ident()?;
                     Ok(TqlExpr::Property { var: ident, field })
                 } else {
                     Ok(TqlExpr::Variable(ident))
@@ -2189,7 +2195,8 @@ impl TqlParser {
     fn parse_ident_source_inner(&mut self) -> Result<String, String> {
         match self.advance() {
             TqlToken::Ident(s) => Ok(s),
-            TqlToken::Rank => Ok("rank".into()),
+            TqlToken::Rank => Ok("RANK".into()),
+            TqlToken::Matches => Ok("MATCHES".into()),
             other => Err(self.error_previous(format!("Expected identifier, got {:?}", other))),
         }
     }
@@ -2218,7 +2225,8 @@ impl TqlParser {
         match self.advance() {
             TqlToken::Ident(s) => Ok(s),
             TqlToken::StringLit(s) => Ok(s),
-            TqlToken::Rank => Ok("rank".into()),
+            TqlToken::Rank => Ok("RANK".into()),
+            TqlToken::Matches => Ok("MATCHES".into()),
             other => Err(self.error_previous(format!("Expected field name, got {:?}", other))),
         }
     }

@@ -514,6 +514,15 @@ fn order_value<T: VectorType>(
                 match &item.kind {
                     ReturnExprKind::Var(source)
                     | ReturnExprKind::Scalar(TqlExpr::Variable(source)) => var.clone_from(source),
+                    ReturnExprKind::Scalar(expr) => {
+                        let Input::Pipeline(row) = &inputs[index] else {
+                            return Ok(RuntimeValue::Null);
+                        };
+                        let (_, Some(source)) = projected_value(expr, row, scope.mt) else {
+                            return Ok(RuntimeValue::Null);
+                        };
+                        *var = source.to_owned();
+                    }
                     _ => return Ok(RuntimeValue::Null),
                 }
             }

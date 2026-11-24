@@ -3914,7 +3914,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     /// - `MATCH (a) WHERE a.name == "Alice" DETACH DELETE a` — 删除节点及其边
     /// - `MATCH (a), (b) WHERE ... CREATE (a)-[:knows]->(b)` — 创建边
     ///
-    /// 也兼容读查询（自动降级为 tql()），返回 affected=0。
+    /// 读查询使用 `tql()`。向本入口传入读查询返回 `TDB_API_MIGRATION_REQUIRED`。
     ///
     /// ```ignore
     /// let result = db.tql_mut(r#"CREATE ({name: "Alice", age: 30})"#)?;

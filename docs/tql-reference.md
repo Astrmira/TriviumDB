@@ -708,7 +708,7 @@ LIMIT 10 OFFSET 20    -- 跳过前 20 条，返回 10 条
 
 RETURN 别名在 ORDER BY 中可用，也可参与排序算术；WHERE 与 RETURN 表达式使用各自的输入作用域。WITH 承接实例的 `max_query_rows`、`row_overflow`、内存预算与取消控制。显式 LIMIT 可覆盖默认行数上限，OFFSET + LIMIT 继续接受内存准入；聚合、去重与完整排序要求完整输入。管线工作区在执行前按候选规模保守预留。
 
-`ORDER BY picked.rank` 在 `RETURN _.nested AS picked` 下读取投影对象的 `rank`。规划器按作用域核对索引等价性，投影排序完成后执行分页。排序键相等时，节点行按模式中节点出现的顺序比较 NodeId、具名边行先按图身份、源 ID、目标 ID 和标签、管线行按节点与绑定及路径身份稳定比较；聚合行按分组键比较。该最终比较保持升序，`DESC` 作用于显式排序键。
+`ORDER BY picked.rank` 在 `RETURN _.nested AS picked` 下读取投影对象的 `rank`。字段名区分大小写，`_.Rank` 和 `_.RANK` 分别读取各自的 JSON 键。`RETURN COALESCE(_, _) AS v ORDER BY similarity(v)` 按实际选中绑定的相似度排序。规划器按作用域核对索引等价性，投影排序完成后执行分页。排序键相等时，节点行按模式中节点出现的顺序比较 NodeId、具名边行先按图身份、源 ID、目标 ID 和标签、管线行按节点与绑定及路径身份稳定比较；聚合行按分组键比较。该最终比较保持升序，`DESC` 作用于显式排序键。
 
 普通 MATCH 分组按上述实体顺序向聚合函数提供输入。`COLLECT` 的列表顺序和数值相等时 `MIN`、`MAX` 返回的原始类型在切换索引后保持一致。
 

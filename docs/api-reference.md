@@ -316,7 +316,7 @@ WAL 的完整帧发生 CRC、解码或超长字段损坏时，`open()` 返回 `C
 
 Python、Node.js 及 TQL 的双精度输入按目标 `f16` 就近舍入，恰在中点时取偶。例如 `65519.9999` 写入后为 `65504`，`65520` 舍入后越出有限范围并返回 `TDB_INVALID_VECTOR`。
 
-`f32/f16` 使用余弦相似度；普通有限幅值保留 SIMD 路径，中间范数或分母出现上溢、下溢时使用 `f64` 回退计算，零向量得分为 `0`。`u64` 使用精确汉明匹配位数，单分量得分范围为 `0..64`，保持完整位模式；普通、高级、批量和 TQL 基础检索共享该度量。QuIVer 自动构建适用于浮点向量，显式为 `u64` 构建返回 `TDB_INVALID_INPUT`。
+`f32/f16` 精确检索用双精度累加余弦的点积和范数，将结果舍入为 `f32` 后用于排序和阈值过滤。零向量得分为 `0`。QuIVer ANN 使用独立的导航和精排实现。`u64` 使用精确汉明匹配位数，单分量得分范围为 `0..64`，保持完整位模式。普通、高级、批量和 TQL 基础检索共享对应 dtype 的度量。QuIVer 自动构建适用于浮点向量，显式为 `u64` 构建返回 `TDB_INVALID_INPUT`。
 
 `u64` 的 Hook 可观察浮点查询视图并调整配置；可观察的查询向量改写返回 `TDB_INVALID_INPUT`，基础检索继续使用原始整数切片。高级便利管线的浮点 FISTA/DPP 配置面向浮点向量。
 
@@ -725,7 +725,7 @@ const paths = db.reachable(1, {
 })
 ```
 
-`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。三个预算分别限制访问节点、结果和扫描边；详细接口在超限时保留已完成结果并设置 `truncated=true`。
+`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。预算分别限制访问节点、结果条数、扫描边和前沿大小。Rust 的 `Error` 策略在下一项结果将超限时返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，其中 `dimension="results"` 标识结果条数超限。`Partial` 策略保留已完成结果，并在详细结果上设置 `truncated=true`。Python 和 Node 的 `reachable` 使用完整结果策略，详细接口和子图接口使用部分结果策略。
 
 Rust 的 `shortest_path_detailed(source, target, max_depth, label)` 沿默认图出边查找一条最短路径，结果带有逐跳边标签、权重与元数据。存在的源节点到自身返回零跳路径。
 

@@ -798,6 +798,7 @@ fn html_fragment(
     emitter.naively_switch_states(true);
     let parser = Tokenizer::new_with_emitter(raw, emitter);
     let mut skipped = Vec::<(String, usize)>::new();
+    let mut text_state = html5gum::State::Data;
     for token in parser {
         crate::request::check_current()?;
         let token = token.map_err(|error| {
@@ -808,6 +809,7 @@ fn html_fragment(
         })?;
         match token {
             Token::StartTag(tag) => {
+                text_state = html5gum::naive_next_state(&tag.name).unwrap_or(html5gum::State::Data);
                 let name = std::str::from_utf8(&tag.name)
                     .map_err(|error| {
                         invalid(
@@ -859,6 +861,7 @@ fn html_fragment(
                 }
             }
             Token::EndTag(tag) => {
+                text_state = html5gum::State::Data;
                 let name = std::str::from_utf8(&tag.name)
                     .map_err(|error| {
                         invalid(
@@ -914,7 +917,8 @@ fn html_fragment(
                     };
                     writer.append(value, source)?;
                 } else {
-                    // 多行文本逐段解码与回映射，实体转换的 Cover 保持在单个来源段内。
+                    // 已识别为文本的片段沿用父分词器的词法状态，实体映射限定在原行。
+                    let literal = raw.get(text.span.start..text.span.end) == Some(value);
                     for (local, source) in &origins[index..] {
                         if local.start >= text.span.end {
                             break;
@@ -926,7 +930,25 @@ fn html_fragment(
                         } else {
                             source.clone()
                         };
-                        html(writer, source, base_parent.clone())?;
+                        let piece = &raw[start..end];
+                        if literal {
+                            writer.append(piece, source)?;
+                        } else {
+                            let mut decoder = Tokenizer::new(piece);
+                            decoder.set_state(text_state);
+                            for token in decoder {
+                                let token = token.unwrap_or_else(|never| match never {});
+                                if let Token::String(part) = token {
+                                    let part = std::str::from_utf8(&part.value).map_err(|_| {
+                                        invalid(
+                                            "content",
+                                            "HTML 文本编码无效 (Invalid HTML text encoding)",
+                                        )
+                                    })?;
+                                    writer.append(part, source.clone())?;
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -409,7 +409,7 @@ export interface ErrorDetailsByCode {
   TDB_QUERY_DEADLINE_EXCEEDED: Record<string, never>;
   TDB_QUERY_BUDGET: { budget: ErrorInteger };
   TDB_PAYLOAD_BUDGET_EXCEEDED: { dimension: string; used: ErrorInteger; budget: ErrorInteger };
-  TDB_TRAVERSAL_BUDGET_EXCEEDED: { dimension: 'visited_nodes' | 'examined_edges' | 'frontier_size' | 'depth'; visited_nodes: ErrorInteger; examined_edges: ErrorInteger; peak_frontier_size: ErrorInteger; depth_reached: ErrorInteger };
+  TDB_TRAVERSAL_BUDGET_EXCEEDED: { dimension: 'visited_nodes' | 'examined_edges' | 'frontier_size' | 'depth' | 'results'; visited_nodes: ErrorInteger; examined_edges: ErrorInteger; peak_frontier_size: ErrorInteger; depth_reached: ErrorInteger };
   TDB_HOOK_EXECUTION: { reason: string };
   TDB_HOOK_LOAD: { reason: string };
   TDB_WAL_CLOSED: Record<string, never>;

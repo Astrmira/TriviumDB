@@ -2634,30 +2634,20 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlScopeProj
         let mut rows = Vec::with_capacity(input.len());
         for mut row in input.into_rows() {
             // 同一 WITH 的所有右值读取进入阶段时的环境，再同时安装新作用域。
-            let mut values: BTreeMap<_, _> = self
-                .projection
-                .items
-                .iter()
-                .map(|item| {
-                    (
-                        item.alias.clone(),
-                        eval_pipeline_row_expr(&item.expr, &row, context.memtable),
-                    )
-                })
-                .collect();
+            let mut values = BTreeMap::new();
+            for item in &self.projection.items {
+                let (value, source) = projected_value(&item.expr, &row, context.memtable);
+                if let Some(source) = source {
+                    BoundMetric::copy_all(&row, source, &item.alias, &mut values);
+                }
+                values.insert(item.alias.clone(), value);
+            }
             if row
                 .bindings
                 .as_ref()
                 .is_some_and(|bindings| bindings.contains_key(MATCH_ROW))
             {
                 values.insert(MATCH_ROW.into(), RuntimeValue::Bool(true));
-            }
-            for item in &self.projection.items {
-                if let TqlExpr::Variable(var) = &item.expr
-                    && matches!(values.get(&item.alias), Some(RuntimeValue::Node(_)))
-                {
-                    BoundMetric::copy_all(&row, var, &item.alias, &mut values);
-                }
             }
             if let Some(primary) = &self.primary
                 && let Some(RuntimeValue::Node(id)) = values.get(primary)
@@ -2945,6 +2935,27 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for PipelinePred
         input = crate::query::pipeline::NodeSet::from_rows(rows);
         Ok(input)
     }
+}
+
+// 节点指标属于产生该节点的绑定；即便两个绑定指向同一 ID，指标也可能不同。
+fn projected_value<'a, T: VectorType>(
+    expr: &'a TqlExpr,
+    row: &crate::query::pipeline::NodeRow,
+    mt: &MemTable<T>,
+) -> (RuntimeValue, Option<&'a str>) {
+    if let TqlExpr::Coalesce(items) = expr {
+        return items
+            .iter()
+            .map(|item| projected_value(item, row, mt))
+            .find(|(value, _)| !matches!(value, RuntimeValue::Null))
+            .unwrap_or((RuntimeValue::Null, None));
+    }
+    let value = eval_pipeline_row_expr(expr, row, mt);
+    let source = match (expr, &value) {
+        (TqlExpr::Variable(name), RuntimeValue::Node(_)) => Some(name.as_str()),
+        _ => None,
+    };
+    (value, source)
 }
 
 fn eval_pipeline_row_expr<T: VectorType>(

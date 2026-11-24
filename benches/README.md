@@ -61,6 +61,8 @@ cargo bench --locked --profile release-contracts --bench bench_open
 
 默认查询采用 BQ 构图、无训练 SM-L2 导航和原始向量余弦精排。基准测试应记录实际评分模式、搜索宽度和有效精排预算，并对余弦与原生 L2 分别生成 ground truth。
 
+用 `scripts/prepare_all.py`、`scripts/convert_hdf5_to_f32.py` 或 `scripts/prepare_msmarco.py` 重算余弦参考答案时，脚本分块归一化，以双精度评分，同分按训练行号升序排列。重复运行会核对输入配置、文件尺寸和 SHA-256。旧缓存缺少校验信息时需要重新提供源数据。安装 NumPy、h5py 后，可用 `python tests/tools/test_ann_dataset.py` 验证数据准备和二进制转换。
+
 索引模式与生命周期见 [QuIVer 架构说明](../docs/quiver.md)。历史 runner 仍可能使用 `TRIVIUM_*` 参数，以对应入口实际实现为准。
 
 | Cargo 名称 | 目的 |

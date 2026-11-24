@@ -311,6 +311,39 @@ fn 双向_bfs_预算默认报错且_partial显式截断() {
 #[test]
 fn reachability_四维预算和指标全部生效() {
     let mt = graph();
+    let mut config = ReachabilityConfig {
+        max_results: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        traverse_detailed(&mt, 1, &config),
+        Err(TriviumError::TraversalBudgetExceeded {
+            dimension: BudgetDimension::Results,
+            ..
+        })
+    ));
+    config.exhaustion_policy = BudgetExhaustionPolicy::Partial;
+    let partial = traverse_detailed(&mt, 1, &config).unwrap();
+    assert!(partial.truncated);
+    assert_eq!(
+        partial
+            .results
+            .iter()
+            .map(|r| r.target_id)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+    config.max_results = 2;
+    let complete = traverse_detailed(&mt, 1, &config).unwrap();
+    assert!(!complete.truncated);
+    assert_eq!(
+        complete
+            .results
+            .iter()
+            .map(|r| r.target_id)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
     let error = traverse_detailed(
         &mt,
         1,

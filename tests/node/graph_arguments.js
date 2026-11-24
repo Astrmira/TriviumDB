@@ -39,6 +39,12 @@ function runGraphArguments(root, { TriviumDB }) {
       for (const node of fixture.nodes) db.insertWithId(node.id, node.vector, node.payload)
       for (const edge of fixture.edges) db.upsertEdge(edge.source_id, edge.target_id, edge.label, edge.weight, edge.metadata)
       const before = fs.readFileSync(file + '.wal')
+      const resultLimit = { maxDepth: 2, maxResults: 1 }
+      assert.throws(() => db.reachable(7, resultLimit), err =>
+        err.code === 'TDB_TRAVERSAL_BUDGET_EXCEEDED' && err.details.dimension === 'results')
+      const partial = db.reachableDetailed(7, resultLimit)
+      assert.equal(partial.truncated, true)
+      assert.deepEqual(partial.results.map(r => r.targetId), [11])
       // 数量回调采用公开默认预算，深度二覆盖完整三节点链。
       const validFields = {
         direction: 'outgoing', minDepth: 1, maxDepth: 2,

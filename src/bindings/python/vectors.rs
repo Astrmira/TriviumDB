@@ -6,7 +6,7 @@ use super::arguments::{
 use super::errors::argument_input_error;
 use crate::error::WriteErrorInfo;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyFloat, PyInt, PyList, PyMemoryView};
+use pyo3::types::{PyBytes, PyFloat, PyInt, PyList, PyMemoryView, PyTuple};
 
 pub(super) trait Component: bytemuck::Pod {
     const FORMAT: &'static str;
@@ -86,20 +86,87 @@ fn native_contiguous<T: Component>(view: &Bound<'_, PyMemoryView>) -> PyResult<b
         && view.getattr("c_contiguous")?.is_truthy()?)
 }
 
+fn query_components<T: Component>(
+    value: &Bound<'_, PyAny>,
+    field: &str,
+    dim: usize,
+) -> PyResult<Vec<T>> {
+    let mismatch = |got| {
+        super::errors::to_py_error(
+            crate::TriviumError::DimensionMismatch { expected: dim, got }.at_field(field),
+        )
+    };
+    let known_len = value
+        .cast_exact::<PyList>()
+        .ok()
+        .map(|v| v.len())
+        .or_else(|| value.cast_exact::<PyTuple>().ok().map(|v| v.len()));
+    if let Some(len) = known_len
+        && len != dim
+    {
+        return Err(mismatch(len));
+    }
+    let items = sequence_items(value, field, None)?;
+    let mut parsed = Vec::new();
+    parsed.try_reserve_exact(dim).map_err(|error| {
+        super::errors::to_py_error(
+            crate::TriviumError::CapacityAllocationFailed {
+                reason: format!("向量行分配失败 (Vector row allocation failed): {error}"),
+            }
+            .at_field(field),
+        )
+    })?;
+    for item in items {
+        let item = item?;
+        if parsed.len() == dim {
+            return Err(mismatch(dim.saturating_add(1)));
+        }
+        let component = match T::builtin(&item) {
+            Some(value) => value,
+            None => T::parse(
+                &item,
+                &crate::sdk::field_member(field, &parsed.len().to_string()),
+                None,
+            )?,
+        };
+        parsed.push(component);
+    }
+    if parsed.len() != dim {
+        return Err(mismatch(parsed.len()));
+    }
+    Ok(parsed)
+}
+
 /// 匹配的单行缓冲只做一次 bytes 快照；其他序列继续按标量协议读取。
 pub(super) fn with_query<T: Component + Sync + Send, R: Send>(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
+    dim: usize,
     operation: impl FnOnce(&[T]) -> crate::Result<R> + Send,
 ) -> PyResult<R> {
     const FIELD: &str = "query_vector";
     let argument_error = |error| argument_input_error(error, FIELD, None);
+    if let Ok(view) = value.cast::<PyMemoryView>() {
+        let shape: Vec<usize> = view
+            .getattr("shape")
+            .and_then(|v| v.extract())
+            .map_err(argument_error)?;
+        if shape.len() != 1 {
+            return Err(argument_error(pyo3::exceptions::PyValueError::new_err(
+                "查询向量需要一维缓冲 (Expected a one-dimensional query buffer)",
+            )));
+        }
+        if shape[0] != dim {
+            return Err(super::errors::to_py_error(
+                crate::TriviumError::DimensionMismatch {
+                    expected: dim,
+                    got: shape[0],
+                }
+                .at_field(FIELD),
+            ));
+        }
+    }
     let result = if let Ok(view) = value.cast::<PyMemoryView>()
-        && view
-            .getattr("ndim")
-            .and_then(|value| value.extract::<usize>())
-            .map_err(argument_error)?
-            == 1
         && native_contiguous::<T>(view).map_err(argument_error)?
     {
         // bytes 的只读快照独立于宿主可变数组。快照对象留在调用栈，借出的切片只在本次调用使用。
@@ -117,7 +184,7 @@ pub(super) fn with_query<T: Component + Sync + Send, R: Send>(
             }
         }
     } else {
-        let query = vector(value, FIELD, None)?;
+        let query = query_components(value, FIELD, dim)?;
         py.detach(move || operation(&query))
     };
     result.map_err(super::errors::to_py_error)
@@ -209,44 +276,11 @@ pub(super) fn queries<
     for (i, item) in sequence_items(value, FIELD, None)?.enumerate() {
         let row = item?;
         let field = crate::sdk::field_member(FIELD, &i.to_string());
-        let items = sequence_items(&row, &field, None)?;
         workspace.absorb(reserve(
             dim.saturating_mul(size_of::<T>())
                 .saturating_add(4 * size_of::<Vec<T>>()),
         )?);
-        let mut parsed = Vec::new();
-        parsed.try_reserve_exact(dim).map_err(|error| {
-            super::errors::to_py_error(
-                crate::TriviumError::CapacityAllocationFailed {
-                    reason: format!("向量行分配失败 (Vector row allocation failed): {error}"),
-                }
-                .at_field(&field),
-            )
-        })?;
-        let mismatch = |got| {
-            super::errors::to_py_error(
-                crate::TriviumError::DimensionMismatch { expected: dim, got }.at_field(&field),
-            )
-        };
-        for item in items {
-            if parsed.len() == dim {
-                return Err(mismatch(dim + 1));
-            }
-            let item = item?;
-            let component = match T::builtin(&item) {
-                Some(value) => value,
-                None => T::parse(
-                    &item,
-                    &crate::sdk::field_member(&field, &parsed.len().to_string()),
-                    None,
-                )?,
-            };
-            parsed.push(component);
-        }
-        if parsed.len() != dim {
-            return Err(mismatch(parsed.len()));
-        }
-        rows.push(parsed);
+        rows.push(query_components(&row, &field, dim)?);
     }
     Ok((rows, workspace))
 }

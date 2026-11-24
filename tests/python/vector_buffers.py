@@ -13,6 +13,21 @@ def run_vector_buffers(root):
     backing = array("f", [99, 1, 0, 0, 1])
     matrix = memoryview(backing)[1:].cast("B").cast("f", (2, 2))
     with TriviumDB(path, dim=2) as db:
+        class LongVector:
+            def __getitem__(self, index):
+                if index >= 3:
+                    raise AssertionError("读取第 dim+1 项后应立即拒绝")
+                return 1.0
+
+        for query in (db.search_ids, db.search, lambda v: db.search_exact(v, 1)):
+            for too_long in (LongVector(), memoryview(array("f", [1.] * 64))):
+                try:
+                    query(too_long)
+                except TriviumDBError as exc:
+                    assert exc.code == "TDB_DIMENSION_MISMATCH"
+                    assert exc.target["field"] == "query_vector"
+                else:
+                    raise AssertionError("应在复制完整输入前拒绝维度错误")
         ids = db.batch_insert(matrix.toreadonly(), [{"key": "x"}, {"key": "y"}])
         hits = db.search_batch(matrix, top_k=1, exact=True)
         assert [[(h.id, h.payload) for h in row] for row in hits] == [

@@ -3,26 +3,27 @@
 """
 import argparse
 import struct
+import os
+import shutil
 from pathlib import Path
+
+from ann_dataset import atomic_output
 
 def convert(input_path, output_path, nrows, ndims, dtype_size=4):
     """在文件头部添加 nrows 和 ndims"""
-    input_size = input_path.stat().st_size
+    if not (0 < nrows <= 2**31 - 1 and 0 < ndims <= 2**31 - 1 and dtype_size > 0):
+        raise ValueError("二进制矩阵形状无效 (Invalid binary matrix shape)")
+    if output_path.exists() and input_path.samefile(output_path):
+        raise ValueError("输出路径与输入相同 (Output aliases input)")
     expected = nrows * ndims * dtype_size
-    assert input_size == expected, f"文件大小不匹配: {input_size} != {expected} (nrows={nrows}, ndims={ndims})"
-    
-    with output_path.open('wb') as fout:
-        # 写入 header
-        fout.write(struct.pack('<i', nrows))
-        fout.write(struct.pack('<i', ndims))
-        # 流式拷贝数据
-        with input_path.open('rb') as fin:
-            chunk_size = 64 * 1024 * 1024  # 64MB
-            while True:
-                data = fin.read(chunk_size)
-                if not data:
-                    break
-                fout.write(data)
+    with input_path.open("rb") as source:
+        if os.fstat(source.fileno()).st_size != expected:
+            raise ValueError(f"输入长度与矩阵形状不符 (Input length mismatch): {nrows} × {ndims} × {dtype_size}")
+        with atomic_output(output_path) as target:
+            target.write(struct.pack("<ii", nrows, ndims))
+            shutil.copyfileobj(source, target, length=8 << 20)
+            if target.tell() != expected + 8:
+                raise ValueError("复制期间输入长度变化 (Input size changed during copy)")
     
     final_size = output_path.stat().st_size
     print(f"[OK] {output_path}: {final_size} bytes (header 8 + data {expected})")
@@ -47,7 +48,7 @@ def main():
     gt_path = base / "cohere_groundtruth.i32"
     query_row_bytes = args.dim * 4
     query_size = query_path.stat().st_size
-    if query_size % query_row_bytes != 0:
+    if query_row_bytes <= 0 or not query_size or query_size % query_row_bytes != 0:
         raise ValueError(f"查询文件大小无法按 {args.dim} 维 float32 向量解析: {query_size}")
     query_rows = query_size // query_row_bytes
     gt_row_bytes = query_rows * 4

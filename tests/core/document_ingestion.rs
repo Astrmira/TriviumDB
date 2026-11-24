@@ -223,6 +223,26 @@ fn Markdown引用与列表HTML逐段回映射正文和实体() {
             }
         }
     }
+    for (tag, expected) in [
+        ("textarea", "<b>one</b> & two"),
+        ("xmp", "<b>one</b> &amp; two"),
+    ] {
+        let raw = format!("> <div><{tag}>\n> <b>one</b> &amp; two\n> </{tag}></div>\n");
+        let parsed: parsing::ParsedDocument =
+            serde_json::from_value(parse(&mut db, "note.md", &raw)).unwrap();
+        assert_eq!(parsed.text.trim(), expected);
+        parsed.validate().unwrap();
+        let map = parsed
+            .source
+            .mappings
+            .iter()
+            .find(|m| parsed.text[m.text_start..m.text_end].contains(expected))
+            .unwrap();
+        assert_eq!(
+            raw[map.source_start..map.source_end].trim(),
+            "<b>one</b> &amp; two"
+        );
+    }
     let compact = request(
         &mut db,
         json!({"operation":"parse","input":{"source_id":"compact.md","source_revision":"1","content":"<div>\n甲\n乙\n</div>","config":{"max_mappings":1}}}),

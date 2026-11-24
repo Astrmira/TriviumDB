@@ -3,14 +3,14 @@
 """确定性准备 MSMARCO Cohere-v3 的 1M/5M QuIVer 评测数据。"""
 
 import argparse
-import hashlib
 import itertools
 import json
-import os
 import sys
 from pathlib import Path
 
 import numpy as np
+
+from ann_dataset import atomic_output, exact_groundtruth, sha256, verified_files
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,48 +53,40 @@ def normalized_vector(value, dim):
     vector = np.asarray(value, dtype=np.float32)
     if vector.shape != (dim,) or not np.isfinite(vector).all():
         raise ValueError(f"embedding 必须是有限的 {dim} 维向量，实际 shape={vector.shape}")
-    norm = np.linalg.norm(vector)
-    if norm <= 1e-12:
-        raise ValueError("embedding 不能是零向量")
-    return vector / norm
+    wide = vector.astype(np.float64)
+    norm = np.linalg.norm(wide)
+    if norm == 0:
+        raise ValueError("embedding 不能是零向量 (Zero embedding not allowed)")
+    return (wide / norm).astype("<f4")
 
 
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def exact_groundtruth(train_path, n_train, queries, dim, top_k, query_batch, base_batch):
-    train = np.memmap(train_path, dtype="<f4", mode="r", shape=(n_train, dim))
-    result = np.empty((len(queries), top_k), dtype="<i4")
-    for query_start in range(0, len(queries), query_batch):
-        query = queries[query_start:query_start + query_batch]
-        best_scores = np.full((len(query), top_k), -np.inf, dtype=np.float32)
-        best_ids = np.full((len(query), top_k), -1, dtype=np.int32)
-        for base_start in range(0, n_train, base_batch):
-            base = train[base_start:min(base_start + base_batch, n_train)]
-            scores = query @ base.T
-            local_k = min(top_k, len(base))
-            local = np.argpartition(-scores, local_k - 1, axis=1)[:, :local_k]
-            local_scores = np.take_along_axis(scores, local, axis=1)
-            local_ids = local.astype(np.int32) + base_start
-            merged_scores = np.concatenate((best_scores, local_scores), axis=1)
-            merged_ids = np.concatenate((best_ids, local_ids), axis=1)
-            keep = np.argpartition(-merged_scores, top_k - 1, axis=1)[:, :top_k]
-            best_scores = np.take_along_axis(merged_scores, keep, axis=1)
-            best_ids = np.take_along_axis(merged_ids, keep, axis=1)
-        order = np.argsort(-best_scores, axis=1)
-        result[query_start:query_start + len(query)] = np.take_along_axis(best_ids, order, axis=1)
-        print(f"  GT 查询进度: {min(query_start + len(query), len(queries))}/{len(queries)}")
-    return result
+def cache_matches(output_dir, prefix, args, size, paths):
+    path = output_dir / f"{prefix}_manifest.json"
+    if not path.is_file():
+        return False
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return False
+    expected = {"prefix": prefix, "reference_precision": "float64", "dim": args.dim,
+                "n_train": size, "n_test": args.queries, "groundtruth_k": args.top_k,
+                "train_offset": 0, "query_offset": max(args.sizes)}
+    if not isinstance(info, dict) or any(info.get(k) != v for k, v in expected.items()):
+        return False
+    source = info.get("source")
+    if not isinstance(source, dict) or any(source.get(key) != value for key, value in
+            (("id", args.repo_id), ("config", args.config), ("split", args.split), ("revision", args.revision))):
+        return False
+    if args.embedding_column and source.get("embedding_column") != args.embedding_column:
+        return False
+    return verified_files(info, paths, {"train": size * args.dim * 4, "test": args.queries * args.dim * 4,
+                                        "groundtruth": args.queries * args.top_k * 4})
 
 
 def write_manifest(output_dir, prefix, args, embedding_column, n_train, paths):
     manifest = {
         "schema_version": 1,
+        "reference_precision": "float64",
         "name": prefix.replace("msmarco", "msmarco-"),
         "prefix": prefix,
         "source": {
@@ -118,17 +110,16 @@ def write_manifest(output_dir, prefix, args, embedding_column, n_train, paths):
         "files": {key: {"name": path.name, "sha256": sha256(path)} for key, path in paths.items()},
     }
     path = output_dir / f"{prefix}_manifest.json"
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    with atomic_output(path) as output:
+        output.write((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
 
 def main():
     args = parse_args()
-    if min(args.sizes) < args.top_k or args.queries < 1 or args.dim < 1:
+    if min(args.sizes) < args.top_k or min(args.top_k, args.queries, args.dim, args.query_batch, args.base_batch) < 1:
         raise ValueError("sizes、queries 和 dim 参数无效")
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    prefixes = {size: f"msmarco{size // 1_000_000}m" for size in sorted(set(args.sizes))}
+    prefixes = {size: (f"msmarco{size // 1_000_000}m" if size % 1_000_000 == 0 else f"msmarco{size}") for size in sorted(set(args.sizes))}
     all_paths = {
         size: {
             "train": args.output_dir / f"{prefixes[size]}_train.f32",
@@ -138,7 +129,7 @@ def main():
         for size in prefixes
     }
     if not args.force and all(
-        all(path.exists() for path in (*paths.values(), args.output_dir / f"{prefixes[size]}_manifest.json"))
+        cache_matches(args.output_dir, prefixes[size], args, size, paths)
         for size, paths in all_paths.items()
     ):
         print("所有 MSMARCO 产物已存在；使用 --force 重新生成")
@@ -178,7 +169,7 @@ def main():
     queries = np.memmap(query_path, dtype="<f4", mode="r", shape=(args.queries, args.dim))
     for size, prefix in prefixes.items():
         paths = all_paths[size]
-        with temporary_train.open("rb") as source, paths["train"].open("wb") as target:
+        with temporary_train.open("rb") as source, atomic_output(paths["train"]) as target:
             remaining = size * args.dim * 4
             while remaining:
                 block = source.read(min(8 * 1024 * 1024, remaining))
@@ -186,11 +177,13 @@ def main():
                     raise ValueError("临时训练文件提前结束")
                 target.write(block)
                 remaining -= len(block)
-        np.asarray(queries).astype("<f4").tofile(paths["test"])
-        groundtruth = exact_groundtruth(
-            paths["train"], size, queries, args.dim, args.top_k, args.query_batch, args.base_batch
-        )
-        groundtruth.tofile(paths["groundtruth"])
+        with atomic_output(paths["test"]) as target:
+            queries.tofile(target)
+        train = np.memmap(paths["train"], dtype="<f4", mode="r", shape=(size, args.dim))
+        groundtruth = exact_groundtruth(train, queries, args.top_k, args.query_batch, args.base_batch)
+        del train
+        with atomic_output(paths["groundtruth"]) as target:
+            groundtruth.tofile(target)
         write_manifest(args.output_dir, prefix, args, embedding_column, size, paths)
         print(f"  [完成] {prefix}: {size}×{args.dim}, queries={args.queries}, K={args.top_k}")
     del queries

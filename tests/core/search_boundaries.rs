@@ -7,6 +7,32 @@ use triviumdb::index::quiver::{BqNavigationScorer, QuIVer, QuIVerConfig, QuIVerS
 use triviumdb::{Database, VectorType};
 
 #[test]
+fn 精确余弦在相邻中间分数上按同一分数排序和过滤() {
+    let root = support::TestDir::new("exact_adjacent_scores");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    let y = 3.0f32.next_up();
+    for (id, x, y) in [(1, 3., 1.), (2, 9., y)] {
+        db.insert_with_id(id, &[x, y], json!({})).unwrap();
+    }
+    let high = (3.0 / 3.0f64.hypot(1.)) as f32;
+    let low = (9.0 / 9.0f64.hypot(f64::from(y))) as f32;
+    assert_eq!(high.to_bits(), low.to_bits() + 1);
+    let hits = db.search_exact(&[1., 0.], 2).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>(),
+        [(1, high), (2, low)]
+    );
+    let config = SearchConfig {
+        top_k: 2,
+        min_score: high,
+        expand_depth: 0,
+        ..Default::default()
+    }
+    .with_exact(true);
+    assert_eq!(db.search_ids(&[1., 0.], &config).unwrap(), [1]);
+}
+
+#[test]
 fn 精确余弦在正负端点保持真实排名和过滤阈值() {
     let dir = support::TestDir::new("exact_endpoints");
     let query = [1., 2., 3.];
