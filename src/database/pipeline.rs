@@ -318,7 +318,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     }
     sanitize_config::<T>(&mut safe_cfg, dim)?;
     let _query_workspace = (!pure_vector)
-        .then(|| reserve_candidate_workspace(&mt, None))
+        .then(|| reserve_candidate_workspace(&mt, mt.node_count(), None))
         .transpose()?;
     if query_vector.is_some() {
         validate_hooked_query(&query_vec_f32, dim)?;
@@ -664,9 +664,9 @@ fn effective_rerank_k(config: &SearchConfig) -> usize {
 
 fn reserve_candidate_workspace<T: VectorType>(
     mt: &MemTable<T>,
+    candidates: usize,
     ann: Option<&QuIVerSearchConfig>,
 ) -> Result<crate::resources::RequestWorkspace> {
-    let candidates = ann.map_or(mt.internal_slot_count(), |search| search.ef_search);
     let bytes = candidates
         .checked_mul(std::mem::size_of::<SearchHit>() + 32)
         .and_then(|bytes| bytes.checked_mul(2))
@@ -800,7 +800,7 @@ fn vector_recall_hits<T: VectorType>(
             );
         }
         let _workspace = admit_route
-            .then(|| reserve_candidate_workspace(mt, Some(search_cfg)))
+            .then(|| reserve_candidate_workspace(mt, search_cfg.ef_search, Some(search_cfg)))
             .transpose()?;
         // 单条 ANN 查询在当前请求线程执行，保留线程局部搜索工作区。
         let approximate_hits = quiver_pipeline(mt, config, query_vector, search_cfg)?;
@@ -823,7 +823,7 @@ fn vector_recall_hits<T: VectorType>(
         ctx.record_observation("quiver_fallback_filtered", u64::from(ann.is_some()));
     }
     let _workspace = admit_route
-        .then(|| reserve_candidate_workspace(mt, None))
+        .then(|| reserve_candidate_workspace(mt, mt.active_vector_count(), None))
         .transpose()?;
     let runtime = mt.resource_runtime();
     let request = crate::request::current();

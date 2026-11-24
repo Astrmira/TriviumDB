@@ -171,18 +171,7 @@ fn expression<T: VectorType>(
             let Some((_, edge)) = edge else {
                 return RuntimeValue::Null;
             };
-            match field.as_str() {
-                "weight" => RuntimeValue::Float(f64::from(edge.weight)),
-                "label" => RuntimeValue::Str(edge.label.clone()),
-                "graph_id" => edge
-                    .graph_id
-                    .clone()
-                    .map_or(RuntimeValue::Null, RuntimeValue::Str),
-                "source" | "source_id" => runtime_u64(edge.source_id),
-                "target" | "target_id" => runtime_u64(edge.target_id),
-                "metadata" => json_to_runtime(&edge.metadata),
-                _ => json_to_runtime(&edge.metadata[field]),
-            }
+            EdgeField::select(edge, field).into_value()
         }
         TqlExpr::Variable(var) => {
             if let Some((name, edge)) = edge
@@ -922,13 +911,15 @@ fn pipeline_binding_bytes<T: VectorType>(
             .map_or(64, crate::storage::payload_store::query_clone_peak),
         (Some(RuntimeValue::Str(value)), None) => value.len().saturating_add(64),
         (Some(RuntimeValue::Path(value)), None) => value.len().saturating_mul(8).saturating_add(64),
-        (Some(RuntimeValue::Edge(edge)), None | Some("metadata")) => {
+        (Some(RuntimeValue::Edge(edge)), None) => {
             crate::storage::payload_store::query_clone_peak(&edge.metadata)
                 .saturating_add(edge.label.len())
                 .saturating_add(edge.graph_id.as_ref().map_or(0, String::len))
                 .saturating_add(256)
         }
-        (Some(RuntimeValue::Edge(edge)), Some("label")) => edge.label.len().saturating_add(64),
+        (Some(RuntimeValue::Edge(edge)), Some(field)) => {
+            EdgeField::select(edge, field).clone_peak()
+        }
         _ => 64,
     })
 }

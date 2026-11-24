@@ -5,6 +5,23 @@
 
 use std::path::Path;
 
+pub(crate) fn lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
+}
+
+pub(crate) fn database_lock_error(error: std::io::Error, path: &str) -> crate::TriviumError {
+    if lock_contended(&error) {
+        crate::TriviumError::DatabaseLocked(format!(
+            "数据库已有不兼容的访问租约 (Database has an incompatible access lease): {path}"
+        ))
+    } else {
+        error.into()
+    }
+}
+
 /// 原子移动已同步的暂存文件；目标已存在时必须拒绝，不能退回覆盖或复制。
 /// 调用方在记录目录项归属后同步源、目标目录，并最后发布提交标记。
 pub(crate) fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -212,6 +229,22 @@ fn retry_rename(mut operation: impl FnMut() -> std::io::Result<()>) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 只有操作系统锁竞争映射为数据库占用() {
+        assert!(matches!(
+            database_lock_error(fs2::lock_contended_error(), "db"),
+            crate::TriviumError::DatabaseLocked(_)
+        ));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Unsupported,
+        ] {
+            assert!(
+                matches!(database_lock_error(kind.into(), "db"), crate::TriviumError::Io(error) if error.kind() == kind)
+            );
+        }
+    }
 
     #[test]
     fn 排他移动保留完整内容且不会覆盖已有目标() {

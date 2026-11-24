@@ -433,7 +433,7 @@ fn 真实跨进程reader阻止回收且异常退出后租约自动释放() {
         .arg("generation跨进程租约辅助进程")
         .arg("--nocapture")
         .env("TRIVIUM_GENERATION_CHILD_ROOT", &root)
-        .env("TRIVIUM_GENERATION_CHILD_RUNTIME", &runtime)
+        .env("TRIVIUM_GENERATION_CHILD_RUNTIME", runtime.join("reader"))
         .env("TRIVIUM_GENERATION_CHILD_READY", &ready)
         .spawn()
         .unwrap();
@@ -449,6 +449,7 @@ fn 真实跨进程reader阻止回收且异常退出后租约自动释放() {
         store.reclaim_generation("generation-1"),
         Err(TriviumError::GenerationBusy { .. })
     ));
+    assert!(!root.join(".tdb-reclaim-generation-1.json").exists());
     child.kill().unwrap();
     child.wait().unwrap();
     store.reclaim_generation("generation-1").unwrap();

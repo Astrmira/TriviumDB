@@ -35,10 +35,10 @@ fn finish_cosine(dot: f32, norm_a: f32, norm_b: f32, a: &[f32], b: &[f32]) -> f3
         let denominator = norm_a.sqrt() * norm_b.sqrt();
         if denominator.is_normal() {
             let score = dot / denominator;
-            // 点积误差的上界与分量数和向量范数乘积成正比。严重抵消时用补偿点积复核。
-            if score.is_finite() && score.abs() > (a.len().min(b.len()) as f32 + 4.0) * f32::EPSILON
-            {
-                return score.clamp(-1., 1.);
+            // 点积和两个范数均有累加误差。抵消或接近端点时复核，避免截断改变排名和阈值。
+            let margin = (a.len().min(b.len()) as f32 + 4.0) * (2.0 * f32::EPSILON);
+            if score.abs() > margin && score.abs() < 1.0 - margin {
+                return score;
             }
         }
     }

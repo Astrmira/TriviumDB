@@ -456,6 +456,11 @@ fn is_aggregate(kind: &ReturnExprKind) -> bool {
     matches!(kind, ReturnExprKind::Aggregate(..))
 }
 
+fn is_count_star(kind: &ReturnExprKind) -> bool {
+    matches!(kind, ReturnExprKind::Aggregate(AggFunc::Count, inner)
+        if matches!(inner.as_ref(), ReturnExprKind::Var(var) if var == "*"))
+}
+
 fn counts_match_rows(query: &TqlQuery) -> bool {
     let ReturnClause::Expressions(items) = &query.returns else {
         return false;
@@ -466,10 +471,7 @@ fn counts_match_rows(query: &TqlQuery) -> bool {
     ) && query.rank.is_none()
         && query.pipeline.is_empty()
         && !items.is_empty()
-        && items.iter().all(|item| {
-            matches!(&item.kind, ReturnExprKind::Aggregate(AggFunc::Count, inner)
-            if matches!(inner.as_ref(), ReturnExprKind::Var(v) if v == "*"))
-        })
+        && items.iter().all(|item| is_count_star(&item.kind))
         && query.order_by.iter().all(|order| {
             matches!(&order.expr, TqlExpr::Variable(name)
             if items.iter().any(|item| item.alias.as_ref() == Some(name)))
@@ -3160,6 +3162,21 @@ fn rank_rows_by_node<T: VectorType, R, F: Fn(&R) -> &HashMap<String, Node<T>>>(
 //  FIND 执行路径
 // ═══════════════════════════════════════════════════════════════════════
 
+fn find_projects_only_identity(query: &TqlQuery) -> bool {
+    let ReturnClause::Expressions(items) = &query.returns else {
+        return false;
+    };
+    let identity = |kind: &ReturnExprKind| matches!(kind, ReturnExprKind::Property(var, field) if var == "_" && field == "id");
+    query.rank.is_none()
+        && items.iter().all(|item| identity(&item.kind) || is_count_star(&item.kind)
+            || matches!(&item.kind, ReturnExprKind::Aggregate(AggFunc::Count, inner) if identity(inner)))
+        && query.order_by.iter().all(|order| match &order.expr {
+            TqlExpr::Property { var, field } => var == "_" && field == "id",
+            TqlExpr::Variable(var) => items.iter().any(|item| return_column_name(item) == *var),
+            _ => false,
+        })
+}
+
 fn execute_find<T: VectorType>(
     filter: &Filter,
     query: &TqlQuery,
@@ -3213,6 +3230,7 @@ fn execute_find<T: VectorType>(
         }
         _ => None,
     };
+    let identities_only = filter_covered && values_only && find_projects_only_identity(query);
     for (scanned, id) in candidate_ids.enumerate() {
         if scanned & 0xff == 0
             && let Some(control) = control
@@ -3220,61 +3238,75 @@ fn execute_find<T: VectorType>(
             control.check()?;
         }
 
-        let _decode = memory.temporary(mt.payload_query_peak(id)?)?;
-        let payload = match mt.try_get_payload(id)? {
-            Some(p) => p,
-            None => continue,
-        };
-
-        // 索引已完整覆盖简单等值条件时，只读取 Payload 供投影使用。
-        if !filter_covered && !filter.matches(&payload) {
-            continue;
-        }
-
-        // WHERE 二次过滤（FIND 场景下 var=None 作用于当前节点）
-        if let Some(pred) = &query.predicate
-            && !eval_predicate_single(pred, id, &payload)
-        {
-            continue;
-        }
-
-        let node = if let Some(fields) = fields {
-            let projected = if query.order_by.is_empty() {
-                memory.retain(256)?;
-                let mut selected = serde_json::Map::new();
-                for item in fields {
-                    if let ReturnExprKind::Property(var, field) = &item.kind
-                        && var == "_"
-                        && field != "id"
-                        && !selected.contains_key(field)
-                        && let Some(value) = payload.get(field)
-                    {
-                        memory.retain(field.len().saturating_add(128).saturating_add(
-                            crate::storage::payload_store::query_clone_peak(value),
-                        ))?;
-                        selected.insert(field.clone(), value.clone());
-                    }
-                }
-                serde_json::Value::Object(selected)
-            } else {
-                // 排序可以读取未投影字段和别名对象。
-                memory.retain(
-                    crate::storage::payload_store::query_clone_peak(&payload).saturating_add(256),
-                )?;
-                (*payload).clone()
-            };
+        let node = if identities_only {
+            if !mt.contains(id) {
+                continue;
+            }
+            memory.retain(256)?;
             Node {
                 id,
-                payload: projected,
+                payload: serde_json::Value::Null,
                 vector: Vec::new(),
                 edges: Vec::new(),
             }
         } else {
-            memory.retain(memory::node_bytes(id, mt)?)?;
-            let Some(node) = build_node_with_payload(id, payload, mt) else {
-                continue;
+            let _decode = memory.temporary(mt.payload_query_peak(id)?)?;
+            let payload = match mt.try_get_payload(id)? {
+                Some(p) => p,
+                None => continue,
             };
-            node
+
+            // 索引已完整覆盖简单等值条件时，只读取 Payload 供投影使用。
+            if !filter_covered && !filter.matches(&payload) {
+                continue;
+            }
+
+            // WHERE 二次过滤（FIND 场景下 var=None 作用于当前节点）
+            if let Some(pred) = &query.predicate
+                && !eval_predicate_single(pred, id, &payload)
+            {
+                continue;
+            }
+
+            if let Some(fields) = fields {
+                let projected = if query.order_by.is_empty() {
+                    memory.retain(256)?;
+                    let mut selected = serde_json::Map::new();
+                    for item in fields {
+                        if let ReturnExprKind::Property(var, field) = &item.kind
+                            && var == "_"
+                            && field != "id"
+                            && !selected.contains_key(field)
+                            && let Some(value) = payload.get(field)
+                        {
+                            memory.retain(field.len().saturating_add(128).saturating_add(
+                                crate::storage::payload_store::query_clone_peak(value),
+                            ))?;
+                            selected.insert(field.clone(), value.clone());
+                        }
+                    }
+                    serde_json::Value::Object(selected)
+                } else {
+                    // 排序可以读取未投影字段和别名对象。
+                    memory.retain(
+                        crate::storage::payload_store::query_clone_peak(&payload)
+                            .saturating_add(256),
+                    )?;
+                    (*payload).clone()
+                };
+                Node {
+                    id,
+                    payload: projected,
+                    vector: Vec::new(),
+                    edges: Vec::new(),
+                }
+            } else {
+                memory.retain(memory::node_bytes(id, mt)?)?;
+                let Some(node) = build_node_with_payload(id, payload, mt) else {
+                    continue;
+                };
+                node
+            }
         };
 
         // FIND 的节点身份固定绑定到 _，返回列和聚合分别从同一个输入求值。
@@ -3590,6 +3622,47 @@ fn tql_value_runtime<T>(value: &TqlValue<T>) -> RuntimeValue {
     }
 }
 
+// 求值与工作区准入共用借用视图，保留内建字段优先级，并只在准入后复制数据。
+enum EdgeField<'a> {
+    Id(NodeId),
+    Weight(f32),
+    Text(&'a str),
+    Json(&'a serde_json::Value),
+    Null,
+}
+
+impl<'a> EdgeField<'a> {
+    fn select(edge: &'a EdgeView, field: &str) -> Self {
+        match field {
+            "source" | "source_id" => Self::Id(edge.source_id),
+            "target" | "target_id" => Self::Id(edge.target_id),
+            "weight" => Self::Weight(edge.weight),
+            "label" => Self::Text(&edge.label),
+            "graph_id" => edge.graph_id.as_deref().map_or(Self::Null, Self::Text),
+            "metadata" => Self::Json(&edge.metadata),
+            key => edge.metadata.get(key).map_or(Self::Null, Self::Json),
+        }
+    }
+
+    fn into_value(self) -> RuntimeValue {
+        match self {
+            Self::Id(id) => runtime_u64(id),
+            Self::Weight(weight) => RuntimeValue::Float(f64::from(weight)),
+            Self::Text(s) => RuntimeValue::Str(s.to_owned()),
+            Self::Json(value) => json_to_runtime(value),
+            Self::Null => RuntimeValue::Null,
+        }
+    }
+
+    fn clone_peak(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len().saturating_add(64),
+            Self::Json(value) => crate::storage::payload_store::query_clone_peak(value),
+            _ => 64,
+        }
+    }
+}
+
 fn runtime_property<T: VectorType>(
     value: &RuntimeValue,
     field: &str,
@@ -3601,18 +3674,7 @@ fn runtime_property<T: VectorType>(
             .get_payload(*id)
             .map_or(RuntimeValue::Null, |value| json_to_runtime(&value[field])),
         RuntimeValue::Json(value) => json_to_runtime(&value[field]),
-        RuntimeValue::Edge(edge) => match field {
-            "graph_id" => edge
-                .graph_id
-                .clone()
-                .map_or(RuntimeValue::Null, RuntimeValue::Str),
-            "source" | "source_id" => runtime_u64(edge.source_id),
-            "target" | "target_id" => runtime_u64(edge.target_id),
-            "label" => RuntimeValue::Str(edge.label.clone()),
-            "weight" => RuntimeValue::Float(f64::from(edge.weight)),
-            "metadata" => json_to_runtime(&edge.metadata),
-            _ => json_to_runtime(&edge.metadata[field]),
-        },
+        RuntimeValue::Edge(edge) => EdgeField::select(edge, field).into_value(),
         _ => RuntimeValue::Null,
     }
 }

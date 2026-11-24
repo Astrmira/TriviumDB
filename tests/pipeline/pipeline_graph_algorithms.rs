@@ -293,6 +293,27 @@ fn g2_无三角低度节点与_hits_参数预算边界正确() {
 }
 
 #[test]
+fn 星形图按边计费且不反复扫描中心邻居() {
+    let mut mt = MemTable::new(1);
+    let ids = BTreeSet::from_iter(1..=9);
+    for &id in &ids {
+        mt.insert_with_id(id, &[1f32], json!({})).unwrap();
+    }
+    for leaf in 1..9 {
+        mt.link(leaf, 9, "r".into(), 1.).unwrap();
+    }
+    let graph = build_workspace(&mt, &ids, None, 8, 64 * 1024).unwrap();
+    assert!(matches!(
+        triangle_metrics(&graph, 7),
+        Err(triviumdb::TriviumError::QueryExecution(_))
+    ));
+    assert_eq!(
+        triangle_metrics(&graph, 8).unwrap(),
+        ids.into_iter().map(|id| (id, (0, 0.))).collect()
+    );
+}
+
+#[test]
 fn g3_加权路径调和中心性与_yen_reference_一致() {
     let mut mt = MemTable::new(2);
     for id in 1..=5 {

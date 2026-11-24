@@ -3,6 +3,44 @@ use triviumdb::{GenerationStore, TriviumError};
 
 use crate::physical_files::files as artifacts;
 
+#[test]
+fn 旧根目录的只读打开也取得跨运行目录的清单租约() {
+    let parent = TestDir::new("generation_legacy_lock");
+    let root = parent.0.join("store");
+    let writer = GenerationStore::with_runtime_dir(&root, parent.0.join("writer"));
+    publish(&writer, "old", 1.);
+    writer.publish_current("old", "data.tdb").unwrap();
+    // 旧布局只有 current 和代际制品。此时尚无活跃管理者或读者。
+    let manager = root.join(".tdb-reclaim-management.lock");
+    std::fs::remove_file(&manager).unwrap();
+    let before = artifacts(&root.join("old"));
+    let store = GenerationStore::with_runtime_dir(&root, parent.0.join("reader"));
+    let reader = store.open_current::<f32>(2).unwrap();
+    assert!(!manager.exists());
+    assert_eq!(artifacts(&root.join("old")), before);
+    publish(&writer, "new", 0.);
+    writer.publish_current("new", "data.tdb").unwrap();
+    assert!(matches!(
+        writer.reclaim_generation("old"),
+        Err(TriviumError::GenerationBusy { .. })
+    ));
+    assert!(!root.join(".tdb-reclaim-old.json").exists());
+    assert_eq!(reader.get(1).unwrap().unwrap().payload["generation"], "old");
+    drop(reader);
+    writer.reclaim_generation("old").unwrap();
+    assert!(!root.join("old").exists());
+    assert_eq!(
+        writer
+            .open_current::<f32>(2)
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .unwrap()
+            .payload["generation"],
+        "new"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn windows代际大小写别名共享当前代保护和旧代租约() {

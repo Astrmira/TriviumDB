@@ -252,9 +252,9 @@ impl Stage {
             .read(true)
             .write(true)
             .open(lease_path)?;
-        lease
-            .try_lock_exclusive()
-            .map_err(|_| TriviumError::DatabaseLocked("快照目标正在发布".into()))?;
+        lease.try_lock_exclusive().map_err(|error| {
+            crate::storage::fs::database_lock_error(error, &target.to_string_lossy())
+        })?;
         exists()?;
         let directory = parent.join(format!(
             ".{}.{}.{}.snapshot.tmp",

@@ -128,7 +128,7 @@ impl Destination {
             .open(format!("{target}.lock"))?;
         lease
             .try_lock_exclusive()
-            .map_err(|_| TriviumError::DatabaseLocked(target.clone()))?;
+            .map_err(|error| crate::storage::fs::database_lock_error(error, &target))?;
         ensure_empty(&target)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut nonce = NEXT.load(Ordering::Relaxed);

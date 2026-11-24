@@ -237,15 +237,8 @@ fn resolve_database_path(
         AccessMode::Immutable => return Err(original),
     };
     if let Err(error) = locked {
-        let contended = fs2::lock_contended_error();
-        let conflict = error.kind() == std::io::ErrorKind::WouldBlock
-            || error
-                .raw_os_error()
-                .is_some_and(|code| Some(code) == contended.raw_os_error());
-        return Err(if conflict {
-            TriviumError::DatabaseLocked(format!(
-                "数据库已有不兼容的访问租约 (Database has an incompatible access lease): {path}"
-            ))
+        return Err(if crate::storage::fs::lock_contended(&error) {
+            crate::storage::fs::database_lock_error(error, path)
         } else {
             original
         });
@@ -272,20 +265,7 @@ fn lock_database(file: &std::fs::File, mode: AccessMode, path: &str) -> Result<(
         AccessMode::ReadOnly => FileExt::try_lock_shared(file),
         AccessMode::Immutable => return Ok(()),
     };
-    result.map_err(|error| {
-        let contended = fs2::lock_contended_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock
-            || error
-                .raw_os_error()
-                .is_some_and(|code| Some(code) == contended.raw_os_error())
-        {
-            TriviumError::DatabaseLocked(format!(
-                "数据库已有不兼容的访问租约 (Database has an incompatible access lease): {path}"
-            ))
-        } else {
-            error.into()
-        }
-    })
+    result.map_err(|error| crate::storage::fs::database_lock_error(error, path))
 }
 
 fn existing_database_lock(path: &str, mode: AccessMode) -> Result<Option<std::fs::File>> {

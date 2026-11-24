@@ -364,26 +364,43 @@ pub fn triangle_metrics(
     let control = crate::request::control().unwrap_or_default();
     control.check()?;
     let mut counts = BTreeMap::from_iter(graph.undirected.keys().map(|&id| (id, 0u64)));
-    let mut work = 0usize;
+    let mut remaining = max_work;
+    let mut charge = || -> Result<()> {
+        crate::graph::budget::check_control(&control)?;
+        remaining = remaining.checked_sub(1).ok_or_else(|| {
+            TriviumError::QueryExecution(
+                "三角计数超过交集工作预算 (Triangle count exceeds intersection work budget)".into(),
+            )
+        })?;
+        Ok(())
+    };
     for (&a, neighbors) in &graph.undirected {
         crate::graph::budget::check_control(&control)?;
-        for &b in neighbors.iter().filter(|&&neighbor| neighbor > a) {
-            crate::graph::budget::check_control(&control)?;
+        for (index, &b) in neighbors.iter().enumerate().rev() {
+            if b <= a {
+                break;
+            }
+            charge()?;
             let Some(b_neighbors) = graph.undirected.get(&b) else {
                 continue;
             };
-            for &c in b_neighbors.iter().filter(|&&neighbor| neighbor > b) {
-                crate::graph::budget::check_control(&control)?;
-                work = work.saturating_add(1);
-                if work > max_work {
-                    return Err(TriviumError::QueryExecution(
-                        "三角计数超过交集工作预算 (Triangle count exceeds intersection work budget)".into(),
-                    ));
+            // 从两个有序表末端求交，只访问可能满足 a < b < c 的后缀。
+            let (mut left, mut right) = (&neighbors[index + 1..], b_neighbors.as_slice());
+            while let (Some((&x, xs)), Some((&y, ys))) = (left.split_last(), right.split_last()) {
+                charge()?;
+                if y <= b {
+                    break;
                 }
-                if neighbors.contains(&c) {
-                    *counts.entry(a).or_default() += 1;
-                    *counts.entry(b).or_default() += 1;
-                    *counts.entry(c).or_default() += 1;
+                match x.cmp(&y) {
+                    std::cmp::Ordering::Less => right = ys,
+                    std::cmp::Ordering::Greater => left = xs,
+                    std::cmp::Ordering::Equal => {
+                        *counts.entry(a).or_default() += 1;
+                        *counts.entry(b).or_default() += 1;
+                        *counts.entry(x).or_default() += 1;
+                        left = xs;
+                        right = ys;
+                    }
                 }
             }
         }
@@ -393,7 +410,7 @@ pub fn triangle_metrics(
         .map(|(id, count)| {
             let degree = graph.undirected.get(&id).map_or(0, Vec::len);
             let coefficient = if degree >= 2 {
-                2.0 * count as f64 / (degree * (degree - 1)) as f64
+                2.0 * count as f64 / (degree as f64 * (degree - 1) as f64)
             } else {
                 0.0
             };

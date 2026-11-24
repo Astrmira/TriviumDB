@@ -310,6 +310,44 @@ fn 路径栈工作区在展开前受实例预算限制() {
     assert_eq!(rows[0]["b"].id, 55);
 }
 
+#[test]
+fn 管线边别名的自定义字段逐列按实际内容准入() {
+    use triviumdb::query::tql_executor::execute_tql_values_with_limits;
+    let mut mt = chain(1, false);
+    let data = "x".repeat(64 * 1024);
+    mt.upsert_edge(1, 2, "next".into(), 1., json!({"wide":data,"small":3}))
+        .unwrap();
+    let limits = || TqlLimits {
+        memory_limit: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    let query = |key: &str| {
+        parse_tql(&format!("MATCH (a)-[e]->(b) WITH e AS x RETURN x.{key} AS a1,x.{key} AS a2,x.{key} AS a3,x.{key} AS a4,x.{key} AS a5,x.{key} AS a6,x.{key} AS a7,x.{key} AS a8")).unwrap()
+    };
+    let small = execute_tql_values_with_limits(&query("small"), &mt, limits()).unwrap();
+    assert_eq!(small.len(), 1);
+    assert_eq!(small[0].len(), 8);
+    assert!(small[0].values().all(|v| number(v) == 3));
+    let wide = query("wide");
+    assert!(matches!(
+        execute_tql_values_with_limits(&wide, &mt, limits())
+            .unwrap_err()
+            .underlying(),
+        TriviumError::ResourceBudgetExceeded {
+            resource: "query_memory_bytes",
+            ..
+        }
+    ));
+    let rows = execute_tql_values_with_limits(&wide, &mt, Default::default()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 8);
+    assert!(
+        rows[0]
+            .values()
+            .all(|v| matches!(v, TqlValue::String(s) if s == &data))
+    );
+}
+
 fn chain(length: u64, branches: bool) -> MemTable<f32> {
     let mut mt = MemTable::new(1);
     mt.set_auto_build_quiver(false);
@@ -340,11 +378,12 @@ fn 轻量计数在重开后保持行重数且不读取正文() {
     };
     let mut db = Database::<f32>::open_with_config(&path, config).unwrap();
     for id in 1..=8 {
-        db.insert_with_id(id, &[1.], json!("x".repeat(32768)))
+        db.insert_with_id(id, &[1.], json!({"key":id % 2, "body":"x".repeat(32768)}))
             .unwrap();
     }
     db.link(1, 2, "red", 1.).unwrap();
     db.link(1, 2, "blue", 1.).unwrap();
+    db.create_index("key").unwrap();
     db.close().unwrap();
     let db = Database::<f32>::open_with_config(
         &path,
@@ -362,11 +401,22 @@ fn 轻量计数在重开后保持行重数且不读取正文() {
             2,
         ),
         ("OPTIONAL MATCH (a)-[e]->(b) RETURN COUNT(*) AS total", 9),
+        ("FIND {key: 0} RETURN COUNT(*) AS total", 4),
+        ("FIND {key: 0} RETURN COUNT(_.id) AS total", 4),
     ] {
         let rows = db.tql(query).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(number(&rows[0]["total"]), expected);
     }
+    let rows = db
+        .tql("FIND {key: 0} RETURN _.id AS id ORDER BY id DESC LIMIT 2 OFFSET 1")
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| number(&row["id"]))
+            .collect::<Vec<_>>(),
+        [6, 4]
+    );
     let after = db.payload_memory_stats();
     assert_eq!(
         (after.payload_lookups, after.payload_parsed_bytes),

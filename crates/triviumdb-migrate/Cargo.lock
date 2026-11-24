@@ -1128,6 +1128,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "unicase",
  "uuid",
  "windows-sys",
 ]

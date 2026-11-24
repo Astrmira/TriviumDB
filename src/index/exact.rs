@@ -119,7 +119,7 @@ pub fn search<T: VectorType>(
         .at_field("top_k"));
     }
 
-    let top_k = top_k.min(db.internal_slot_count());
+    let top_k = top_k.min(db.active_vector_count());
     if top_k == 0 {
         return Ok(Vec::new());
     }
@@ -186,7 +186,7 @@ pub(crate) fn rank_unique_ids<T: VectorType>(
     ids: impl ExactSizeIterator<Item = NodeId>,
     top_k: usize,
 ) -> Result<Vec<SearchHit>> {
-    let k = top_k.min(ids.len());
+    let k = top_k.min(ids.len()).min(db.active_vector_count());
     if k == 0 {
         return Ok(Vec::new());
     }

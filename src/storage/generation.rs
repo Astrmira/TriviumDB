@@ -17,13 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const CURRENT_VERSION: u16 = 1;
 static CURRENT_NONCE: AtomicU64 = AtomicU64::new(1);
+// 使用已有的管理保留前缀，避免与已发布的合法代际名冲突。
+const MANAGEMENT_LOCK: &str = ".tdb-reclaim-management.lock";
 
 fn lease_error(id: &str, error: std::io::Error) -> TriviumError {
-    if error.kind() == std::io::ErrorKind::WouldBlock
-        || error
-            .raw_os_error()
-            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
-    {
+    if super::fs::lock_contended(&error) {
         TriviumError::GenerationBusy {
             generation_id: id.to_owned(),
         }
@@ -237,7 +235,7 @@ impl GenerationStore {
     where
         T: VectorType + serde::Serialize + serde::de::DeserializeOwned,
     {
-        let _management = self.lock_management_shared()?;
+        let (physical_management, _runtime_management) = self.lock_management_shared()?;
         let current = self.resolve_current()?;
         let directory = self.canonical_generation_dir(&current.generation_id)?;
         let lease_path = self.reader_lock_path(&directory)?;
@@ -250,6 +248,22 @@ impl GenerationStore {
         FileExt::try_lock_shared(&lease)
             .map_err(|error| lease_error(&current.generation_id, error))?;
         let path = directory.join(&current.database_file);
+        // 清单属于不可变代际。同一物理文件在不同 runtime 和挂载别名下共享系统锁。
+        let manifest_path = super::snapshot::manifest_path(&path.to_string_lossy());
+        let manifest_lease = std::fs::File::open(&manifest_path)
+            .map_err(|e| super::snapshot::manifest_io_error(&manifest_path, e))?;
+        FileExt::try_lock_shared(&manifest_lease)
+            .map_err(|e| lease_error(&current.generation_id, e))?;
+        // 旧根目录可能尚无管理锁；同时检查指针和文件身份，覆盖退役后同名重建。
+        if physical_management.is_none()
+            && (self.resolve_current()? != current
+                || same_file::Handle::from_file(manifest_lease.try_clone()?)?
+                    != same_file::Handle::from_path(&manifest_path)?)
+        {
+            return Err(TriviumError::GenerationBusy {
+                generation_id: current.generation_id,
+            });
+        }
         let manifest = crate::storage::snapshot::read_generation_manifest(
             &path.to_string_lossy(),
             &current.generation_id,
@@ -270,6 +284,7 @@ impl GenerationStore {
             reader,
             current,
             _lease: lease,
+            _manifest_lease: manifest_lease,
         })
     }
 
@@ -328,6 +343,9 @@ impl GenerationStore {
         let marker = self.reclaim_marker(name);
         // 只有完整校验过的原目录可以进入回收区。残留记录不能授权删除同名替代目录。
         let record = validate_reclaim_target(&directory)?;
+        let manifest =
+            std::fs::File::open(directory.join(format!("{}.manifest.json", record.database_file)))?;
+        FileExt::try_lock_exclusive(&manifest).map_err(|e| lease_error(generation_id, e))?;
         if marker.try_exists()? {
             if Self::read_reclaim_record(&marker, name)? != record {
                 return Err(TriviumError::GenerationBusy {
@@ -344,6 +362,8 @@ impl GenerationStore {
             sync_parent_directory(&marker)?;
         }
         let retired = marker.with_extension("retired");
+        // 管理排他锁覆盖余下回收过程；Windows 移动目录前先释放内部文件。
+        drop(manifest);
         super::fs::rename_new(&directory, &retired)?;
         sync_parent_directory(&retired)?;
         Self::finish_reclaim(&marker, &record)
@@ -439,7 +459,17 @@ impl GenerationStore {
         Ok(record)
     }
 
-    fn lock_management_shared(&self) -> Result<std::fs::File> {
+    fn lock_management_shared(&self) -> Result<(Option<std::fs::File>, std::fs::File)> {
+        // 只读打开旧版本根目录时不创建任何库内文件；清单租约仍保护已取得的读者。
+        self.ensure_path()?;
+        let physical = match std::fs::File::open(self.root.join(MANAGEMENT_LOCK)) {
+            Ok(file) => {
+                FileExt::lock_shared(&file)?;
+                Some(file)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         let runtime_root = self.runtime_directory()?;
         std::fs::create_dir_all(&runtime_root)?;
         let file = std::fs::OpenOptions::new()
@@ -448,10 +478,18 @@ impl GenerationStore {
             .write(true)
             .open(runtime_root.join("generation.lock"))?;
         file.lock_shared()?;
-        Ok(file)
+        Ok((physical, file))
     }
 
-    fn lock_management_exclusive(&self) -> Result<std::fs::File> {
+    fn lock_management_exclusive(&self) -> Result<(std::fs::File, std::fs::File)> {
+        self.ensure_path()?;
+        let physical = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(MANAGEMENT_LOCK))?;
+        FileExt::lock_exclusive(&physical)?;
         let runtime_root = self.runtime_directory()?;
         std::fs::create_dir_all(&runtime_root)?;
         let file = std::fs::OpenOptions::new()
@@ -460,7 +498,7 @@ impl GenerationStore {
             .write(true)
             .open(runtime_root.join("generation.lock"))?;
         file.lock_exclusive()?;
-        Ok(file)
+        Ok((physical, file))
     }
 
     fn canonical_generation_dir(&self, generation_id: &str) -> Result<PathBuf> {
@@ -589,6 +627,7 @@ pub struct GenerationReader<T: VectorType> {
     reader: DatabaseReader<T>,
     current: CurrentGeneration,
     _lease: std::fs::File,
+    _manifest_lease: std::fs::File,
 }
 
 impl<T: VectorType> GenerationReader<T> {

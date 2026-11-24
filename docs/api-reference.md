@@ -259,13 +259,15 @@ generations/
 
 `publish_current()` 在切换前验证 manifest、文件校验和、代际 ID 与节点数，然后写入并同步临时文件、替换指针、同步父目录。发布阶段返回 `not_committed` 表示指针替换尚未完成。返回 `unknown` 时，指针已对当前读者可见，调用方可通过 `resolve_current()` 核对目标代际。
 
-`open_current()` 在解析 current 与获取代际共享租约期间持有管理共享锁，避免与切代或回收竞态。`GenerationReader` 在整个生命周期持有外部 runtime 共享租约。`reclaim_generation()` 取得排他租约后，校验当前库可用、回收目标是有效的旧代际且只包含该代际的数据库制品，然后删除旧目录。
+`open_current()` 在解析 current 与获取代际租约期间持有管理共享锁。`reclaim_generation()` 校验当前库可用、回收目标是有效的旧代际且目录只包含该代际的制品，再持排他租约发布回收标记。
 
 回收期间，库根目录保存旧代际的制品清单，并将已校验的目录原子移入回收区。文件被占用时，释放句柄后可用同一代际 ID 重试。回收完成后该名称可再次使用。`.tdb-reclaim-` 前缀由代际管理器保留。
 
-租约写入独立 runtime 目录，generation root 保持只读。默认 runtime 位于系统临时目录的 `triviumdb-runtime/store-<hash>`，也可使用 `GenerationStore::with_runtime_dir(root, runtime_dir)` 指定可写位置。
+Writer 在代际根目录建立管理锁，串行执行准备、切代和回收。Reader 以只读方式打开管理锁和代际清单，在其整个生命周期持有清单的共享锁。即使两个进程使用不同的 runtime 目录，回收者也必须先取得同一物理清单的排他锁，才能写回收标记。已有 Reader 持锁时返回 `GenerationBusy`。
 
-构造时固定相对根目录和运行目录的绝对位置；默认锁空间在根目录存在后按规范路径解析，根目录创建前后的 Store 共享租约。跨进程参与者使用一致的规范根路径与运行目录配置；跨容器将运行目录设为共享可写挂载，并保持根目录挂载路径一致。Reader 存活期间保持根目录位置稳定。升级时先结束旧版本 Reader 进程，再恢复旧代回收。
+外部 runtime 继续保存协调租约，默认位于系统临时目录的 `triviumdb-runtime/store-<hash>`，可用 `GenerationStore::with_runtime_dir(root, runtime_dir)` 指定可写位置。相对路径在构造时解析。容器间共享代际时，根目录挂载须支持跨进程文件锁。Reader 打开已有代际时对数据库目录保持零写。
+
+> 升级提醒：恢复旧代回收前，先结束仍使用旧版租约协议的进程。
 
 代际 ID 和数据库文件名必须是单一安全路径组件。`current.json` 保留为管理文件名。`prepare_generation()` 创建新的代际目录，已存在的代际返回 `TDB_GENERATION_BUSY`。旧 Reader 在切代后继续读取原代际，新 Reader 读取当前代际。调用方应在 Writer 关闭并移除非制品 `.wal/.lock` 后再分发代际。
 
@@ -1771,7 +1773,7 @@ db.index_text(id=42, text="Rust 在嵌入式领域取得突破")
 ### index_keyword — 建立精确关键词索引
 建立基于 AC 自动机 (Aho-Corasick) 的精确词汇匹配索引，极速锁定特征锚点。
 
-同一关键词可以关联多个节点。同节点的重复注册按小写规范化后去重，不重复加分；空关键词或不存在的节点会返回错误。删除节点时同步清理其正文、关键词和统计，包括事务删除及 WAL 删除回放。
+同一关键词可以关联多个节点。登记和查询都逐字符执行 Unicode 大小写折叠。例如，登记 `ΟΣ` 后可在 `ΟΣΑ` 中命中。每个节点对折叠后的同一词条只登记一次。空关键词和不存在的节点会返回错误。删除节点时同步清理其正文、关键词和统计，包括事务删除及 WAL 删除回放。
 
 **Python：**
 ```python

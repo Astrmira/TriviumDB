@@ -216,17 +216,20 @@ pub(crate) fn validate_declared_manifest(
 
 fn read_manifest(db_path: &str) -> Result<GenerationManifest> {
     let path = manifest_path(db_path);
-    let bytes =
-        read_bounded_metadata(&path).map_err(|error| TriviumError::ImmutableArtifactInvalid {
-            reason: format!(
-                "无法读取 {} (Could not read {}): {error}",
-                path.display(),
-                path.display()
-            ),
-        })?;
+    let bytes = read_bounded_metadata(&path).map_err(|error| manifest_io_error(&path, error))?;
     serde_json::from_slice(&bytes).map_err(|error| TriviumError::ImmutableArtifactInvalid {
         reason: format!("清单 JSON 无效 (Invalid manifest JSON): {error}"),
     })
+}
+
+pub(super) fn manifest_io_error(path: &Path, error: std::io::Error) -> TriviumError {
+    TriviumError::ImmutableArtifactInvalid {
+        reason: format!(
+            "无法读取 {} (Could not read {}): {error}",
+            path.display(),
+            path.display()
+        ),
+    }
 }
 
 fn validate_manifest_files(

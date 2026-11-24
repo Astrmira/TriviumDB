@@ -372,9 +372,9 @@ print(db.index_info())
 
 - Writer 始终在独立 generation 目录构建，不原地覆盖 Reader 正在 mmap 的文件。
 - 发布前调用 `publish_generation_manifest()`，再由 `GenerationStore::publish_current()` 原子切换。
-- Reader 使用 `GenerationStore::open_current()`，生命周期内持有外部 runtime 租约。
+- Reader 使用 `GenerationStore::open_current()`，生命周期内持有代际清单共享锁和外部 runtime 租约。
 - 回收旧代使用 `reclaim_generation()`；current 损坏、当前代或存在活跃 Reader 时均会拒绝。
-- 生产环境显式指定持久、可写且仅本机共享的 runtime lock 目录，不要把租约放在只读制品目录。
+- 将外部 runtime 指向独立可写目录。跨进程使用同一代际根目录时，根目录所在文件系统须支持共享锁和排他锁。
 - 多 Worker 默认使用无状态查询；ReadOnly/Immutable 会拒绝 refractory fatigue。
 - CRC32 仅用于损坏检测；跨主机不可信分发需在外层签名 manifest。
 

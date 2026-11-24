@@ -7,6 +7,83 @@ use triviumdb::index::quiver::{BqNavigationScorer, QuIVer, QuIVerConfig, QuIVerS
 use triviumdb::{Database, VectorType};
 
 #[test]
+fn 精确余弦在正负端点保持真实排名和过滤阈值() {
+    let dir = support::TestDir::new("exact_endpoints");
+    let query = [1., 2., 3.];
+    let mut db = Database::<f32>::open(&dir.file("db.tdb"), 3).unwrap();
+    for (id, vector) in [
+        (1, query),
+        (2, [1.0011, 2., 3.]),
+        (3, [-1., -2., -3.]),
+        (4, [-1.0011, -2., -3.]),
+    ] {
+        db.insert_with_id(id, &vector, json!({})).unwrap();
+    }
+    // 近邻的真实余弦约为 0.9999999599，舍入为紧邻 1 的较小 f32。
+    let near = f32::from_bits(1f32.to_bits() - 1);
+    let hits = db.search_exact(&query, 4).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>(),
+        [(1, 1.), (2, near), (4, -near), (3, -1.)]
+    );
+    let hits = db
+        .search_advanced(
+            &query,
+            &SearchConfig {
+                top_k: 4,
+                min_score: 1.,
+                expand_depth: 0,
+                ..Default::default()
+            }
+            .with_exact(true),
+        )
+        .unwrap();
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn 精确扫描的候选内存只取决于活跃向量() {
+    let dir = support::TestDir::new("sparse_exact");
+    let mut db = Database::<f32>::open_with_config(
+        &dir.file("db.tdb"),
+        Config {
+            dim: 1,
+            auto_build_quiver: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut tx = db.begin_tx();
+    for id in 1..=1024 {
+        tx.insert_with_id(id, &[1.], json!({"id":id}));
+    }
+    tx.commit().unwrap();
+    let mut tx = db.begin_tx();
+    for id in 1..1024 {
+        tx.delete(id);
+    }
+    tx.commit().unwrap();
+    db.set_memory_limit(db.estimated_memory() + 16 * 1024)
+        .unwrap();
+    let search = SearchConfig {
+        top_k: 1024,
+        expand_depth: 0,
+        ..Default::default()
+    }
+    .with_exact(true);
+    for hits in [
+        db.search_exact(&[1.], 1024).unwrap(),
+        db.search_advanced(&[1.], &search).unwrap(),
+    ] {
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (hits[0].id, hits[0].score, &hits[0].payload),
+            (1024, 1., &json!({"id":1024}))
+        );
+    }
+}
+
+#[test]
 fn 精确开关与默认阈值遵守跨语言搜索契约() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../contracts/search_entry_cases.json")).unwrap();

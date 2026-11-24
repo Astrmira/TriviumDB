@@ -135,7 +135,7 @@ while (!db.closeTimeout(0)) {
 
 ### 接口与返回值
 
-快照的 `generation_id` 保存为 manifest 中的代际标识。`GenerationStore` 的代际名和数据库文件名必须为单一路径组件，名称中的路径分隔符会被拒绝。当前代保护和 Reader 租约使用解析后的代际目录，Windows 上指向同一目录的大小写别名共享保护。
+快照的 `generation_id` 保存为 manifest 中的代际标识。`GenerationStore` 的代际名和数据库文件名必须为单一路径组件。当前代保护使用解析后的代际目录，Reader 持有不可变清单的共享文件锁。Windows 路径大小写别名和不同的外部 runtime 目录均受同一物理代际租约保护。
 
 | 能力 | Rust | Python | Node.js |
 | --- | --- | --- | --- |

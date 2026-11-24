@@ -20,6 +20,10 @@ use analyzer::tokenize;
 const TEXT_INDEX_MAGIC: &[u8; 4] = b"TIDX";
 pub const TEXT_INDEX_VERSION: u32 = 2;
 
+fn fold_keyword(text: &str) -> String {
+    unicase::UniCase::new(text).to_folded_case()
+}
+
 pub(crate) fn validate_bm25(k1: f32, b: f32) -> crate::Result<()> {
     if !k1.is_finite() || k1 <= 0.0 {
         return Err(crate::TriviumError::InvalidInput(
@@ -149,7 +153,7 @@ impl TextIndex {
 
     /// 注册一个高权重短元特征汇聚点（精准提取并置信度极高）
     pub fn add_keyword(&mut self, id: NodeId, keyword: &str) {
-        let kw = keyword.to_lowercase();
+        let kw = fold_keyword(keyword);
         if kw.is_empty() {
             return;
         }
@@ -467,10 +471,34 @@ impl TextIndex {
                 "文本索引的节点、词频或文档长度无效",
             ));
         }
+        // 已持久化的旧词尾 ς 与 σ 折叠到同一键；合并后统一排序、去重并重建匹配器。
+        let mut keywords = snapshot.keyword_to_nodes;
+        let mut changed = Vec::new();
+        keywords.retain(|word, ids| {
+            if word.is_ascii() && !word.bytes().any(|b| b.is_ascii_uppercase()) {
+                return true;
+            }
+            let folded = fold_keyword(word);
+            if &folded == word {
+                return true;
+            }
+            changed.push((folded, std::mem::take(ids)));
+            false
+        });
+        for (folded, ids) in changed {
+            match keywords.entry(folded) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ids);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().extend(ids)
+                }
+            }
+        }
         let mut index = Self {
             ac_matcher: OnceLock::new(),
             compile_lock: Default::default(),
-            keyword_to_nodes: snapshot.keyword_to_nodes,
+            keyword_to_nodes: keywords,
             keyword_nodes: HashSet::new(),
             bm25_tf: snapshot.bm25_tf,
             doc_lengths: snapshot.doc_lengths,
@@ -585,8 +613,8 @@ impl TextIndex {
         mut emit: impl FnMut(NodeId) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         if let Some(compiled) = self.ac_matcher.get() {
-            let query_lower = query.to_lowercase();
-            for mat in compiled.matcher.find_iter(&query_lower) {
+            let folded = fold_keyword(query);
+            for mat in compiled.matcher.find_iter(&folded) {
                 let kw = &compiled.keywords[mat.pattern()];
                 if let Some(nodes) = self.keyword_to_nodes.get(kw) {
                     for &id in nodes {
@@ -602,6 +630,25 @@ impl TextIndex {
 #[cfg(test)]
 mod ledger_tests {
     use super::*;
+
+    #[test]
+    fn 关键词按字符折叠并合并已有索引的等价词形() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("terms");
+        let mut index = TextIndex::new();
+        index.add_keyword(1, "ΟΣ");
+        index.add_keyword(2, "Straße");
+        assert_eq!(index.search_ac("ΟΣΑ"), HashMap::from([(1, 1.)]));
+        assert_eq!(index.search_ac("STRASSE"), HashMap::from([(2, 1.)]));
+        // 构造旧快照中实际保存的两种键，交叠的 posting 必须合并且每次只计一分。
+        index.keyword_to_nodes.insert("ος".into(), vec![1, 3]);
+        index.save_to_file(&path).unwrap();
+        let restored = TextIndex::load_from_file(&path).unwrap();
+        for text in ["ΟΣ", "ος", "ΟΣΑ"] {
+            assert_eq!(restored.search_ac(text), HashMap::from([(1, 1.), (3, 1.)]));
+        }
+        assert_eq!(restored.search_ac("Straße"), HashMap::from([(2, 1.)]));
+    }
 
     fn assert_allocations(index: &TextIndex) {
         // 独立遍历实际容器，核对增量账本；序列化重载允许容量不同。
