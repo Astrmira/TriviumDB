@@ -61,7 +61,9 @@ cargo bench --locked --profile release-contracts --bench bench_open
 
 默认查询采用 BQ 构图、无训练 SM-L2 导航和原始向量余弦精排。基准测试应记录实际评分模式、搜索宽度和有效精排预算，并对余弦与原生 L2 分别生成 ground truth。
 
-用 `scripts/prepare_all.py`、`scripts/convert_hdf5_to_f32.py` 或 `scripts/prepare_msmarco.py` 重算余弦参考答案时，脚本分块归一化，以双精度评分，同分按训练行号升序排列。重复运行会核对输入配置、文件尺寸和 SHA-256。旧缓存缺少校验信息时需要重新提供源数据。安装 NumPy、h5py 后，可用 `python tests/tools/test_ann_dataset.py` 验证数据准备和二进制转换。
+用 `scripts/prepare_all.py`、`scripts/convert_hdf5_to_f32.py` 或 `scripts/prepare_msmarco.py` 重算余弦参考答案时，脚本分块计算候选分数，再用原始向量的双精度乘积和展开求和复核所有可能进入 Top-K 的行。同分按训练行号升序排列。HDF5 转换器在训练和查询两份矩阵的每行范数均处于 1 ± 0.001 时将 `normalized` 记为真。预制二进制文件来自同一 Hub 提交，清单记录实际 SHA。发布前校验向量有限性与每行近邻 ID 的范围及唯一性。
+
+重复运行会核对准备工具版本、输入配置、文件尺寸和 SHA-256。旧版清单需要用源数据重新生成。安装 NumPy、h5py 后，可用 `python tests/tools/test_ann_dataset.py` 验证数据准备和二进制转换。
 
 索引模式与生命周期见 [QuIVer 架构说明](../docs/quiver.md)。历史 runner 仍可能使用 `TRIVIUM_*` 参数，以对应入口实际实现为准。
 

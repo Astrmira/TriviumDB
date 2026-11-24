@@ -54,23 +54,57 @@ fn cosine_similarity_wide(a: &[f32], b: &[f32]) -> f32 {
 pub(crate) struct CompensatedDot {
     sum: f64,
     residual: f64,
+    tail: Vec<f64>,
+}
+
+// 两个有限分量之和拆成舍入值与精确余项。f32 乘积及可寻址数量的总和均在 f64 指数范围内。
+#[inline]
+fn split_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let error = if a.abs() >= b.abs() {
+        (a - sum) + b
+    } else {
+        (b - sum) + a
+    };
+    (sum, error)
+}
+
+fn accumulate_partial(parts: &mut Vec<f64>, mut value: f64) {
+    let mut kept = 0;
+    for i in 0..parts.len() {
+        let (sum, error) = split_sum(value, parts[i]);
+        if error != 0.0 {
+            parts[kept] = error;
+            kept += 1;
+        }
+        value = sum;
+    }
+    parts.truncate(kept);
+    parts.push(value);
 }
 
 impl CompensatedDot {
     #[inline]
     pub(crate) fn add(&mut self, product: f64) {
-        let sum = self.sum + product;
-        self.residual += if self.sum.abs() >= product.abs() {
-            (self.sum - sum) + product
-        } else {
-            (product - sum) + self.sum
-        };
+        let (sum, error) = split_sum(self.sum, product);
         self.sum = sum;
+        if error != 0.0 {
+            let (residual, tail) = split_sum(self.residual, error);
+            self.residual = residual;
+            if tail != 0.0 {
+                accumulate_partial(&mut self.tail, tail);
+            }
+        }
     }
 
-    #[inline]
-    pub(crate) fn value(self) -> f64 {
-        self.sum + self.residual
+    pub(crate) fn value(mut self) -> f64 {
+        if self.tail.is_empty() {
+            return self.sum + self.residual;
+        }
+        // 仅二级补偿也产生舍入时分配展开项。抵消结束后从低位合并，再计算最终余弦。
+        accumulate_partial(&mut self.tail, self.residual);
+        accumulate_partial(&mut self.tail, self.sum);
+        self.tail.into_iter().sum()
     }
 }
 

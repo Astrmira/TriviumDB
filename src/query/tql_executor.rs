@@ -808,8 +808,17 @@ fn execute_binding_rows_inner<T: VectorType>(
     }
 
     if let Some(rank) = &query.rank {
-        results = apply_graph_first_rank(results, rank, memtable)
-            .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank))?;
+        results = rank_rows_by_node(
+            results,
+            rank,
+            &rank_vector(rank, memtable).map_err(|error| {
+                limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank)
+            })?,
+            memtable,
+            limits,
+            |row| (row, None),
+        )
+        .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank))?;
     }
 
     Ok((results, ordered_output))
@@ -2022,6 +2031,20 @@ fn return_reads_payload(kind: &ReturnExprKind, binding: &str) -> bool {
     }
 }
 
+fn predicate_reads_payload(predicate: &Predicate, binding: &str, default: Option<&str>) -> bool {
+    match predicate {
+        Predicate::Compare { left, right, .. } => {
+            expr_reads_payload(left, binding) || expr_reads_payload(right, binding)
+        }
+        Predicate::DocFilter { var, .. } => var.as_deref().or(default) == Some(binding),
+        Predicate::And(a, b) | Predicate::Or(a, b) => {
+            predicate_reads_payload(a, binding, default)
+                || predicate_reads_payload(b, binding, default)
+        }
+        Predicate::Not(inner) => predicate_reads_payload(inner, binding, default),
+    }
+}
+
 fn collect_single_edge_rows<T: VectorType>(
     query: &TqlQuery,
     pattern: &TqlPattern,
@@ -2128,10 +2151,26 @@ fn collect_single_edge_rows_inner<T: VectorType>(
         })
     };
     let mut predicate_vars = Vec::new();
+    let default_node = pattern.nodes.iter().find_map(|node| node.var.as_deref());
     if let Some(predicate) = &query.predicate {
-        let default_node = pattern.nodes.iter().find_map(|node| node.var.as_deref());
         super::tql_parser::predicate_vars(predicate, &mut predicate_vars, false, default_node);
     }
+    let predicate_endpoints = [left, right].map(|endpoint| {
+        endpoint
+            .var
+            .as_ref()
+            .filter(|var| predicate_vars.contains(var))
+            .map(|var| {
+                (
+                    var,
+                    query
+                        .predicate
+                        .as_ref()
+                        .is_some_and(|p| predicate_reads_payload(p, var, default_node)),
+                )
+            })
+    });
+    let need_edge = !count_only || predicate_vars.iter().any(|var| var == edge_var);
     let mut expanded = Vec::new();
     let mut budget = matching::WorkBudget::new(MAX_BUDGET, limits.query_control.as_ref());
     'anchors: for start in candidates {
@@ -2160,66 +2199,75 @@ fn collect_single_edge_rows_inner<T: VectorType>(
             let mut nodes = HashMap::new();
             let mut view = None;
             if query.predicate.is_some() || !count_only {
-                let edge_bytes = edge
-                    .label
-                    .len()
-                    .saturating_add(graph_id.map_or(0, str::len))
-                    .saturating_add(crate::storage::payload_store::query_clone_peak(
-                        &edge.metadata,
-                    ))
-                    .saturating_add(256);
-                let edge_lease = memory.temporary(edge_bytes)?;
-                let candidate = EdgeView {
-                    graph_id: graph_id.map(str::to_owned),
-                    source_id: source,
-                    target_id: target,
-                    label: edge.label.clone(),
-                    weight: edge.weight,
-                    metadata: edge.metadata.clone(),
-                };
+                let mut edge_lease = None;
+                if need_edge {
+                    let edge_bytes = edge
+                        .label
+                        .len()
+                        .saturating_add(graph_id.map_or(0, str::len))
+                        .saturating_add(crate::storage::payload_store::query_clone_peak(
+                            &edge.metadata,
+                        ))
+                        .saturating_add(256);
+                    edge_lease = Some(memory.temporary(edge_bytes)?);
+                    view = Some(EdgeView {
+                        graph_id: graph_id.map(str::to_owned),
+                        source_id: source,
+                        target_id: target,
+                        label: edge.label.clone(),
+                        weight: edge.weight,
+                        metadata: edge.metadata.clone(),
+                    });
+                }
                 if let Some(predicate) = &query.predicate {
                     // 谓词只访问端点身份与属性。候选的凭证随本次判定释放。
                     let mut leases = Vec::new();
-                    for (endpoint, id) in [(left, start), (right, end)] {
-                        if let Some(var) = &endpoint.var
-                            && predicate_vars.contains(var)
-                        {
-                            leases.push(
-                                memory.temporary(mt.payload_query_peak(id)?.saturating_add(256))?,
-                            );
-                            let payload = mt
-                                .try_get_payload(id)?
-                                .ok_or(TriviumError::NodeNotFound(id))?;
+                    for (endpoint, id) in predicate_endpoints.iter().zip([start, end]) {
+                        if let Some((var, needs_payload)) = *endpoint {
+                            leases.push(memory.temporary(256)?);
+                            let payload = if needs_payload {
+                                leases.push(memory.temporary(mt.payload_query_peak(id)?)?);
+                                let payload = mt
+                                    .try_get_payload(id)?
+                                    .ok_or(TriviumError::NodeNotFound(id))?;
+                                (*payload).clone()
+                            } else {
+                                serde_json::Value::Null
+                            };
                             nodes.insert(
                                 var.clone(),
                                 Node {
                                     id,
-                                    payload: (*payload).clone(),
+                                    payload,
                                     vector: Vec::new(),
                                     edges: Vec::new(),
                                 },
                             );
                         }
                     }
-                    let input = returning::Input::Nodes(&nodes, Some((edge_var, &candidate)));
-                    let default_node = pattern
-                        .nodes
-                        .iter()
-                        .filter_map(|node| node.var.as_ref())
-                        .find_map(|var| nodes.get(var));
-                    if !returning::matches_predicate(predicate, &input, &scope, default_node) {
+                    let input =
+                        returning::Input::Nodes(&nodes, view.as_ref().map(|e| (edge_var, e)));
+                    if !returning::matches_predicate(
+                        predicate,
+                        &input,
+                        &scope,
+                        default_node.and_then(|var| nodes.get(var)),
+                    ) {
                         continue;
                     }
                     nodes.clear();
                 }
                 if !count_only {
-                    edge_lease.retain();
-                    view = Some(candidate);
+                    if let Some(lease) = edge_lease {
+                        lease.retain();
+                    }
                     for (endpoint, id) in [(left, start), (right, end)] {
                         if let Some(var) = &endpoint.var {
                             nodes.insert(var.clone(), snapshot_endpoint(id, var)?);
                         }
                     }
+                } else {
+                    view = None;
                 }
             }
             matched = true;
@@ -2249,8 +2297,10 @@ fn collect_single_edge_rows_inner<T: VectorType>(
     }
     expanded.truncate(admit_input_rows(query, mt, limits, expanded.len())?);
     if let Some((rank, vector)) = ranking {
-        expanded = rank_rows_by_node(expanded, rank, &vector, mt, |row| &row.nodes)
-            .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank))?;
+        expanded = rank_rows_by_node(expanded, rank, &vector, mt, limits, |row| {
+            (&row.nodes, row.edge.as_ref())
+        })
+        .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank))?;
     }
     Ok(expanded)
 }
@@ -3090,14 +3140,6 @@ fn runtime_to_tql_value<T: VectorType>(
     })
 }
 
-fn apply_graph_first_rank<T: VectorType>(
-    rows: TqlResult<T>,
-    rank: &RankClause,
-    mt: &MemTable<T>,
-) -> Result<TqlResult<T>, TriviumError> {
-    rank_rows_by_node(rows, rank, &rank_vector(rank, mt)?, mt, |row| row)
-}
-
 fn rank_vector<T: VectorType>(rank: &RankClause, mt: &MemTable<T>) -> Result<Vec<T>, TriviumError> {
     if rank.vector.len() != mt.dim() {
         return Err(TriviumError::DimensionMismatch {
@@ -3114,31 +3156,44 @@ fn rank_vector<T: VectorType>(rank: &RankClause, mt: &MemTable<T>) -> Result<Vec
     Ok(query_vector)
 }
 
-fn rank_rows_by_node<T: VectorType, R, F: Fn(&R) -> &HashMap<String, Node<T>>>(
+fn rank_rows_by_node<T: VectorType, R, F>(
     rows: Vec<R>,
     rank: &RankClause,
     query_vector: &[T],
     mt: &MemTable<T>,
+    limits: &TqlLimits,
     bindings: F,
-) -> Result<Vec<R>, TriviumError> {
+) -> Result<Vec<R>, TriviumError>
+where
+    F: Fn(&R) -> (&HashMap<String, Node<T>>, Option<&EdgeView>),
+{
     let mut canonical = BTreeMap::<NodeId, (Vec<NodeId>, R)>::new();
     for row in rows {
-        let nodes = bindings(&row);
+        limits.check_cancelled()?;
+        let (nodes, edge) = bindings(&row);
         let anchor = nodes.get(&rank.var).ok_or_else(|| {
             TriviumError::QueryExecution(format!("RANK 变量 {} 未在 MATCH 中绑定", rank.var))
         })?;
-        let mut bindings: Vec<(&str, NodeId)> = nodes
+        let mut variables: Vec<(&str, NodeId)> = nodes
             .iter()
             .map(|(var, node)| (var.as_str(), node.id))
             .collect();
-        bindings.sort_unstable();
-        let binding_key: Vec<NodeId> = bindings.into_iter().map(|(_, id)| id).collect();
+        variables.sort_unstable();
+        let binding_key: Vec<NodeId> = variables.into_iter().map(|(_, id)| id).collect();
         match canonical.entry(anchor.id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert((binding_key, row));
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                if binding_key < entry.get().0 {
+                let (key, previous) = entry.get();
+                if binding_key
+                    .cmp(key)
+                    .then_with(|| {
+                        edge.map(EdgeView::identity)
+                            .cmp(&bindings(previous).1.map(EdgeView::identity))
+                    })
+                    .is_lt()
+                {
                     entry.insert((binding_key, row));
                 }
             }
@@ -3149,24 +3204,39 @@ fn rank_rows_by_node<T: VectorType, R, F: Fn(&R) -> &HashMap<String, Node<T>>>(
             "GraphFirst anchor 数量超过预算 {MAX_BUDGET}"
         )));
     }
-    let mut ranked = Vec::with_capacity(canonical.len());
+    // 分数和节点身份构成全序。仅保留前 K 行，输出过程逐行响应取消。
+    let mut ranked = BTreeMap::new();
+    #[cfg(feature = "test-hooks")]
+    crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::GraphFirstScore);
     for (anchor_id, (_, row)) in canonical {
+        limits.check_cancelled()?;
         let vector = mt.get_vector(anchor_id).ok_or_else(|| {
             TriviumError::QueryExecution(format!("RANK anchor {anchor_id} 缺少向量"))
         })?;
         let score = T::similarity(query_vector, vector);
         if score.is_finite() {
-            ranked.push((score, anchor_id, row));
+            let candidate = crate::index::exact::Candidate {
+                score,
+                id: anchor_id,
+            };
+            if ranked.len() < rank.top_k
+                || ranked
+                    .last_key_value()
+                    .is_some_and(|(worst, _)| candidate < *worst)
+            {
+                if ranked.len() == rank.top_k {
+                    ranked.pop_last();
+                }
+                ranked.insert(candidate, row);
+            }
         }
     }
-    ranked.sort_by(|left, right| {
-        right
-            .0
-            .total_cmp(&left.0)
-            .then_with(|| left.1.cmp(&right.1))
-    });
-    ranked.truncate(rank.top_k);
-    Ok(ranked.into_iter().map(|(_, _, row)| row).collect())
+    let mut output = Vec::with_capacity(ranked.len());
+    for row in ranked.into_values() {
+        limits.check_cancelled()?;
+        output.push(row);
+    }
+    Ok(output)
 }
 
 // ═══════════════════════════════════════════════════════════════════════

@@ -992,6 +992,41 @@ fn 加权混合检索端点与原始向量排序和文本匹配一致() {
 }
 
 #[test]
+fn 精确检索与图精排保留多层抵消后的可表示分数() {
+    let dir = support::TestDir::new("exact_nested_cancellation");
+    let path = dir.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 5).unwrap();
+    let (h, m) = (2f32.powi(120), 2f32.powi(60));
+    for (id, center) in [(1, 0.), (2, 1.), (3, -1.)] {
+        db.insert_with_id(id, &[h, m, center, -m, -h], json!({}))
+            .unwrap();
+    }
+    // 点积分别为 0、1、−1；后两行的范数相等，按勾股式独立计算。
+    let expected = (1.
+        / (5f64.sqrt() * (2. * f64::from(h).powi(2) + 2. * f64::from(m).powi(2) + 1.).sqrt()))
+        as f32;
+    for reopen in [false, true] {
+        if reopen {
+            db.close().unwrap();
+            db = Database::open_read_only(&path, 5).unwrap();
+        }
+        let scores = db.search_exact(&[1.; 5], 3).unwrap();
+        assert_eq!(
+            scores.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>(),
+            [(2, expected), (1, 0.), (3, -expected)]
+        );
+        assert_eq!(db.search_exact(&[1.; 5], 1).unwrap()[0].id, 2);
+        let result = db
+            .tql("MATCH (n) RANK n BY VECTOR [1,1,1,1,1] TOP 1 RETURN n")
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(
+            matches!(&result[0]["n"], triviumdb::query::tql_executor::TqlValue::Node(n) if n.id == 2)
+        );
+    }
+}
+
+#[test]
 fn 精确余弦在大分量抵消后保留小分量排名() {
     let dir = support::TestDir::new("exact_cancellation");
     let mut db = Database::<f32>::open(&dir.file("db.tdb"), 4).unwrap();

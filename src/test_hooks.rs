@@ -68,6 +68,7 @@ pub enum ConcurrencyPoint {
     PelorusBeforeLazyRebuild,
     MigrationCommitted,
     TqlPathStep,
+    GraphFirstScore,
     BeforeTqlProjection,
     PropertyIndexBuildRow,
     ConsoleBeforeCommit,

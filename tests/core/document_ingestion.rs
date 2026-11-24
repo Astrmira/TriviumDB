@@ -192,6 +192,39 @@ fn begin(id: &str, document_id: &str, content: &str, expected: Value) -> Value {
 }
 
 #[test]
+fn Markdown紧凑与松散嵌套块均保留词边界及原文映射() {
+    let dir = TestDir::new("markdown_nested_blocks");
+    let mut db =
+        Database::<f32>::open_with_config(&dir.file("data.tdb"), config(StorageMode::Rom)).unwrap();
+    for raw in [
+        "- Parent\n  - Child",
+        "- Parent\n\n  - Child",
+        "- Parent\n  > Child",
+        "- Parent\n  - **Child**",
+    ] {
+        let parsed: parsing::ParsedDocument =
+            serde_json::from_value(parse(&mut db, "list.md", raw)).unwrap();
+        assert_eq!(parsed.text, "Parent\nChild\n", "{raw}");
+        parsed.validate().unwrap();
+        for word in ["Parent", "Child"] {
+            let start = parsed.text.find(word).unwrap();
+            let mapping = parsed
+                .source
+                .mappings
+                .iter()
+                .find(|m| {
+                    m.kind == SourceMapKind::Exact
+                        && m.text_start <= start
+                        && start + word.len() <= m.text_end
+                })
+                .unwrap();
+            let offset = mapping.source_start + start - mapping.text_start;
+            assert_eq!(&raw[offset..offset + word.len()], word);
+        }
+    }
+}
+
+#[test]
 fn Markdown引用与列表HTML逐段回映射正文和实体() {
     let dir = TestDir::new("markdown-html-discontinuous-source");
     let mut db =

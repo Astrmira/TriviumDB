@@ -9,7 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ann_dataset import atomic_output, exact_groundtruth, sha256, verified_files
+from ann_dataset import (PREPARATION_VERSION, atomic_output, exact_groundtruth, matrix_blocks,
+                         sha256, validate_neighbors, verified_files)
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -54,8 +55,7 @@ def validate_arrays(train, test, groundtruth):
         raise ValueError("Ground truth 必须是 Q×10")
     if not np.isfinite(train).all() or not np.isfinite(test).all():
         raise ValueError("向量包含 NaN 或 Inf")
-    if np.any(groundtruth < 0) or np.any(groundtruth >= len(train)):
-        raise ValueError("Ground truth 包含越界 ID")
+    validate_neighbors(groundtruth, len(train))
 
 
 def atomic_write(path, array):
@@ -84,7 +84,7 @@ def convert_one(src, prefix, output_dir, max_train, force):
                 or min(train_shape[1], test_shape[0]) < 1 or train_count < 10):
             raise ValueError("训练与查询形状无效 (Invalid training or query shape)")
         dim, n_test = test_shape[1], test_shape[0]
-        identity = {"prefix": prefix, "source": source_info, "max_train": max_train, "dim": dim,
+        identity = {"preparation_version": PREPARATION_VERSION, "prefix": prefix, "source": source_info, "max_train": max_train, "dim": dim,
                     "n_train": train_count, "n_test": n_test, "groundtruth_k": 10, "metric": "cosine"}
         sizes = {"train": train_count * dim * 4, "test": n_test * dim * 4, "groundtruth": n_test * 10 * 4}
         if not force and manifest_path.is_file():
@@ -98,10 +98,15 @@ def convert_one(src, prefix, output_dir, max_train, force):
                 return
         train = source["train"][:train_count].astype("<f4")
         test = source["test"][:].astype("<f4")
-        neighbors = source["neighbors"][:, :10].astype("<i4")
-    if source_train_count > train_count or np.any(neighbors >= train_count):
+        neighbors = source["neighbors"][:, :10]
+    validate_neighbors(neighbors, source_train_count)
+    if neighbors.shape != (n_test, 10):
+        raise ValueError("参考答案矩阵尺寸不一致 (Inconsistent ground truth shape)")
+    if source_train_count > train_count:
         print(f"  原始 Ground truth 不适用于前 {train_count} 条训练向量，正在重新计算")
         neighbors = exact_groundtruth(train, test)
+    else:
+        neighbors = neighbors.astype("<i4", copy=False)
     validate_arrays(train, test, neighbors)
     output_dir.mkdir(parents=True, exist_ok=True)
     atomic_write(paths["train"], train)
@@ -111,7 +116,9 @@ def convert_one(src, prefix, output_dir, max_train, force):
         "schema_version": 1,
         "name": prefix.replace("_", "-"),
         **identity,
-        "normalized": bool(np.allclose(np.linalg.norm(train[:1000].astype(np.float64), axis=1), 1.0, atol=1e-3)),
+        "normalized": all(np.allclose(np.linalg.norm(block.astype(np.float64), axis=1), 1.0,
+                                      rtol=0., atol=1e-3)
+                          for matrix in (train, test) for block in matrix_blocks(matrix)),
         "dtype": {"train": "float32", "test": "float32", "groundtruth": "int32"},
         "byte_order": "little",
         "files": {key: {"name": path.name, "sha256": sha256(path)} for key, path in paths.items()},

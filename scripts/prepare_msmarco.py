@@ -6,11 +6,12 @@ import argparse
 import itertools
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from ann_dataset import atomic_output, exact_groundtruth, sha256, verified_files
+from ann_dataset import PREPARATION_VERSION, atomic_output, checked_vector, exact_groundtruth, sha256, verified_files
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,9 +51,7 @@ def choose_embedding(row, explicit, dim):
 
 
 def normalized_vector(value, dim):
-    vector = np.asarray(value, dtype=np.float32)
-    if vector.shape != (dim,) or not np.isfinite(vector).all():
-        raise ValueError(f"embedding 必须是有限的 {dim} 维向量，实际 shape={vector.shape}")
+    vector = checked_vector(value, dim)
     wide = vector.astype(np.float64)
     norm = np.linalg.norm(wide)
     if norm == 0:
@@ -68,7 +67,7 @@ def cache_matches(output_dir, prefix, args, size, paths):
         info = json.loads(path.read_text(encoding="utf-8"))
     except ValueError:
         return False
-    expected = {"prefix": prefix, "reference_precision": "float64", "dim": args.dim,
+    expected = {"prefix": prefix, "preparation_version": PREPARATION_VERSION, "reference_precision": "float64", "dim": args.dim,
                 "n_train": size, "n_test": args.queries, "groundtruth_k": args.top_k,
                 "train_offset": 0, "query_offset": max(args.sizes)}
     if not isinstance(info, dict) or any(info.get(k) != v for k, v in expected.items()):
@@ -86,6 +85,7 @@ def cache_matches(output_dir, prefix, args, size, paths):
 def write_manifest(output_dir, prefix, args, embedding_column, n_train, paths):
     manifest = {
         "schema_version": 1,
+        "preparation_version": PREPARATION_VERSION,
         "reference_precision": "float64",
         "name": prefix.replace("msmarco", "msmarco-"),
         "prefix": prefix,
@@ -149,46 +149,41 @@ def main():
     first = next(iterator)
     embedding_column = choose_embedding(first, args.embedding_column, args.dim)
     max_size = max(args.sizes)
-    temporary_train = args.output_dir / ".msmarco_train.tmp"
-    query_path = args.output_dir / ".msmarco_queries.tmp"
+    total = max_size + args.queries
+    queries = np.empty((args.queries, args.dim), dtype="<f4")
     rows_written = 0
-    with temporary_train.open("wb") as train_handle, query_path.open("wb") as query_handle:
-        for index, row in enumerate(itertools.chain([first], iterator)):
-            vector = normalized_vector(row[embedding_column], args.dim).astype("<f4")
+    with tempfile.TemporaryFile(dir=args.output_dir) as train_handle:
+        for index, row in enumerate(itertools.islice(itertools.chain([first], iterator), total)):
+            vector = normalized_vector(row[embedding_column], args.dim)
             if index < max_size:
                 vector.tofile(train_handle)
-            elif index < max_size + args.queries:
-                vector.tofile(query_handle)
             else:
-                break
+                queries[index - max_size] = vector
             rows_written = index + 1
             if (index + 1) % 100_000 == 0:
                 print(f"  已读取 {index + 1}/{max_size + args.queries} 条向量")
-    if rows_written < max_size + args.queries:
-        raise ValueError(f"数据源不足 {max_size + args.queries} 条向量，实际读取 {rows_written} 条")
-    queries = np.memmap(query_path, dtype="<f4", mode="r", shape=(args.queries, args.dim))
-    for size, prefix in prefixes.items():
-        paths = all_paths[size]
-        with temporary_train.open("rb") as source, atomic_output(paths["train"]) as target:
-            remaining = size * args.dim * 4
-            while remaining:
-                block = source.read(min(8 * 1024 * 1024, remaining))
-                if not block:
-                    raise ValueError("临时训练文件提前结束")
-                target.write(block)
-                remaining -= len(block)
-        with atomic_output(paths["test"]) as target:
-            queries.tofile(target)
-        train = np.memmap(paths["train"], dtype="<f4", mode="r", shape=(size, args.dim))
-        groundtruth = exact_groundtruth(train, queries, args.top_k, args.query_batch, args.base_batch)
-        del train
-        with atomic_output(paths["groundtruth"]) as target:
-            groundtruth.tofile(target)
-        write_manifest(args.output_dir, prefix, args, embedding_column, size, paths)
-        print(f"  [完成] {prefix}: {size}×{args.dim}, queries={args.queries}, K={args.top_k}")
-    del queries
-    temporary_train.unlink(missing_ok=True)
-    query_path.unlink(missing_ok=True)
+        if rows_written < total:
+            raise ValueError(f"数据源不足 {total} 条向量，实际读取 {rows_written} 条 (Insufficient vectors)")
+        for size, prefix in prefixes.items():
+            paths = all_paths[size]
+            train_handle.seek(0)
+            with atomic_output(paths["train"]) as target:
+                remaining = size * args.dim * 4
+                while remaining:
+                    block = train_handle.read(min(8 * 1024 * 1024, remaining))
+                    if not block:
+                        raise ValueError("临时训练文件提前结束 (Truncated training file)")
+                    target.write(block)
+                    remaining -= len(block)
+            with atomic_output(paths["test"]) as target:
+                queries.tofile(target)
+            train = np.memmap(paths["train"], dtype="<f4", mode="r", shape=(size, args.dim))
+            groundtruth = exact_groundtruth(train, queries, args.top_k, args.query_batch, args.base_batch)
+            del train
+            with atomic_output(paths["groundtruth"]) as target:
+                groundtruth.tofile(target)
+            write_manifest(args.output_dir, prefix, args, embedding_column, size, paths)
+            print(f"  [完成] {prefix}: {size}×{args.dim}, queries={args.queries}, K={args.top_k}")
 
 
 if __name__ == "__main__":

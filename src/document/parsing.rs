@@ -595,6 +595,7 @@ fn markdown(writer: &mut Writer<'_>) -> Result<()> {
                 }
                 let kind = markdown_kind(&tag);
                 if let Some(kind) = kind {
+                    writer.newline(range.start)?;
                     let parent = open
                         .last()
                         .map(|(_, index)| *index)

@@ -26,6 +26,7 @@
     {"name":"graph-with-default","dtypes":["f32","f16","u64"],"query":"GRAPH {graph_ids:['words'],include_default:true} MATCH (a)-[e:rel]->(b) RETURN a.id AS a,b.id AS b,e.graph_id AS graph,e.weight AS weight ORDER BY b","expected":[{"a":"11","b":"21","graph":"words","weight":2.0},{"a":"11","b":"31","graph":null,"weight":50.0}]},
     {"name":"graph-stage-membership","dtypes":["f32","f16","u64"],"query":"GRAPH {graph_ids:['words']} FIND {data:{$exists:true}} WITH _ AS seed degree seed AS ranked RETURN ranked.id AS id,graph_score(ranked) AS score ORDER BY id","expected":[{"id":"11","score":0.5},{"id":"21","score":0.5},{"id":"31","score":0.0}]},
     {"name":"graph-nonmember","dtypes":["f32","f16","u64"],"query":"GRAPH {graph_ids:['words']} MATCH (n {id:10}) RETURN n.id AS id","expected":[]},
-    {"name":"graph-distinct-identity","dtypes":["f32","f16","u64"],"query":"GRAPH {graph_ids:['words','events']} MATCH (a)-[e:rel]->(b) RETURN DISTINCT COUNT(e) AS total","expected":[{"total":3}]}
+    {"name":"graph-distinct-identity","dtypes":["f32","f16","u64"],"query":"GRAPH {graph_ids:['words','events']} MATCH (a)-[e:rel]->(b) RETURN DISTINCT COUNT(e) AS total","expected":[{"total":3}]},
+    {"name":"graph-ranked-edge","dtypes":["f32","f16"],"query":"GRAPH {graph_ids:['words','events']} MATCH (a)-[e:rel]->(b) WHERE a.id == 11 RANK a BY VECTOR [1,0] TOP 1 RETURN e.graph_id AS graph,e.weight AS weight","expected":[{"graph":"events","weight":9.0}]}
   ]
 }

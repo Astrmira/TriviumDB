@@ -590,7 +590,7 @@ LIMIT 10 OFFSET 5
 执行语义固定为：
 
 1. `MATCH` 与 `WHERE` 先生成合法绑定行；
-2. 按 `RANK` 变量的 NodeId 去重，同一 anchor 的多条路径只保留变量名顺序下 NodeId 元组最小的规范行；
+2. 按 `RANK` 变量的 NodeId 去重。同一 anchor 优先保留按变量名排列后 NodeId 元组最小的行。若节点绑定也相同，依次按具名边的图 ID、源节点 ID、目标节点 ID 和标签取最小值，默认图排在命名图之前；
 3. 在 anchor 集合内精确评分，按 score 降序、NodeId 升序稳定取 Top-K；
 4. 执行聚合或 DISTINCT、显式 `ORDER BY`、`OFFSET`、`LIMIT` 和投影裁剪。
 

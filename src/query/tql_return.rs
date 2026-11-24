@@ -33,15 +33,9 @@ fn compare_input_identity<T>(
 ) -> std::cmp::Ordering {
     match (left, right) {
         (Input::Nodes(a, x), Input::Nodes(b, y)) => {
-            let edge_key = |edge: &EdgeView| (edge.source_id, edge.target_id);
-            let edge_order = match (x, y) {
-                (Some((_, x)), Some((_, y))) => x
-                    .graph_id
-                    .cmp(&y.graph_id)
-                    .then_with(|| edge_key(x).cmp(&edge_key(y)))
-                    .then_with(|| x.label.cmp(&y.label)),
-                _ => x.is_some().cmp(&y.is_some()),
-            };
+            let edge_order = x
+                .map(|(_, e)| e.identity())
+                .cmp(&y.map(|(_, e)| e.identity()));
             edge_order.then_with(|| match entry {
                 QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } => pattern
                     .nodes

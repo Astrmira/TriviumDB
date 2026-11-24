@@ -29,7 +29,8 @@ import time
 import numpy as np
 from pathlib import Path
 
-from ann_dataset import atomic_output, exact_groundtruth, sha256, unit_rows, verified_files
+from ann_dataset import (PREPARATION_VERSION, atomic_output, checked_vector, exact_groundtruth,
+                         matrix_blocks, sha256, unit_rows, validate_neighbors, verified_files)
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -180,7 +181,10 @@ def check_exists(cfg):
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(manifest, dict) or manifest.get("preparation") != cfg
+                or manifest.get("preparation_version") != PREPARATION_VERSION
                 or manifest.get("dim") != cfg["dim"]):
+            return False
+        if cfg["source"] == "hf_bin" and not valid_revision(manifest.get("source_revision")):
             return False
         train, test, k = manifest["n_train"], manifest["n_test"], manifest["groundtruth_k"]
         if (any(type(n) is not int for n in (train, test, k)) or not TOP_K <= k <= train
@@ -195,9 +199,8 @@ def check_exists(cfg):
         return False
 
 
-def publish_manifest(cfg):
-    prefix, dim = cfg["prefix"], cfg["dim"]
-    paths = dataset_files(prefix)
+def validate_files(cfg, paths):
+    dim = cfg["dim"]
     train, extra_train = divmod(paths["train"].stat().st_size, dim * 4)
     test, extra_test = divmod(paths["test"].stat().st_size, dim * 4)
     if extra_train or extra_test or train < TOP_K or test < 1:
@@ -205,15 +208,33 @@ def publish_manifest(cfg):
     k, extra = divmod(paths["groundtruth"].stat().st_size, test * 4)
     if extra or not TOP_K <= k <= train or (cfg["source"] != "hf_bin" and k != TOP_K):
         raise ValueError("参考答案矩阵尺寸不一致 (Inconsistent ground truth shape)")
-    gt = np.memmap(paths["groundtruth"], dtype="<i4", mode="r", shape=(test, k))
-    if gt.min() < 0 or gt.max() >= train:
-        raise ValueError("参考答案包含越界 ID (Ground truth ID out of range)")
-    manifest = {"schema_version": 1, "prefix": prefix, "preparation": cfg, "metric": "cosine",
+    for key, rows in (("train", train), ("test", test)):
+        vectors = np.memmap(paths[key], dtype="<f4", mode="r", shape=(rows, dim))
+        if any(not np.isfinite(block).all() for block in matrix_blocks(vectors)):
+            raise ValueError(f"{key} 包含非有限向量 (Non-finite vector)")
+    validate_neighbors(np.memmap(paths["groundtruth"], dtype="<i4", mode="r", shape=(test, k)), train)
+    return train, test, k
+
+
+def valid_revision(revision):
+    return isinstance(revision, str) and len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)
+
+
+def publish_manifest(cfg, source_revision=None):
+    prefix, dim = cfg["prefix"], cfg["dim"]
+    paths = dataset_files(prefix)
+    train, test, k = validate_files(cfg, paths)
+    manifest = {"schema_version": 1, "preparation_version": PREPARATION_VERSION,
+                "prefix": prefix, "preparation": cfg, "metric": "cosine",
                 "n_train": train, "n_test": test, "dim": dim, "groundtruth_k": k,
                 "files": {key: {"name": file.name, "sha256": sha256(file)} for key, file in paths.items()}}
     path = ROOT / f"{prefix}_manifest.json"
     if cfg["source"] == "hdf5":
         manifest["source_sha256"] = sha256(ROOT / cfg["hdf5"])
+    if cfg["source"] == "hf_bin":
+        if not valid_revision(source_revision):
+            raise ValueError("缺少数据源提交 (Missing dataset commit)")
+        manifest["source_revision"] = source_revision
     with atomic_output(path) as output:
         output.write((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
@@ -227,6 +248,7 @@ def save_dataset(prefix, train, test, gt):
     if (train.ndim != 2 or test.ndim != 2 or train.shape[1] != test.shape[1]
             or gt.shape != (len(test), TOP_K)):
         raise ValueError("数据集数组形状无效 (Invalid dataset array shapes)")
+    validate_neighbors(gt, len(train))
     save_binary(train_path, train.astype("<f4", copy=False), "f32")
     save_binary(test_path, test.astype("<f4", copy=False), "f32")
     save_binary(gt_path, gt.astype("<i4", copy=False), "i32")
@@ -247,7 +269,7 @@ def process_hdf5(cfg):
     with h5py.File(str(hdf5_path), "r") as f:
         train = np.array(f["train"], dtype=np.float32)
         test = np.array(f["test"], dtype=np.float32)
-        neighbors = np.array(f["neighbors"], dtype=np.int32)
+        neighbors = f["neighbors"][:, :TOP_K] if cfg["metric"] != "euclidean" else None
 
     if train.ndim != 2 or train.shape[1] != cfg["dim"]:
         raise ValueError("源数据维度不符 (Source vector dimension mismatch)")
@@ -263,7 +285,7 @@ def process_hdf5(cfg):
         gt = compute_groundtruth(train, test, TOP_K)
     else:
         # angular 数据集直接用 HDF5 里的 GT
-        gt = neighbors[:, :TOP_K].astype(np.int32)
+        gt = neighbors
 
     save_dataset(cfg["prefix"], train, test, gt)
 
@@ -276,7 +298,11 @@ def process_huggingface(cfg):
     n_total = cfg["n_train"] + cfg["n_test"]
     dim = cfg["dim"]
     emb_col = cfg["embedding_col"]
-    is_binary = cfg.get("binary_vector", False)
+    def embedding(row):
+        value = row[emb_col]
+        if cfg.get("binary_vector", False):
+            value = json.loads(value)
+        return checked_vector(value, dim)
 
     if cfg.get("streaming", False):
         # Streaming 模式：逐条读取，适合超大数据集
@@ -286,14 +312,7 @@ def process_huggingface(cfg):
         count = 0
 
         for row in tqdm(ds, total=n_total, desc="  提取向量"):
-            emb = row[emb_col]
-            if is_binary:
-                import json
-                all_emb[count] = np.array(json.loads(emb), dtype=np.float32)
-            elif isinstance(emb, list):
-                all_emb[count] = np.array(emb, dtype=np.float32)
-            else:
-                all_emb[count] = emb.astype(np.float32)
+            all_emb[count] = embedding(row)
             count += 1
             if count >= n_total:
                 break
@@ -314,11 +333,7 @@ def process_huggingface(cfg):
         indices = np.random.permutation(total_rows)[:n_total]
 
         for i, idx in enumerate(tqdm(indices, desc="  提取向量")):
-            emb = ds[int(idx)][emb_col]
-            if isinstance(emb, list):
-                all_emb[i] = np.array(emb, dtype=np.float32)
-            else:
-                all_emb[i] = emb.astype(np.float32)
+            all_emb[i] = embedding(ds[int(idx)])
 
     # 随机打乱 → 切分 train/test
     np.random.seed(42)
@@ -337,31 +352,26 @@ def process_huggingface(cfg):
 
 def process_hf_bin(cfg):
     """从 HuggingFace Hub 下载预计算好的 raw binary 格式数据集"""
-    from huggingface_hub import hf_hub_download
+    from huggingface_hub import snapshot_download
     import shutil
 
     repo_id = cfg["hf_id"]
     prefix = cfg["prefix"]
 
-    # 预估要下载的三个文件映射
-    files_to_download = {
-        f"{prefix}_train.f32": ROOT / f"{prefix}_train.f32",
-        f"{prefix}_test.f32": ROOT / f"{prefix}_test.f32",
-        f"{prefix}_groundtruth.i32": ROOT / f"{prefix}_groundtruth.i32",
-    }
-
-    for repo_file, local_path in files_to_download.items():
-        print(f"  正在下载 {repo_file} 并保存到 {local_path}...")
-        downloaded_path = hf_hub_download(
-            repo_id=repo_id,
-            filename=repo_file,
-            repo_type="dataset"
-        )
-        # 将缓存文件拷贝到目标位置
-        with open(downloaded_path, "rb") as source, atomic_output(local_path) as output:
+    paths = dataset_files(prefix)
+    # Hub 默认缓存的快照目录以实际提交 SHA 命名，三个文件由同次快照解析取得。
+    snapshot = Path(snapshot_download(repo_id=repo_id, repo_type="dataset", revision=cfg.get("revision"),
+                                      allow_patterns=[path.name for path in paths.values()]))
+    if not valid_revision(snapshot.name):
+        raise ValueError("无法识别数据快照提交 (Invalid dataset snapshot commit)")
+    downloaded = {key: snapshot / path.name for key, path in paths.items()}
+    validate_files(cfg, downloaded)
+    for key, local_path in paths.items():
+        with downloaded[key].open("rb") as source, atomic_output(local_path) as output:
             shutil.copyfileobj(source, output, length=8 << 20)
         mb = local_path.stat().st_size / 1024 / 1024
-        print(f"  [OK] {repo_file} ({mb:.1f} MB)")
+        print(f"  [OK] {local_path.name} ({mb:.1f} MB)")
+    return snapshot.name
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -396,8 +406,8 @@ def process_one(name, cfg):
         return False
 
     t0 = time.time()
-    processor(cfg)
-    publish_manifest(cfg)
+    revision = processor(cfg)
+    publish_manifest(cfg, revision)
     print(f"  [完成] 耗时 {time.time() - t0:.1f}s")
     return True
 

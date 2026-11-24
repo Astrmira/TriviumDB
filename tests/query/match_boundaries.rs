@@ -424,6 +424,35 @@ fn chain(length: u64, branches: bool) -> MemTable<f32> {
 }
 
 #[test]
+fn 图精排按完整具名边身份选择代表行() {
+    let root = TestDir::new("ranked_edge_identity");
+    let path = root.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 1).unwrap();
+    for id in 1..=20 {
+        db.insert_with_id(id, &[1.], json!({"selected": id == 2}))
+            .unwrap();
+    }
+    for (source, target, label) in [(2, 1, "a"), (1, 2, "z"), (1, 2, "a")] {
+        db.link(source, target, label, 1.).unwrap();
+    }
+    for phase in 0..3 {
+        if phase == 1 {
+            db.create_index("selected").unwrap();
+        }
+        if phase == 2 {
+            db.close().unwrap();
+            db = Database::open_read_only(&path, 1).unwrap();
+        }
+        for suffix in ["", " LIMIT 1"] {
+            let rows = db.tql(&format!("MATCH (a)-[e]-(b {{selected:true}}) WHERE a.id == 1 RANK a BY VECTOR [1] TOP 1 RETURN e.source AS s,e.target AS t,e.label AS l{suffix}")).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((number(&rows[0]["s"]), number(&rows[0]["t"])), (1, 2));
+            assert!(matches!(&rows[0]["l"], TqlValue::String(label) if label == "a"));
+        }
+    }
+}
+
+#[test]
 fn 轻量计数在重开后保持行重数且不读取正文() {
     let root = TestDir::new("cold_count");
     let path = root.file("data.tdb");
@@ -454,6 +483,14 @@ fn 轻量计数在重开后保持行重数且不读取正文() {
     let before = db.payload_memory_stats();
     for (query, expected) in [
         ("MATCH (n) RETURN COUNT(*) AS total", 8),
+        (
+            "MATCH (a)-[e]->(b) WHERE a.id == 1 AND b.id == 2 RETURN COUNT(*) AS total",
+            2,
+        ),
+        (
+            "MATCH (a)-[e]->(b) WHERE a.id == 2 OR NOT (b.id == 2) RETURN COUNT(*) AS total",
+            0,
+        ),
         (
             "MATCH (a)-[e]->(b) RETURN COUNT(*) AS total ORDER BY total",
             2,
