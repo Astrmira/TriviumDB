@@ -51,6 +51,21 @@ def queries(db):
 
 
 def run_retrieval_fields(root):
+    db = triviumdb.TriviumDB(str(Path(root) / "rounded-f32.tdb"), dim=2)
+    try:
+        db.insert_with_id(1, [18014399583223809, -18014399583223809], {})
+        assert db.get(1).vector == [18014400656965632.0, -18014400656965632.0]
+    finally:
+        db.close()
+    db = triviumdb.TriviumDB(str(Path(root) / "integer-centroid.tdb"), dim=1, dtype="u64")
+    try:
+        db.insert_with_id(1, [16777217], {})
+        db.insert_with_id(2, [16777218], {})
+        db.link(1, 2, "r", 1.0)
+        assert db.leiden_cluster(1, 0)["communities"] == [[1], [2]]
+        assert db.leiden_cluster(1, 3)["centroids"] == {1: [16777218.0]}
+    finally:
+        db.close()
     for dtype in ("f32", "f16", "u64"):
         directory = Path(root) / f"retrieval-fields-{dtype}"
         path = str(directory / "database.tdb")

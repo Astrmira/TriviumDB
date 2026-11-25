@@ -525,6 +525,41 @@ fn order_value<T: VectorType>(
     })
 }
 
+pub(super) fn finish_count<T: VectorType>(
+    count: usize,
+    scope: &Scope<'_, T>,
+) -> Result<Vec<Row<T>>, TriviumError> {
+    (|| {
+        #[cfg(feature = "test-hooks")]
+        crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeTqlProjection);
+        scope.limits.check_cancelled()?;
+        validate_return_columns(&scope.query.returns)?;
+        let ReturnClause::Expressions(items) = &scope.query.returns else {
+            unreachable!()
+        };
+        if scope.query.limit == Some(0) || scope.query.offset.unwrap_or(0) > 0 {
+            return Ok(Vec::new());
+        }
+        let mut values = HashMap::new();
+        for item in items {
+            let name = column_name(item);
+            scope.memory.retain(256usize.saturating_add(name.len()))?;
+            let value = if item.distinct { count.min(1) } else { count };
+            values.insert(name, json_to_tql_value(serde_json::json!(value)));
+        }
+        Ok(vec![Row {
+            source: None,
+            values,
+            group_key: Vec::new(),
+        }])
+    })()
+    .map_err(|error| {
+        scope
+            .limits
+            .error(error, QueryErrorStage::Execute, SourceSelector::Return)
+    })
+}
+
 pub(super) fn finish<T: VectorType>(
     inputs: &[Input<'_, T>],
     scope: &Scope<'_, T>,

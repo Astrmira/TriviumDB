@@ -478,6 +478,45 @@ fn counts_match_rows(query: &TqlQuery) -> bool {
         })
 }
 
+fn count_matches<T: VectorType>(
+    scope: &returning::Scope<'_, T>,
+) -> Result<Vec<returning::Row<T>>, TriviumError> {
+    let returning::Scope {
+        query,
+        mt,
+        limits,
+        memory,
+        ..
+    } = *scope;
+    let (pattern, optional) = match &query.entry {
+        QueryEntry::Match { pattern } => (pattern, false),
+        QueryEntry::OptionalMatch { pattern } => (pattern, true),
+        _ => unreachable!(),
+    };
+    let mut count = matching::Count(0);
+    (|| {
+        if pattern.edges.iter().any(|edge| edge.var.is_some()) {
+            visit_single_edge_rows(query, pattern, mt, limits, memory, true, &mut count)?;
+        } else {
+            let (cap, user_limited) = requested_row_limit(query, true, limits, mt)?;
+            visit_matches(
+                pattern,
+                query,
+                mt,
+                cap.saturating_add(usize::from(!user_limited)),
+                optional,
+                limits,
+                memory,
+                &mut count,
+            )?;
+            admit_input_rows(query, mt, limits, count.0)?;
+        }
+        Ok::<_, TriviumError>(())
+    })()
+    .map_err(|error| limits.error(error, QueryErrorStage::Execute, SourceSelector::Entry))?;
+    returning::finish_count(count.0, scope)
+}
+
 fn admit_input_rows<T: VectorType>(
     query: &TqlQuery,
     mt: &MemTable<T>,
@@ -673,6 +712,16 @@ fn execute_tql_context_inner<T: VectorType>(
         return execute_pipeline_node_query(query, memtable, limits, &memory);
     }
     limits.compose_memory(query, memtable, &memory, &[]);
+    if counts_match_rows(query) {
+        let scope = returning::Scope {
+            memory: &memory,
+            query,
+            mt: memtable,
+            limits: &limits,
+            pipeline: None,
+        };
+        return returning::into_nodes(count_matches(&scope)?, &[], &scope);
+    }
 
     if let QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } = &query.entry
         && pattern.edges.iter().any(|edge| edge.var.is_some())
@@ -744,11 +793,7 @@ fn execute_binding_rows_inner<T: VectorType>(
         query.entry,
         QueryEntry::Match { .. } | QueryEntry::OptionalMatch { .. }
     ) {
-        snapshot_query.returns = if counts_match_rows(query) {
-            ReturnClause::Variables(Vec::new())
-        } else {
-            ReturnClause::All
-        };
+        snapshot_query.returns = ReturnClause::All;
     }
     let (mut results, ordered_output) = match &query.entry {
         QueryEntry::Find { filter } => execute_find(
@@ -1884,6 +1929,20 @@ fn execute_tql_values_context_inner<T: VectorType>(
             .and_then(|request| request.validate(mt))
             .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Entry))?;
     }
+    if !query.explain && counts_match_rows(query) {
+        limits.compose_memory(query, mt, &memory, &[]);
+        let scope = returning::Scope {
+            memory: &memory,
+            query,
+            mt,
+            limits: &limits,
+            pipeline: None,
+        };
+        return Ok(count_matches(&scope)?
+            .into_iter()
+            .map(|row| row.values)
+            .collect());
+    }
     if !query.explain
         && query.pipeline.is_empty()
         && let QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } = &query.entry
@@ -2053,24 +2112,7 @@ fn collect_single_edge_rows<T: VectorType>(
     memory: &QueryMemory,
     values_only: bool,
 ) -> Result<Vec<EdgeBindingRow<T>>, TriviumError> {
-    collect_single_edge_rows_inner(query, pattern, mt, limits, memory, values_only)
-        .map_err(|error| limits.error(error, QueryErrorStage::Execute, SourceSelector::Entry))
-}
-
-fn collect_single_edge_rows_inner<T: VectorType>(
-    query: &TqlQuery,
-    pattern: &TqlPattern,
-    mt: &MemTable<T>,
-    limits: &ExecutionContext,
-    memory: &QueryMemory,
-    values_only: bool,
-) -> Result<Vec<EdgeBindingRow<T>>, TriviumError> {
-    if pattern.edges.len() != 1 || pattern.edges[0].hop_range.is_some() || pattern.nodes.len() != 2
-    {
-        return Err(TriviumError::QueryExecution(
-            "具名边要求单跳模式 (Named edges require a single-hop pattern)".into(),
-        ));
-    }
+    let mut expanded = Vec::new();
     let ranking = query
         .rank
         .as_ref()
@@ -2080,11 +2122,45 @@ fn collect_single_edge_rows_inner<T: VectorType>(
                 .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank))
         })
         .transpose()?;
+    visit_single_edge_rows(
+        query,
+        pattern,
+        mt,
+        limits,
+        memory,
+        values_only,
+        &mut expanded,
+    )
+    .map_err(|error| limits.error(error, QueryErrorStage::Execute, SourceSelector::Entry))?;
+    if let Some((rank, vector)) = ranking {
+        expanded = rank_rows_by_node(expanded, rank, &vector, mt, limits, |row| {
+            (&row.nodes, row.edge.as_ref())
+        })
+        .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank))?;
+    }
+    Ok(expanded)
+}
+
+fn visit_single_edge_rows<T: VectorType>(
+    query: &TqlQuery,
+    pattern: &TqlPattern,
+    mt: &MemTable<T>,
+    limits: &ExecutionContext,
+    memory: &QueryMemory,
+    values_only: bool,
+    expanded: &mut impl matching::MatchSink<EdgeBindingRow<T>>,
+) -> Result<(), TriviumError> {
+    if pattern.edges.len() != 1 || pattern.edges[0].hop_range.is_some() || pattern.nodes.len() != 2
+    {
+        return Err(TriviumError::QueryExecution(
+            "具名边要求单跳模式 (Named edges require a single-hop pattern)".into(),
+        ));
+    }
     let (row_limit, user_limited) =
         requested_row_limit(query, requires_full_input(query, false), limits, mt)?;
     let scan_limit = row_limit.saturating_add(usize::from(!user_limited));
     if scan_limit == 0 || query.limit == Some(0) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let optional = matches!(query.entry, QueryEntry::OptionalMatch { .. });
     let graph = limits.graph(mt);
@@ -2171,7 +2247,6 @@ fn collect_single_edge_rows_inner<T: VectorType>(
             })
     });
     let need_edge = !count_only || predicate_vars.iter().any(|var| var == edge_var);
-    let mut expanded = Vec::new();
     let mut budget = matching::WorkBudget::new(MAX_BUDGET, limits.query_control.as_ref());
     'anchors: for start in candidates {
         budget.step()?;
@@ -2271,7 +2346,7 @@ fn collect_single_edge_rows_inner<T: VectorType>(
                 }
             }
             matched = true;
-            expanded.push(EdgeBindingRow {
+            expanded.emit(EdgeBindingRow {
                 nodes,
                 edge: view,
                 anchor: if plan.reversed { end } else { start },
@@ -2285,7 +2360,7 @@ fn collect_single_edge_rows_inner<T: VectorType>(
             if !count_only && let Some(var) = &left.var {
                 nodes.insert(var.clone(), snapshot_endpoint(start, var)?);
             }
-            expanded.push(EdgeBindingRow {
+            expanded.emit(EdgeBindingRow {
                 nodes,
                 edge: None,
                 anchor: start,
@@ -2296,13 +2371,7 @@ fn collect_single_edge_rows_inner<T: VectorType>(
         }
     }
     expanded.truncate(admit_input_rows(query, mt, limits, expanded.len())?);
-    if let Some((rank, vector)) = ranking {
-        expanded = rank_rows_by_node(expanded, rank, &vector, mt, limits, |row| {
-            (&row.nodes, row.edge.as_ref())
-        })
-        .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Rank))?;
-    }
-    Ok(expanded)
+    Ok(())
 }
 
 fn apply_offset_limit<T>(rows: &mut Vec<T>, offset: Option<usize>, limit: Option<usize>) {
@@ -2845,8 +2914,12 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlSetCombin
                 }
                 crate::query::pipeline::SetOperation::Union
             }
-            TqlSetOperation::Intersect => crate::query::pipeline::SetOperation::Intersect,
-            TqlSetOperation::Except => crate::query::pipeline::SetOperation::Difference,
+            TqlSetOperation::Intersect | TqlSetOperation::Except => {
+                let keep = matches!(self.operation, TqlSetOperation::Intersect);
+                let mut rows = input.into_rows();
+                rows.retain(|row| right_ids.contains(&row.id) == keep);
+                return Ok(crate::query::pipeline::NodeSet::from_set_rows(rows));
+            }
         };
         Ok(crate::query::pipeline::combine_sets(
             input,
@@ -3279,8 +3352,29 @@ fn execute_find<T: VectorType>(
     });
     let ordered_output = cursor.is_some();
     let mut filter_covered = false;
+    // 单一等值和范围保留原有的有序/哈希入口；组合位图直接流入谓词及分页。
+    let mut bitmap_leases = Vec::new();
+    let bitmap = if cursor.is_none()
+        && matches!(
+            filter,
+            Filter::In(..) | Filter::Nin(..) | Filter::Ne(..) | Filter::Or(..)
+        ) {
+        super::planner::bitmap::Expression::compile(filter, mt, &mut |_| {
+            // 每个游标覆盖 Roaring 迭代器、堆头及操作数目录的增长空间。
+            let bytes = std::mem::size_of::<roaring::treemap::Iter<'_>>().saturating_add(256);
+            bitmap_leases.push(memory.temporary(bytes)?);
+            Ok::<_, TriviumError>(())
+        })?
+    } else {
+        None
+    };
+    if bitmap.is_none() {
+        bitmap_leases.clear();
+    }
     let candidate_ids: Box<dyn Iterator<Item = NodeId> + '_> = if let Some(cursor) = cursor {
         Box::new(cursor)
+    } else if let Some(expression) = &bitmap {
+        expression.ids(mt)
     } else {
         let mut plan = plan_find_filter(query, filter, mt, row_limit);
         filter_covered = query.predicate.is_none()
@@ -3473,8 +3567,25 @@ fn execute_match<T: VectorType>(
     limits: &ExecutionContext,
     memory: &QueryMemory,
 ) -> Result<TqlResult<T>, TriviumError> {
+    let mut rows = Vec::new();
+    visit_matches(
+        pattern, query, mt, row_limit, optional, limits, memory, &mut rows,
+    )?;
+    Ok(rows)
+}
+
+fn visit_matches<T: VectorType>(
+    pattern: &TqlPattern,
+    query: &TqlQuery,
+    mt: &MemTable<T>,
+    row_limit: usize,
+    optional: bool,
+    limits: &ExecutionContext,
+    memory: &QueryMemory,
+    results: &mut impl matching::MatchSink<HashMap<String, Node<T>>>,
+) -> Result<(), TriviumError> {
     if query.limit == Some(0) || row_limit == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     // 建立变量映射
     let mut var_map: HashMap<String, usize> = HashMap::new();
@@ -3486,10 +3597,14 @@ fn execute_match<T: VectorType>(
     }
 
     // 确定返回变量
-    let return_vars: Vec<String> = match &query.returns {
-        ReturnClause::All => var_map.keys().cloned().collect(),
-        ReturnClause::Variables(vars) => vars.clone(),
-        ReturnClause::Expressions(exprs) => extract_vars_from_exprs(exprs),
+    let return_vars: Vec<String> = if counts_match_rows(query) {
+        Vec::new()
+    } else {
+        match &query.returns {
+            ReturnClause::All => var_map.keys().cloned().collect(),
+            ReturnClause::Variables(vars) => vars.clone(),
+            ReturnClause::Expressions(exprs) => extract_vars_from_exprs(exprs),
+        }
     };
 
     for var in &return_vars {
@@ -3510,7 +3625,6 @@ fn execute_match<T: VectorType>(
         Box::new(match_plan.candidates.into_iter())
     };
 
-    let mut results = Vec::new();
     let step_budget = if pattern.edges.is_empty() {
         usize::MAX
     } else {
@@ -3540,7 +3654,7 @@ fn execute_match<T: VectorType>(
             &var_map,
             &mut env,
             start_id,
-            &mut results,
+            results,
             &mut budget,
             row_limit,
             memory,
@@ -3556,14 +3670,14 @@ fn execute_match<T: VectorType>(
             {
                 row.insert(var.clone(), node);
             }
-            results.push(row);
+            results.emit(row);
             if results.len() >= row_limit {
                 break;
             }
         }
     }
 
-    Ok(results)
+    Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════════════════

@@ -5,6 +5,14 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 module.exports = async function numericBoundaries(root, TriviumDB) {
+  const cluster = new TriviumDB(path.join(root, 'integer-centroid.tdb'), { dim: 1, dtype: 'u64' })
+  try {
+    cluster.insertWithId(1, [16777217], {})
+    cluster.insertWithId(2, [16777218], {})
+    cluster.link(1, 2, 'r', 1)
+    assert.deepEqual(cluster.leidenCluster({ minCommunitySize: 1, maxIterations: 0 }).nodeToCluster, [1, 1, 2, 2])
+    assert.deepEqual(cluster.leidenCluster({ minCommunitySize: 1, maxIterations: 3 }).centroids, [1, 16777218])
+  } finally { cluster.close() }
   const halfPath = path.join(root, 'half-rounding.tdb')
   const halfOptions = { dim: 2, dtype: 'f16' }
   const half = new TriviumDB(halfPath, halfOptions)

@@ -232,7 +232,7 @@ RETURN source.id AS source, target.id AS target,
 ORDER BY graph, source, target
 ```
 
-`MATCH` 的节点域为所选图的成员并集，包含孤立成员。边按完整图身份参与匹配，跨图同键边分别产生结果。`relation.graph_id` 提供所属命名图，默认边为 `null`。节点、属性和向量按全库 `NodeId` 读取。省略 `GRAPH` 的图查询采用默认图。
+`MATCH` 的节点域为所选图的成员并集，包含孤立成员。边按完整图身份参与匹配，跨图同键边分别产生结果。`relation.graph_id` 提供所属命名图，投影默认边的该属性得到 `null`。返回整个边对象时，默认边省略 `graph_id` 字段。节点、属性和向量按全库 `NodeId` 读取。省略 `GRAPH` 的图查询采用默认图。
 
 `RETURN node` 返回事实节点快照，其中 `edges` 使用节点的默认图边表示。所选命名图的边通过 `MATCH` 中的边变量读取，结果携带图身份。
 
@@ -807,7 +807,7 @@ WITH expanded
 RETURN expanded, graph_score(expanded) AS score
 ```
 
-`DEPTH`、`ALPHA`、`MAX_EDGES`、`MIN_WEIGHT` 和可选的 `LABELS` 显式控制有限深度扩散。该算子采用 Depth-Bounded SA-PPR 语义；需要迭代收敛结果时使用 PageRank。
+`DEPTH`、`ALPHA`、`MAX_EDGES`、`MIN_WEIGHT` 和可选的 `LABELS` 显式控制有限深度扩散。扩散按层累加，最终分数舍入到 `f32`。无法得到有限分数时，查询返回 `TDB_QUERY_EXECUTION`。需要迭代收敛结果时使用 PageRank。
 
 种子节点、实际扫描边、前沿峰值和深度分别受遍历预算限制，`MAX_EDGES` 在检查扫描预算后选择各节点的传播边。管线按完整结果契约使用 Error 耗尽策略，超限返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`；临时内存和请求取消沿统一查询上下文执行。归一化分母使用 `f64` 累加，扩散内核生成 `f32` 分数后写入管线的 `f64` 分数字段。种子适配前校验有限 `f32` 范围，超出范围返回结构化查询错误。
 
@@ -918,7 +918,7 @@ Path 是一等 NodeId 序列，`path_length` 返回边数。`WEIGHTED_PATHS` 使
 
 `NODE_SIMILARITY input TOP n CUTOFF x [LABEL label] AS pairs` 在输入诱导无向图上计算邻居集合 Jaccard，相似节点对通过 `pair_left()`、`pair_right()` 与 `node_similarity()` 投影。PairSet 以 `(left,right)` 为行身份，两个节点共同参与去重；节点对数量、邻居交集工作量、结果数和临时字节均受硬预算约束。
 
-集合阶段支持 `UNION/INTERSECT/EXCEPT`。在 `UNION … IDS` 中，左右共有的节点沿用左侧绑定与分数，仅在右侧出现的节点各补入一次。普通 NodeSet 按 NodeId 稳定归一化。路径与集合算法均受节点数、字节和遍历预算约束。
+集合阶段支持 `UNION/INTERSECT/EXCEPT`。在 `UNION … IDS` 中，左右共有的节点沿用左侧绑定与分数，仅在右侧出现的节点各补入一次。`INTERSECT … IDS` 和 `EXCEPT … IDS` 按节点 ID 筛选左侧逻辑行，保留各自的绑定。Rust `combine_sets` 在两个 `NodeSet` 之间按完整行身份做交、并、差，包括节点、绑定和已排名的路径身份。路径与集合算法均受节点数、字节和遍历预算约束。
 
 `ALL_PATHS` 的 `DEPTH` 限定查询范围，重复的 `TO` 节点只处理一次。`AVOID` 排除经过指定节点的所有路径，包含起点和终点。`LABELS` 要求边标签依次匹配整个序列。执行预算阻止继续扩展时，TQL 返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，Core `bounded_all_paths` 的 Partial 策略通过 `truncated` 标记部分结果。
 

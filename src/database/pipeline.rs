@@ -540,6 +540,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         config.min_edge_weight,
         config.edge_direction,
         &mut fatigue,
+        crate::graph::traversal::finite_diffusion_score,
         crate::request::check_current,
         |scores| {
             let bytes = hit_payload_bytes(

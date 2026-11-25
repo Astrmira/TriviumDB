@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub struct LeidenConfig {
     /// 最小社区大小 (节点数 < 此值的碎片簇被丢弃)
     pub min_community_size: usize,
-    /// 最大迭代轮次 (标签传播收敛上限)
+    /// 最大迭代轮次；零轮直接对初始单节点社区应用大小过滤。
     pub max_iterations: usize,
     /// 是否计算质心 (需要提供向量数据)
     pub compute_centroids: bool,
@@ -89,10 +89,9 @@ fn run_leiden_checked<E>(
     let mut graph = WeightedGraph::from_snapshot(adj, &nodes, check)?;
     let mut members = nodes.iter().map(|&node| vec![node]).collect::<Vec<_>>();
     let mut total_iterations = 0usize;
-    for _level in 0..config.max_iterations.max(1) {
+    for _level in 0..config.max_iterations {
         check()?;
-        let (mut communities, iterations) =
-            local_moving(&graph, config.max_iterations.max(1), check)?;
+        let (mut communities, iterations) = local_moving(&graph, config.max_iterations, check)?;
         total_iterations = total_iterations.saturating_add(iterations);
         communities = refine_connected(&graph, &communities, check)?;
         let community_count = communities.iter().copied().collect::<BTreeSet<_>>().len();
@@ -383,13 +382,13 @@ pub fn compute_centroids(
     .unwrap_or_else(|never| match never {});
 }
 
-pub(crate) fn compute_centroids_checked<E>(
+pub(crate) fn compute_centroids_checked<T: crate::VectorType, E>(
     result: &mut LeidenResult,
-    vectors: &HashMap<NodeId, Vec<f32>>,
+    vectors: &HashMap<NodeId, Vec<T>>,
     dim: usize,
     check: &impl Fn() -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
-    let mut members = BTreeMap::<u32, Vec<&[f32]>>::new();
+    let mut members = BTreeMap::<u32, Vec<&[T]>>::new();
     for (&id, &cluster) in &result.node_to_cluster {
         check()?;
         if let Some(vector) = vectors.get(&id) {
@@ -408,10 +407,12 @@ pub(crate) fn compute_centroids_checked<E>(
                     check()?;
                 }
                 if let Some(&value) = vector.get(axis) {
-                    if value.is_finite() {
-                        sum.push_float(f64::from(value));
+                    if let Some(integer) = (&value as &dyn std::any::Any).downcast_ref::<u64>() {
+                        sum.push_unsigned(*integer);
+                    } else if value.to_f32().is_finite() {
+                        sum.push_float(f64::from(value.to_f32()));
                     } else {
-                        nonfinite += value;
+                        nonfinite += value.to_f32();
                     }
                 }
             }

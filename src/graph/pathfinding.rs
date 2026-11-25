@@ -446,17 +446,42 @@ pub fn bounded_all_paths<T: VectorType>(
     config: &BoundedPathConfig,
     budget: &TraversalBudget,
 ) -> Result<BoundedPathsOutput> {
-    bounded_all_paths_view(mt, src, dst, config, budget, TraversalMetrics::default())
+    let mut paths = Vec::new();
+    let (metrics, truncated) = visit_bounded_paths(
+        mt,
+        src,
+        dst,
+        config,
+        budget,
+        TraversalMetrics::default(),
+        |nodes, weights, labels| {
+            paths.push(BoundedPath {
+                nodes: nodes.to_vec(),
+                edge_weights: weights.to_vec(),
+                labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+                strength_product: path_product(weights),
+                strength_average: path_average(weights),
+            });
+            Ok(())
+        },
+    )?;
+    paths.sort_by(|left, right| left.nodes.cmp(&right.nodes));
+    Ok(BoundedPathsOutput {
+        paths,
+        metrics,
+        truncated,
+    })
 }
 
-pub(crate) fn bounded_all_paths_view<T: VectorType>(
+pub(crate) fn visit_bounded_paths<T: VectorType>(
     mt: &impl GraphRead<T>,
     src: NodeId,
     dst: NodeId,
     config: &BoundedPathConfig,
     budget: &TraversalBudget,
     mut metrics: TraversalMetrics,
-) -> Result<BoundedPathsOutput> {
+    mut visit: impl FnMut(&[NodeId], &[f32], &[&str]) -> Result<()>,
+) -> Result<(TraversalMetrics, bool)> {
     let control = crate::request::control().unwrap_or_default();
     control.check()?;
     budget.validate()?;
@@ -473,23 +498,18 @@ pub(crate) fn bounded_all_paths_view<T: VectorType>(
         ));
     }
     if config.forbidden_nodes.contains(&src) || config.forbidden_nodes.contains(&dst) {
-        return Ok(BoundedPathsOutput {
-            paths: Vec::new(),
-            metrics,
-            truncated: false,
-        });
+        return Ok((metrics, false));
     }
     if metrics.visited_nodes >= budget.max_visited_nodes {
-        return Ok(BoundedPathsOutput {
-            paths: Vec::new(),
+        return Ok((
             metrics,
-            truncated: exhausted(budget, BudgetDimension::VisitedNodes, metrics)?,
-        });
+            exhausted(budget, BudgetDimension::VisitedNodes, metrics)?,
+        ));
     }
     metrics.visited_nodes += 1;
     metrics.peak_frontier_size = metrics.peak_frontier_size.max(1);
     let mut state = BoundedPathState {
-        results: Vec::new(),
+        found: 0,
         visited: HashSet::from([src]),
         nodes: vec![src],
         weights: Vec::new(),
@@ -497,7 +517,7 @@ pub(crate) fn bounded_all_paths_view<T: VectorType>(
         metrics,
         truncated: false,
     };
-    let mut stack = vec![path_frame(mt, src, dst, config, budget, &mut state)?.iter()];
+    let mut stack = vec![path_frame(mt, src, dst, config, budget, &mut state, &mut visit)?.iter()];
     while !state.truncated {
         control.check()?;
         let Some(frame) = stack.last_mut() else { break };
@@ -537,30 +557,45 @@ pub(crate) fn bounded_all_paths_view<T: VectorType>(
         state.visited.insert(edge.target_id);
         state.nodes.push(edge.target_id);
         state.weights.push(edge.weight);
-        state.labels.push(edge.label.clone());
-        stack.push(path_frame(mt, edge.target_id, dst, config, budget, &mut state)?.iter());
+        state.labels.push(&edge.label);
+        stack.push(
+            path_frame(
+                mt,
+                edge.target_id,
+                dst,
+                config,
+                budget,
+                &mut state,
+                &mut visit,
+            )?
+            .iter(),
+        );
     }
-    state
-        .results
-        .sort_by(|left, right| left.nodes.cmp(&right.nodes));
-    Ok(BoundedPathsOutput {
-        paths: state.results,
-        metrics: state.metrics,
-        truncated: state.truncated,
-    })
+    Ok((state.metrics, state.truncated))
 }
 
-struct BoundedPathState {
-    results: Vec<BoundedPath>,
+struct BoundedPathState<'a> {
+    found: usize,
     visited: HashSet<NodeId>,
     nodes: Vec<NodeId>,
     weights: Vec<f32>,
-    labels: Vec<String>,
+    labels: Vec<&'a str>,
     metrics: TraversalMetrics,
     truncated: bool,
 }
 
-fn path_product(weights: &[f32]) -> f32 {
+pub(crate) fn path_average(weights: &[f32]) -> f32 {
+    if weights.is_empty() {
+        return 1.0;
+    }
+    let mut sum = crate::numeric::ExactSum::default();
+    for &weight in weights {
+        sum.push_float(f64::from(weight));
+    }
+    sum.into_f32(weights.len())
+}
+
+pub(crate) fn path_product(weights: &[f32]) -> f32 {
     let mut significand = 1.0;
     let mut exponent = 0i128;
     let mut negative = false;
@@ -597,7 +632,8 @@ fn path_frame<'a, T: VectorType>(
     dst: NodeId,
     config: &BoundedPathConfig,
     budget: &TraversalBudget,
-    state: &mut BoundedPathState,
+    state: &mut BoundedPathState<'a>,
+    visit: &mut impl FnMut(&[NodeId], &[f32], &[&str]) -> Result<()>,
 ) -> Result<&'a [crate::node::Edge]> {
     let depth = state.weights.len();
     state.metrics.depth_reached = state.metrics.depth_reached.max(depth);
@@ -609,25 +645,12 @@ fn path_frame<'a, T: VectorType>(
         {
             return Ok(&[]);
         }
-        if state.results.len() == config.max_paths {
+        if state.found == config.max_paths {
             state.truncated = true;
             return Ok(&[]);
         }
-        state.results.push(BoundedPath {
-            nodes: state.nodes.clone(),
-            edge_weights: state.weights.clone(),
-            labels: state.labels.clone(),
-            strength_product: path_product(&state.weights),
-            strength_average: if state.weights.is_empty() {
-                1.0
-            } else {
-                let mut sum = crate::numeric::ExactSum::default();
-                for weight in &state.weights {
-                    sum.push_float(f64::from(*weight));
-                }
-                sum.into_f32(state.weights.len())
-            },
-        });
+        visit(&state.nodes, &state.weights, &state.labels)?;
+        state.found += 1;
         return Ok(&[]);
     }
     if depth >= config.max_depth

@@ -344,3 +344,120 @@ fn 半精度精确评分对任意维度使用固定工作区() {
         assert_eq!(f16::similarity(&a, &b), 0.);
     }
 }
+
+#[test]
+fn 位图组合的峰值按唯一候选而非重复倒排项增长() {
+    use triviumdb::query::planner::plan_filter;
+    use triviumdb::{Filter, storage::memtable::MemTable};
+    let mut mt = MemTable::<f32>::new(1);
+    mt.set_auto_build_quiver(false);
+    const N: u64 = 1024;
+    for id in 1..=N {
+        mt.insert_with_id(id, &[1.], serde_json::json!({"flag":id % 2 == 0}))
+            .unwrap();
+    }
+    mt.register_bitmap_property_index("flag");
+    let repeated = vec![serde_json::json!(true); 64];
+    for (filter, parity) in [
+        (Filter::In("flag".into(), repeated.clone()), 0),
+        (Filter::Nin("flag".into(), repeated), 1),
+        (
+            Filter::Or(vec![Filter::Eq("flag".into(), true.into()); 64]),
+            0,
+        ),
+    ] {
+        let (plan, peak) = measured(|| plan_filter(&filter, &mt));
+        assert_eq!(
+            plan.candidates,
+            (1..=N).filter(|id| id % 2 == parity).collect::<Vec<_>>()
+        );
+        assert!(
+            peak < (N as usize) * size_of::<u64>() * 4,
+            "位图规划峰值 {peak}"
+        );
+    }
+    let values = vec!["true"; 64].join(",");
+    let query = triviumdb::query::tql_parser::parse_tql(&format!(
+        "FIND {{flag:{{$in:[{values}]}}}} RETURN _.id AS id LIMIT 1"
+    ))
+    .unwrap();
+    let (rows, peak) =
+        measured(|| triviumdb::query::tql_executor::execute_tql_values(&query, &mt).unwrap());
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        rows[0]["id"],
+        triviumdb::query::tql_executor::TqlValue::Int(2)
+    ));
+    assert!(
+        peak < N as usize * size_of::<u64>() * 4,
+        "位图分页峰值 {peak}"
+    );
+}
+
+#[test]
+fn 分层图的全路径聚合按遍历深度持有工作区() {
+    use triviumdb::query::{
+        tql_executor::{TqlValue, execute_tql_values},
+        tql_parser::parse_tql,
+    };
+    use triviumdb::storage::memtable::MemTable;
+    let mut mt = MemTable::<f32>::new(1);
+    mt.set_auto_build_quiver(false);
+    // 十二层二选一产生 4096 条等权路径，单条路径只访问十四个节点。
+    for id in 1..=26 {
+        mt.insert_with_id(id, &[1.], serde_json::Value::Null)
+            .unwrap();
+    }
+    let mut previous = vec![1];
+    for layer in 0..=12 {
+        let next = if layer == 12 {
+            vec![26]
+        } else {
+            vec![2 * layer + 2, 2 * layer + 3]
+        };
+        for &a in &previous {
+            for &b in &next {
+                mt.link(a, b, "跳".into(), 1.).unwrap();
+            }
+        }
+        previous = next;
+    }
+    let query = parse_tql("MATCH (s {id:1}) WITH s ALL_PATHS s TO [26] DEPTH 13 PATHS 4096 AGGREGATE sum_product AS r WITH r RETURN path_count(r) AS n,path_strength(r) AS score,path(r) AS p").unwrap();
+    let (rows, peak) = measured(|| execute_tql_values(&query, &mt).unwrap());
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0]["n"], TqlValue::Int(4096)));
+    assert!(matches!(rows[0]["score"], TqlValue::Float(4096.0)));
+    assert!(
+        matches!(&rows[0]["p"], TqlValue::Path(p) if p == &[1,2,4,6,8,10,12,14,16,18,20,22,24,26])
+    );
+    assert!(peak < 4096 * size_of::<Vec<u64>>(), "流式聚合峰值 {peak}");
+}
+
+#[test]
+fn 稠密图匿名和具名匹配计数的分配与行数无关() {
+    use triviumdb::query::{
+        tql_executor::{TqlValue, execute_tql_values},
+        tql_parser::parse_tql,
+    };
+    use triviumdb::storage::memtable::MemTable;
+    // 64×64 条单跳物理边在匿名与具名两种匹配入口都只产出一个计数。
+    let mut dense = MemTable::<f32>::new(1);
+    dense.set_auto_build_quiver(false);
+    for id in 1..=64 {
+        dense
+            .insert_with_id(id, &[1.], serde_json::Value::Null)
+            .unwrap();
+    }
+    for a in 1..=64 {
+        for b in 1..=64 {
+            dense.link(a, b, "k".into(), 1.).unwrap();
+        }
+    }
+    for edge in [":k", "e:k"] {
+        let query = parse_tql(&format!("MATCH (a)-[{edge}]->(b) RETURN COUNT(*) AS n")).unwrap();
+        let (rows, peak) = measured(|| execute_tql_values(&query, &dense).unwrap());
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0]["n"], TqlValue::Int(4096)));
+        assert!(peak < 4096 * size_of::<usize>(), "计数峰值 {edge} {peak}");
+    }
+}

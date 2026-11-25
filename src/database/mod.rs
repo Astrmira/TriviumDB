@@ -2661,7 +2661,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             let vector_bytes = if config.compute_centroids {
                 nodes
                     .saturating_mul(mt.dim())
-                    .saturating_mul(2 * std::mem::size_of::<f32>())
+                    .saturating_mul(std::mem::size_of::<T>() + std::mem::size_of::<f32>())
             } else {
                 0
             };
@@ -2684,7 +2684,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 if config.compute_centroids
                     && let Some(vector) = mt.get_vector(id)
                 {
-                    vectors.insert(id, vector.iter().map(|x| x.to_f32()).collect());
+                    vectors.insert(id, vector.to_vec());
                 }
             }
             (

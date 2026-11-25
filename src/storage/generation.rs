@@ -587,22 +587,29 @@ fn validate_reclaim_target(directory: &Path) -> Result<ReclaimRecord> {
         .and_then(|n| n.to_str())
         .ok_or_else(invalid)?;
     let mut names = Vec::new();
-    let mut database_file = None;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             return Err(invalid());
         }
         let name = entry.file_name().into_string().map_err(|_| invalid())?;
-        if let Some(file) = name.strip_suffix(".manifest.json") {
-            validate_component(file, "database_file")?;
-            if database_file.replace(file.to_owned()).is_some() {
-                return Err(invalid());
-            }
-        }
         names.push(name);
     }
-    let database_file = database_file.ok_or_else(invalid)?;
+    names.sort_unstable();
+    // 主文件也可以以清单后缀结尾；只有主文件与对应清单成对出现才是候选。
+    let mut pairs = names
+        .iter()
+        .filter_map(|name| name.strip_suffix(".manifest.json"))
+        .filter(|file| {
+            names
+                .binary_search_by(|name| name.as_str().cmp(file))
+                .is_ok()
+        });
+    let database_file = pairs.next().ok_or_else(invalid)?.to_owned();
+    if pairs.next().is_some() {
+        return Err(invalid());
+    }
+    validate_component(&database_file, "database_file")?;
     let database_path = directory.join(&database_file);
     let suffixes =
         super::snapshot::generation_suffixes(database_path.to_str().ok_or_else(invalid)?);
@@ -615,7 +622,6 @@ fn validate_reclaim_target(directory: &Path) -> Result<ReclaimRecord> {
         return Err(invalid());
     }
     validate_generation_database(&database_path, generation_id)?;
-    names.sort_unstable();
     Ok(ReclaimRecord {
         generation: generation_id.to_owned(),
         database_file,
@@ -669,6 +675,7 @@ fn validate_component(value: &str, field: &str) -> Result<()> {
 
 fn validate_generation_name(value: &str) -> Result<()> {
     validate_component(value, "generation_id")?;
+    super::snapshot::validate_generation_id(value).map_err(|err| err.at_field("generation_id"))?;
     #[cfg(windows)]
     if value.ends_with(['.', ' ']) {
         return Err(TriviumError::InvalidInput(

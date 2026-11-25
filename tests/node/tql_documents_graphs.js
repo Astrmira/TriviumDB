@@ -55,6 +55,8 @@ function runTqlDocumentsGraphs(root, TriviumDB) {
     }
     assert.deepEqual(db.tql("GRAPH {graph_ids:['words']} MATCH (a)-[e:rel]->(b) RETURN e")[0].e,
       { type: 'edge', source: '11', target: '21', label: 'rel', weight: 2, metadata: { owner: 'words' }, graph_id: 'words' })
+    assert.deepEqual(db.tql("GRAPH {graph_ids:['words'], include_default:true} MATCH (a {id:11})-[e:rel]->(b {id:31}) RETURN e, e.graph_id AS graph"),
+      [{ e: { type: 'edge', source: '11', target: '31', label: 'rel', weight: 50, metadata: null }, graph: null }])
     const prepared = db.prepareTql("GRAPH {graph_ids:[$graph]} DOCUMENTS {operation:'search',query:{text:$text}} WITH _ AS seed,document AS evidence EXPAND seed [:rel*1..1] AS related RETURN related.id AS id,evidence.document_id AS doc")
     assert.deepEqual(prepared.parameterNames(), ['graph', 'text'])
     checkRows(db.executePreparedTql(prepared, { graph: 'words', text: 'alpha' }), [{ id: '21', doc: '10' }])

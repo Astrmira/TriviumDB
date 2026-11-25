@@ -1031,3 +1031,39 @@ fn 扩展阶段只报告本阶段实际遍历工作() {
         [(0, 0), (2, 1), (0, 0)]
     );
 }
+
+#[test]
+fn 三种集合运算共享绑定身份() {
+    use triviumdb::query::pipeline::BindingValue;
+    let set = |values: &[i64]| {
+        NodeSet::from_rows(
+            values
+                .iter()
+                .map(|&v| {
+                    let mut row = NodeRow::new(7);
+                    row.bindings = Some(std::sync::Arc::new(std::collections::BTreeMap::from([(
+                        "v".into(),
+                        BindingValue::Int(v),
+                    )])));
+                    row
+                })
+                .collect(),
+        )
+    };
+    for (op, expected) in [
+        (SetOperation::Union, vec![1, 2, 3]),
+        (SetOperation::Intersect, vec![2]),
+        (SetOperation::Difference, vec![1]),
+    ] {
+        let actual = combine_sets(set(&[1, 2, 2]), set(&[2, 3]), op);
+        let values = actual
+            .rows()
+            .iter()
+            .map(|row| match row.bindings.as_ref().unwrap()["v"] {
+                BindingValue::Int(v) => v,
+                ref other => panic!("意外绑定 {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected);
+    }
+}

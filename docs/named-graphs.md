@@ -23,7 +23,7 @@
 
 命名边的唯一键为 `(graph_id, source_id, target_id, label)`。同一图、同一键的 `upsert_edge` 编辑替换权重及 Metadata。不同图保存的同键边分别具有独立内容。自环和不同标签的平行边均可保存，权重接受有限 `f32`。
 
-`link`、`upsert_edge`、`get_edges` 及省略作用域的图查询访问默认图。默认图的节点域包含全库节点，边键采用 `(src, dst, label)`。TQL 通过 `GRAPH` 前缀选择命名图和显式默认图。显式作用域响应中，默认边的 `graph_id` 为 `null`，命名边携带所属身份。字符串 `"default"` 可以用作普通命名图身份。
+`link`、`upsert_edge`、`get_edges` 及省略作用域的图查询访问默认图。默认图的节点域包含全库节点，边键采用 `(src, dst, label)`。TQL 通过 `GRAPH` 前缀选择命名图和显式默认图。TQL 返回完整边对象（`RETURN e`）时，命名边携带 `graph_id`，默认边省略该字段。显式投影 `RETURN e.graph_id AS graph` 总是返回 `graph` 列，默认边的值为 `null`，命名边的值为图名。字符串 `"default"` 可以用作普通命名图身份。
 
 > **宿主提醒**　命名图提供逻辑数据组织，宿主负责用户鉴权及可访问图的选择。TQL 的查询、管线和规划说明见 [GRAPH 作用域](tql-reference.md#graph--命名图作用域)。
 

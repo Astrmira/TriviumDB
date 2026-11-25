@@ -75,6 +75,21 @@ pub(super) fn compare_bindings(left: &NodeRow, right: &NodeRow) -> std::cmp::Ord
         })
 }
 
+fn row_identity(left: &NodeRow, right: &NodeRow) -> std::cmp::Ordering {
+    left.id
+        .cmp(&right.id)
+        .then_with(|| left.pair.cmp(&right.pair))
+        .then_with(|| compare_bindings(left, right))
+        .then_with(|| left.path_rank.cmp(&right.path_rank))
+        .then_with(|| {
+            if left.path_rank.is_some() {
+                left.path.cmp(&right.path)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScoreKind {
@@ -194,6 +209,13 @@ pub struct NodeSet {
 }
 
 impl NodeSet {
+    pub(super) fn from_set_rows(rows: Vec<NodeRow>) -> Self {
+        let mut output = Self { rows };
+        output.normalize(true);
+        output.rows.sort_by_key(|row| row.id);
+        output
+    }
+
     pub fn empty() -> Self {
         Self::default()
     }
@@ -286,20 +308,7 @@ impl NodeSet {
         let ranked = !self.rows.is_empty() && self.rows.iter().all(|row| row.similarity.is_some());
         let text_ranked =
             !self.rows.is_empty() && self.rows.iter().all(|row| row.text_score.is_some());
-        self.rows.sort_by(|left, right| {
-            left.id
-                .cmp(&right.id)
-                .then_with(|| left.pair.cmp(&right.pair))
-                .then_with(|| compare_bindings(left, right))
-                .then_with(|| left.path_rank.cmp(&right.path_rank))
-                .then_with(|| {
-                    if left.path_rank.is_some() || right.path_rank.is_some() {
-                        left.path.cmp(&right.path)
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-        });
+        self.rows.sort_by(row_identity);
         self.rows.dedup_by(|left, right| {
             // MATCH 与 WITH 的绑定属于逻辑行；只在显式集合运算中合并相同投影。
             if !merge_bindings
@@ -310,12 +319,7 @@ impl NodeSet {
             {
                 return false;
             }
-            let same_ranked_path =
-                left.path_rank.is_none() && right.path_rank.is_none() || left.path == right.path;
-            if (left.id, left.pair, left.path_rank) != (right.id, right.pair, right.path_rank)
-                || !same_ranked_path
-                || !compare_bindings(left, right).is_eq()
-            {
+            if !row_identity(left, right).is_eq() {
                 return false;
             }
             merge_row(right, left);
@@ -2360,7 +2364,8 @@ impl<T: VectorType> PipelineOperator<T> for BoundedAllPaths {
             let mut sum = crate::numeric::ExactSum::default();
             let mut best_score = f32::NEG_INFINITY;
             for source in &input.rows {
-                let result = crate::graph::pathfinding::bounded_all_paths_view(
+                let previous_count = count;
+                let (next_metrics, partial) = crate::graph::pathfinding::visit_bounded_paths(
                     &context.graph(),
                     source.id,
                     target,
@@ -2370,44 +2375,48 @@ impl<T: VectorType> PipelineOperator<T> for BoundedAllPaths {
                         ..context.budget.traversal
                     },
                     metrics,
+                    |nodes, weights, _| {
+                        count = count.checked_add(1).ok_or_else(|| {
+                            TriviumError::QueryExecution(
+                                "路径计数溢出 (Path count overflow)".into(),
+                            )
+                        })?;
+                        let score = match self.aggregation {
+                            PathStrengthAggregation::AverageWeight => {
+                                crate::graph::pathfinding::path_average(weights)
+                            }
+                            _ => crate::graph::pathfinding::path_product(weights),
+                        };
+                        if !score.is_finite() {
+                            return Err(path_score_overflow());
+                        }
+                        if !matches!(self.aggregation, PathStrengthAggregation::MaxProduct) {
+                            sum.push_float(f64::from(score));
+                        }
+                        let depth = nodes.len().saturating_sub(1);
+                        row.provenance.min_depth =
+                            Some(row.provenance.min_depth.map_or(depth, |n| n.min(depth)));
+                        if score > best_score
+                            || (score == best_score
+                                && row.path.as_deref().is_none_or(|path| nodes < path))
+                        {
+                            best_score = score;
+                            let path = row.path.get_or_insert_with(Vec::new);
+                            path.clear();
+                            path.extend_from_slice(nodes);
+                        }
+                        Ok(())
+                    },
                 )?;
-                metrics = result.metrics;
-                truncated |= result.truncated;
-                if result.paths.is_empty() {
-                    continue;
-                }
-                if count == 0 {
-                    row.provenance.property_origin = source.provenance.property_origin.clone();
-                } else if row.provenance.property_origin != source.provenance.property_origin {
-                    row.provenance.property_origin = None;
-                }
-                row.provenance.source_ids.push(source.id);
-                count = count.checked_add(result.paths.len()).ok_or_else(|| {
-                    TriviumError::QueryExecution("路径计数溢出 (Path count overflow)".into())
-                })?;
-                for path in result.paths {
-                    let score = match self.aggregation {
-                        PathStrengthAggregation::AverageWeight => path.strength_average,
-                        _ => path.strength_product,
-                    };
-                    if !score.is_finite() {
-                        return Err(path_score_overflow());
+                metrics = next_metrics;
+                truncated |= partial;
+                if count > previous_count {
+                    if previous_count == 0 {
+                        row.provenance.property_origin = source.provenance.property_origin.clone();
+                    } else if row.provenance.property_origin != source.provenance.property_origin {
+                        row.provenance.property_origin = None;
                     }
-                    if !matches!(self.aggregation, PathStrengthAggregation::MaxProduct) {
-                        sum.push_float(f64::from(score));
-                    }
-                    let depth = path.nodes.len().saturating_sub(1);
-                    row.provenance.min_depth =
-                        Some(row.provenance.min_depth.map_or(depth, |n| n.min(depth)));
-                    if row.path.as_ref().is_none_or(|current| {
-                        score
-                            .total_cmp(&best_score)
-                            .then_with(|| current.cmp(&path.nodes))
-                            .is_gt()
-                    }) {
-                        best_score = score;
-                        row.path = Some(path.nodes);
-                    }
+                    row.provenance.source_ids.push(source.id);
                 }
             }
             if count == 0 {
@@ -3126,6 +3135,7 @@ impl<T: VectorType> PipelineOperator<T> for SaPprOperator {
             self.min_edge_weight,
             crate::database::EdgeDirection::Outgoing,
             &mut crate::graph::traversal::FatigueDelta::default(),
+            crate::graph::traversal::finite_diffusion_score,
             admit,
         )?;
         context.record_graph_work(admitted.visited_nodes, admitted.examined_edges);
@@ -3199,38 +3209,23 @@ pub enum SetOperation {
 }
 
 pub fn combine_sets(left: NodeSet, right: NodeSet, operation: SetOperation) -> NodeSet {
-    // 集合接口按 NodeId 返回；同一节点的不同投影环境继续分别保留。
-    let canonical = |rows| {
-        let mut output = NodeSet { rows };
-        output.normalize(true);
-        output.rows.sort_by_key(|row| row.id);
-        output
-    };
     let mut left = left.into_rows();
     if matches!(operation, SetOperation::Union) {
         left.extend(right.into_rows());
-        return canonical(left);
+        return NodeSet::from_set_rows(left);
     }
-    let right = right
-        .into_rows()
-        .into_iter()
-        .map(|row| (row.id, row))
-        .collect::<BTreeMap<_, _>>();
-    match operation {
-        SetOperation::Union => {}
-        SetOperation::Intersect => {
-            left.retain_mut(|row| {
-                if let Some(other) = right.get(&row.id) {
-                    merge_row(row, other);
-                    true
-                } else {
-                    false
-                }
-            });
+    let mut right = NodeSet::from_set_rows(right.into_rows()).into_rows();
+    right.sort_by(row_identity);
+    left.retain_mut(|row| {
+        let found = right.binary_search_by(|other| row_identity(other, row));
+        if let Ok(index) = found
+            && operation == SetOperation::Intersect
+        {
+            merge_row(row, &right[index]);
         }
-        SetOperation::Difference => left.retain(|row| !right.contains_key(&row.id)),
-    }
-    canonical(left)
+        found.is_ok() == (operation == SetOperation::Intersect)
+    });
+    NodeSet::from_set_rows(left)
 }
 
 pub fn lower_search_entry<T: VectorType>(

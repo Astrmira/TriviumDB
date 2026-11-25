@@ -883,3 +883,47 @@ fn 大有限边权经公开扩散查询保留完整归一化分数() {
     );
     db.close().unwrap();
 }
+
+#[test]
+fn 正负零同分路径按节点序列决胜() {
+    let dir = TestDir::new("graph_score_output");
+    let mut db = Database::<f32>::open(&dir.file("graph.tdb"), 1).unwrap();
+    for id in 1..=4 {
+        db.insert_with_id(id, &[1.], json!({})).unwrap();
+    }
+    for (a, b, w) in [(1, 2, -0.), (2, 4, 1.), (1, 3, 0.), (3, 4, 1.)] {
+        db.link(a, b, "r", w).unwrap();
+    }
+    let rows=db.tql("MATCH (s {id:1}) WITH s ALL_PATHS s TO [4] DEPTH 2 PATHS 10 AGGREGATE max_product AS r WITH r RETURN path(r) AS p").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(&rows[0]["p"], TqlValue::Path(nodes) if nodes == &[1,2,4]));
+    db.close().unwrap();
+}
+
+#[test]
+fn 混合扩散拒绝超过输出类型的有限输入累积值() {
+    let dir = TestDir::new("hybrid_diffusion_score");
+    let mut db = Database::<f32>::open(&dir.file("graph.tdb"), 1).unwrap();
+    db.insert_with_id(4, &[1.], json!({})).unwrap();
+    db.index_keyword(4, "exact").unwrap();
+    db.link(4, 4, "r", 1.).unwrap();
+    let mut cfg = triviumdb::SearchConfig {
+        top_k: 1,
+        text_boost: f32::MAX,
+        enable_text_hybrid_search: true,
+        expand_depth: 0,
+        ..Default::default()
+    };
+    let hits = db.search_hybrid(Some("exact"), None, &cfg).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, 4);
+    assert!(hits[0].score.is_finite());
+    cfg.expand_depth = 1;
+    assert_eq!(
+        db.search_hybrid(Some("exact"), None, &cfg)
+            .unwrap_err()
+            .code(),
+        "TDB_QUERY_EXECUTION"
+    );
+    db.close().unwrap();
+}

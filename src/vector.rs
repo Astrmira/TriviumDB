@@ -181,7 +181,13 @@ pub trait VectorType:
             .ok_or_else(|| crate::TriviumError::InvalidVector {
                 reason: "向量分量必须为数值 (Vector components must be numeric)".into(),
             })?;
-        let converted = Self::from_f64_component(number);
+        let converted = if let Some(integer) = value.as_u64() {
+            Self::from_f32(integer as f32)
+        } else if let Some(integer) = value.as_i64() {
+            Self::from_f32(integer as f32)
+        } else {
+            Self::from_f64_component(number)
+        };
         if !(number as f32).is_finite() || !converted.to_f32().is_finite() {
             return Err(crate::TriviumError::InvalidVector {
                 reason: "向量分量超出目标类型的有限范围 (Vector component exceeds the finite range of its dtype)".into(),
@@ -842,5 +848,20 @@ mod tests {
         assert_eq!(f32::from_f32(2.0), 2.0);
         assert_eq!(f16::from_f32(2.0), f16::from_f32(2.0));
         assert_eq!(u64::from_f32(2.0), 2);
+    }
+
+    #[test]
+    fn json整数在正负中点两侧直接舍入到单精度() {
+        for (number, bits) in [
+            (18_014_399_583_223_807i64, 0x5a800000),
+            (18_014_399_583_223_809, 0x5a800001),
+            (-18_014_399_583_223_807, 0xda800000),
+            (-18_014_399_583_223_809, 0xda800001),
+        ] {
+            assert_eq!(
+                f32::from_json_number(&number.into()).unwrap().to_bits(),
+                bits
+            );
+        }
     }
 }

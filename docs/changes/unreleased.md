@@ -8,6 +8,9 @@
 
 本页记录下一批变更。最近的预发布版本见 [0.9.4-beta.2 双语说明](0.9.4-beta.2.md)，最近的正式版本见 [0.9.3 双语说明](0.9.3.md)。
 
+- 位图过滤按节点顺序合并唯一候选。`MATCH … COUNT(*)` 直接计数，`ALL_PATHS` 在枚举时聚合，同分的正负零路径按节点序列决胜。Rust 集合的交、并、差统一比较完整行身份；TQL 的 `IDS` 仍按节点筛选。
+- 混合检索在扩散后检查分数范围，越界返回 `TDB_QUERY_EXECUTION`。Leiden 在零轮时保留单节点社区，并按最小社区大小筛选。`u64` 质心在求均值后舍入；JSON 整数及 Python 整数转换为 `f32` 时直接舍入。
+- 准备代际时校验 256 字节的 UTF-8 名称上限。数据库名以 `.manifest.json` 结尾时，旧代际可在读租约释放后正常回收。TQL 的默认图边对象省略 `graph_id`，显式属性投影返回 `null`。
 - 精确余弦与 GraphFirst 评分保留多层抵消后的可表示分数。图精排按完整具名边身份打破节点绑定平局，并在去重、评分和输出时检查取消。具名边查询按 ID 统计时跳过端点 Payload。Markdown 紧凑嵌套列表保留父子块之间的换行。
 - ANN 参考答案在原始向量上复核接近 Top-K 的候选。数据工具检查每行向量形状、有限性、近邻 ID 范围与行内唯一性；预制文件固定到同一 Hub 提交。HDF5 的归一化标志涵盖训练与查询全集，MSMARCO 精确读取所需行数。旧准备清单需重新生成。
 
@@ -25,6 +28,9 @@
 
 This page tracks upcoming changes. See the [0.9.4-beta.2 prerelease notes](0.9.4-beta.2.md) and the [0.9.3 stable release notes](0.9.3.md).
 
+- Bitmap filters merge distinct candidates in node order. `MATCH … COUNT(*)` counts directly. `ALL_PATHS` aggregates during enumeration and breaks signed-zero ties by node sequence. Rust set operations compare full row identity. TQL `IDS` filters by node ID.
+- Hybrid search returns `TDB_QUERY_EXECUTION` when a diffusion score exceeds the output range. Zero Leiden iterations leave singleton communities subject to the minimum size. Integer centroids round after averaging. JSON and Python integers round directly to `f32`.
+- Generation preparation enforces the 256-byte UTF-8 name limit. Retired databases whose filenames end in `.manifest.json` can be reclaimed after readers release their leases. TQL omits `graph_id` on whole default-graph edges and returns `null` for an explicit property projection.
 - Exact cosine search and GraphFirst retain representable scores after repeated cancellation. GraphFirst resolves tied node bindings by full edge identity and checks cancellation during deduplication, scoring and output. Counting named edges by endpoint ID skips endpoint payload reads. Tight Markdown lists preserve line breaks between parent and child blocks.
 - ANN ground truth refines possible top-K candidates against the original vectors. Preparation validates vector shapes and finite values, neighbor ID ranges and per-row uniqueness. All prebuilt files come from one Hub commit. HDF5 normalization covers every training and query row, and MSMARCO consumes exactly the requested sample. Regenerate caches created by earlier preparation tools.
 
