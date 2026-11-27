@@ -901,46 +901,47 @@ pub struct ExactVectorSearch<T: VectorType> {
 }
 
 impl<T: VectorType> PipelineOperator<T> for ExactVectorSearch<T> {
+    fn workspace_rows(&self, mt: &MemTable<T>, _input: usize) -> usize {
+        mt.active_vector_count().min(self.top_k)
+    }
     fn name(&self) -> &'static str {
         "exact_vector_search"
     }
 
     fn apply(&self, _input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
         crate::vector::validate_query_vector(&self.query, context.memtable.dim())?;
-        let ids = context.memtable.all_node_ids();
-        context.charge_vectors(ids.len())?;
-        let mut scored = ids
-            .into_iter()
-            .filter_map(|id| {
-                let vector = context.memtable.get_vector(id)?;
-                Some((id, T::similarity(&self.query, vector)))
-            })
-            .collect::<Vec<_>>();
-        let compare = |left: &(NodeId, f32), right: &(NodeId, f32)| {
-            right
-                .1
-                .total_cmp(&left.1)
-                .then_with(|| left.0.cmp(&right.0))
-        };
-        if self.top_k == 0 {
-            scored.clear();
-        } else if self.top_k < scored.len() {
-            scored.select_nth_unstable_by(self.top_k, compare);
-            scored.truncate(self.top_k);
-            scored.sort_by(compare);
-        } else {
-            scored.sort_by(compare);
+        use crate::index::exact::{Candidate, insert_candidate};
+        let mt = context.memtable;
+        context.charge_vectors(mt.active_vector_count())?;
+        let k = self.top_k.min(mt.active_vector_count());
+        context.validate_output_size(
+            k,
+            k.saturating_mul(size_of::<NodeRow>() + size_of::<NodeId>()),
+        )?;
+        let _workspace = mt.reserve_instance_workspace(k.saturating_mul(size_of::<Candidate>()))?;
+        let mut heap = std::collections::BinaryHeap::with_capacity(k);
+        let request = context.graph_request()?;
+        for slot in 0..mt.internal_slot_count() {
+            request.control().check()?;
+            if let Some((id, vector)) = mt.active_vector_at_slot(slot)? {
+                let score = T::similarity(&self.query, vector);
+                if score.is_finite() {
+                    insert_candidate(&mut heap, Candidate { id, score }, k);
+                }
+            }
         }
+        request.control().check()?;
         Ok(NodeSet {
-            rows: scored
+            rows: heap
+                .into_sorted_vec()
                 .into_iter()
-                .map(|(id, score)| {
+                .map(|Candidate { id, score }| {
                     let mut row = NodeRow::new(id);
                     row.similarity = Some(ScoreValue {
                         value: f64::from(score),
                         kind: ScoreKind::Exact,
                     });
-                    row.provenance.source_ids.push(id);
+                    row.provenance.source_ids = vec![id];
                     row
                 })
                 .collect(),
@@ -1363,7 +1364,7 @@ impl<T: VectorType> PipelineOperator<T> for FistaResidualRecall<T> {
             if let Some((id, stored)) = context.memtable.active_vector_at_slot(slot)? {
                 vector.clear();
                 vector.extend(stored.iter().map(|value| value.to_f32()));
-                let score = crate::vector::cosine_similarity_f32(&residual, &vector);
+                let score = f32::similarity(&residual, &vector);
                 insert_candidate(&mut heap, Candidate { id, score }, k);
             }
         }

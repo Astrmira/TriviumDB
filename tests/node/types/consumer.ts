@@ -302,6 +302,10 @@ export async function exercise(file: string): Promise<void> {
     const inserted: number[] = db.commitTransaction(operations);
     check(JSON.stringify(inserted) === '[11,22]', '事务返回的节点 ID 与写入事实不符');
     db.upsertEdge(11, 22, 'next', 0.5, { note: 'typed-metadata' });
+    const traversal = db.reachableDetailed(22, { direction: 'incoming' });
+    const reverse = traversal.results[0].steps[0];
+    const observed: number[] = [reverse.from, reverse.to, reverse.edgeSource, reverse.edgeTarget, traversal.depthReached, traversal.peakFrontierSize];
+    check(JSON.stringify(observed) === '[22,11,11,22,1,1]', '反向遍历须保留原边方向及遍历深度和前沿');
     const edgeMetadata: unknown = db.getEdge(11, 22, 'next')?.metadata;
     const incomingMetadata: unknown = db.getIncomingEdges(22)[0].metadata;
     check(JSON.stringify(edgeMetadata) === '{"note":"typed-metadata"}', '出边元数据与样例不符');

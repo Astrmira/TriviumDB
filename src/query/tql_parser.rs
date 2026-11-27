@@ -2456,7 +2456,7 @@ impl TqlParser {
                                 "未知 CREATE 边属性 (Unknown CREATE edge field): {key}"
                             )));
                         }
-                        weight = self.parse_json_number()? as f32;
+                        weight = self.parse_finite_f32()?;
                         self.expect_separator_or_end(&TqlToken::RBrace)?;
                     }
                     self.expect(&TqlToken::RBrace)?;

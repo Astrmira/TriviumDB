@@ -735,7 +735,7 @@ Rust 与 Python 使用 `max_frontier_size`，Node.js 使用 `maxFrontierSize`。
 
 - Rust：`reachable_detailed()`、`query_subgraph()`
 - Python：`reachable_detailed()`、`query_subgraph()`
-- Node.js：`reachableDetailed()`、`querySubgraph()`
+- Node.js：`reachableDetailed()`、`querySubgraph()`。`reachableDetailed()` 返回 `peakFrontierSize` 和 `depthReached`。路径步骤的 `from`、`to` 表示遍历方向，`edgeSource`、`edgeTarget` 表示存储的边方向。
 
 Python 的上述三个入口及 `neighbors` 在请求借用内提取 ID、深度／预算、方向和标签序列。已覆盖类型拒绝提供 `target.field`，方向枚举拒绝保留 `ValueError`。Node 对 ID、深度／预算及方向补齐规范字段诊断，配置 getter 原异常直接传播。具体字段与可选参数规则见[公共错误契约](error-contracts.md)。
 

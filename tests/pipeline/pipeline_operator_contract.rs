@@ -15,6 +15,55 @@ use triviumdb::storage::memtable::MemTable;
 
 const DIM: usize = 4;
 
+#[test]
+fn 精确扫描在首次评分取消后停止() {
+    use std::cell::Cell;
+    use triviumdb::VectorType;
+    use triviumdb::query::tql_executor::QueryControl;
+    #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+    #[repr(transparent)]
+    struct Component(f32);
+    thread_local! {
+        static CONTROL: QueryControl = QueryControl::default();
+        static SCORED: Cell<usize> = const { Cell::new(0) };
+    }
+    impl VectorType for Component {
+        fn similarity(_: &[Self], _: &[Self]) -> f32 {
+            SCORED.set(SCORED.get() + 1);
+            CONTROL.with(QueryControl::cancel);
+            1.
+        }
+        fn zero() -> Self {
+            Self(0.)
+        }
+        fn to_f32(self) -> f32 {
+            self.0
+        }
+        fn from_f32(v: f32) -> Self {
+            Self(v)
+        }
+    }
+    let mut mt = MemTable::<Component>::new(1);
+    mt.set_auto_build_quiver(false);
+    for id in 1..=32 {
+        mt.insert_with_id(id, &[Component(1.)], Default::default())
+            .unwrap();
+    }
+    let mut ctx = PipelineContext::new(&mt, PipelineBudget::default());
+    ctx.query_control = Some(CONTROL.with(Clone::clone));
+    let op = ExactVectorSearch {
+        query: vec![Component(1.)],
+        top_k: 1,
+    };
+    assert_eq!(
+        execute_pipeline(&mut ctx, &[Box::new(op)])
+            .unwrap_err()
+            .code(),
+        "TDB_QUERY_CANCELLED"
+    );
+    assert_eq!(SCORED.get(), 1);
+}
+
 struct ReadPair;
 impl PipelineOperator<f32> for ReadPair {
     fn name(&self) -> &'static str {

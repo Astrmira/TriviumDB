@@ -165,60 +165,6 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
         )
     }
 
-    pub(crate) fn prepare_quiver_rerank_with_source(
-        &self,
-        query: &crate::query::tql_ast::TqlQuery,
-        source: Option<&std::sync::Arc<crate::query::tql_source::TqlSource>>,
-    ) -> Result<()> {
-        if query.explain && !query.analyze {
-            return Ok(());
-        }
-        let prepare = || {
-            let required = match &query.entry {
-                crate::query::tql_ast::QueryEntry::Documents { request } => {
-                    let mut parameters = std::collections::BTreeSet::new();
-                    crate::query::tql_prepared::collect_query_parameters(query, &mut parameters);
-                    if !parameters.is_empty() {
-                        return Ok(());
-                    }
-                    let request = crate::query::tql_documents::DocumentRequest::<T>::parse(request)
-                        .and_then(|request| {
-                            request.validate(&read_or_recover(&self.memtable))?;
-                            Ok(request)
-                        })
-                        .map_err(|error| match source {
-                            Some(source) => source
-                                .origin(crate::query::tql_source::SourceSelector::Entry)
-                                .error(error, crate::error::QueryErrorStage::Plan),
-                            None => {
-                                error.at_query_source(crate::error::QueryErrorStage::Plan, None)
-                            }
-                        })?;
-                    request.compressed()
-                }
-                crate::query::tql_ast::QueryEntry::Search { .. } => false,
-                _ => return Ok(()),
-            };
-            if required
-                || matches!(
-                    query.entry,
-                    crate::query::tql_ast::QueryEntry::Search { .. }
-                )
-            {
-                self.prepare_quiver_rerank(required)?;
-            }
-            Ok(())
-        };
-        prepare().map_err(|error| {
-            let stage = crate::error::QueryErrorStage::Execute;
-            match source {
-                Some(source) => source
-                    .origin(crate::query::tql_source::SourceSelector::Root)
-                    .error(error, stage),
-                None => error.at_query_source(stage, None),
-            }
-        })
-    }
     pub fn collect_quiver_temporary(&self) -> Result<usize> {
         let _operation = self.enter_operation()?;
         self.require_write_access("collect_quiver_temporary")?;

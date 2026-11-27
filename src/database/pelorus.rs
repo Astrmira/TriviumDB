@@ -199,7 +199,8 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
         options: &PelorusSearchOptions,
     ) -> Result<(Vec<PelorusHit>, RequestWorkspace)> {
         let _operation = self.enter_operation()?;
-        self.prepare_pelorus_search(std::iter::once(query), options)?;
+        options.validate()?;
+        self.prepare_pelorus_search(std::iter::once(query), options.exact)?;
         let mt = read_or_recover(&self.memtable);
         let mut response = mt.reserve_request_workspace(self.memory_limit, 0)?;
         let hits = search_locked(&mt, query, options, self.memory_limit, &mut response)?;
@@ -223,7 +224,8 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
     ) -> Result<(Vec<Vec<PelorusHit>>, RequestWorkspace)> {
         let _operation = self.enter_operation()?;
         pelorus::validate_dtype::<T>()?;
-        self.prepare_pelorus_search(queries.iter().map(Vec::as_slice), options)?;
+        options.validate()?;
+        self.prepare_pelorus_search(queries.iter().map(Vec::as_slice), options.exact)?;
         let mt = read_or_recover(&self.memtable);
         let response_bytes = queries
             .len()
@@ -236,14 +238,13 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
         Ok((hits, response))
     }
 
-    fn prepare_pelorus_search<'a>(
+    pub(super) fn prepare_pelorus_search<'a>(
         &self,
         queries: impl ExactSizeIterator<Item = &'a [T]>,
-        options: &PelorusSearchOptions,
+        exact: bool,
     ) -> Result<()> {
-        options.validate()?;
         if queries.len() != 0
-            && !options.exact
+            && !exact
             && self.missing_index_policy == MissingIndexPolicy::BuildInMemory
         {
             let pending = {

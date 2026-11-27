@@ -96,6 +96,33 @@ fn measured<T>(action: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
+fn 节点相似度的小结果预算与节点数解耦() {
+    use triviumdb::graph::analytics::{NodeSimilarityPair, build_workspace, node_similarity};
+    use triviumdb::storage::memtable::MemTable;
+    let mut mt = MemTable::<f32>::new(1);
+    let ids = (1..=128).collect::<std::collections::BTreeSet<_>>();
+    for &id in &ids {
+        mt.insert_with_id(id, &[1.], Default::default()).unwrap();
+    }
+    let graph = build_workspace(&mt, &ids, None, 0, usize::MAX).unwrap();
+    let bytes = size_of::<NodeSimilarityPair>();
+    let (pairs, peak) = measured(|| node_similarity(&graph, 1, 0., 128 * 127 / 2, bytes).unwrap());
+    assert_eq!(
+        pairs.pairs(),
+        &[NodeSimilarityPair {
+            left: 1,
+            right: 2,
+            similarity: 0.
+        }]
+    );
+    assert!(
+        peak < ids.len() * size_of::<u64>(),
+        "工作区不应复制整份节点编号，峰值 {peak}"
+    );
+    assert!(node_similarity(&graph, 1, 0., usize::MAX, bytes - 1).is_err());
+}
+
+#[test]
 fn 有序小分页在游标上跳过不合格记录且查询峰值小于一份候选目录() {
     use triviumdb::query::{tql_executor::execute_tql, tql_parser::parse_tql};
     use triviumdb::storage::memtable::MemTable;

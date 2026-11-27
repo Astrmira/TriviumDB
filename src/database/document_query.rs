@@ -960,8 +960,16 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
     ) -> Result<DocumentSearchResult> {
         self.read_operation(|| {
             let mut mt = read_or_recover(&self.memtable);
-            validate_search(&mt, query, recall.as_ref())?;
-            if recall.as_ref().is_some_and(|recall| {
+            validate_search(&mt, query, recall.as_ref(), true)?;
+            if let Some(recall) = recall.as_ref()
+                && recall.pelorus
+                && recall.options.strategy != crate::document::DocumentVectorStrategy::Exact
+                && self.missing_index_policy == super::MissingIndexPolicy::BuildInMemory
+            {
+                drop(mt);
+                self.prepare_pelorus_search(std::iter::once(recall.vector), false)?;
+                mt = read_or_recover(&self.memtable);
+            } else if recall.as_ref().is_some_and(|recall| {
                 !recall.pelorus && recall.options.rerank == DocumentVectorRerank::Compressed
             }) {
                 drop(mt);
@@ -978,6 +986,7 @@ pub(crate) fn validate_search<T: VectorType>(
     mt: &MemTable<T>,
     query: &DocumentSearchQuery,
     recall: Option<&vector::Recall<'_, T>>,
+    preparing_index: bool,
 ) -> Result<()> {
     if recall
         .as_ref()
@@ -1005,7 +1014,7 @@ pub(crate) fn validate_search<T: VectorType>(
         crate::document::valid_id(id, "query.document_ids")?;
     }
     if let Some(recall) = &recall {
-        recall.validate(query, mt)?;
+        recall.validate(query, mt, preparing_index)?;
     }
     Ok(())
 }
@@ -1017,7 +1026,7 @@ pub(crate) fn search_locked<T: VectorType>(
     recall: Option<vector::Recall<'_, T>>,
     memory_limit: usize,
 ) -> Result<DocumentSearchResult> {
-    validate_search(mt, query, recall.as_ref())?;
+    validate_search(mt, query, recall.as_ref(), false)?;
     let mut workspace = mt.reserve_instance_workspace(0)?;
     let request_work =
         crate::storage::payload_store::serialized_json_len(query)?.saturating_mul(64);

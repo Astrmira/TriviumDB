@@ -504,6 +504,15 @@ fn 代际在建目录前校验字节长度并能回收以清单后缀命名的�
     writer.insert(&[1., 0.], json!({"name":"old"})).unwrap();
     writer.publish_generation_manifest("old").unwrap();
     drop(writer);
+    #[cfg(windows)]
+    {
+        let original = path.with_file_name(format!("{file}.manifest.json"));
+        std::fs::rename(
+            &original,
+            path.with_file_name(format!("{}.MANIFEST.JSON", file.to_uppercase())),
+        )
+        .unwrap();
+    }
     store.publish_current("old", file).unwrap();
     let reader = store.open_current::<f32>(2).unwrap();
     assert_eq!(reader.get_payload(1).unwrap().unwrap()["name"], "old");

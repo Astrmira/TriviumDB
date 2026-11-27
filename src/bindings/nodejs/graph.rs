@@ -217,13 +217,31 @@ impl TriviumDB {
         let output = dispatch!(self, db => db.reachable_detailed(id, &config))
             .map_err(|error| to_napi_error(env, error))?;
         Ok(JsReachabilityOutput {
+            peak_frontier_size: super::arguments::count_to_js(
+                env,
+                output.peak_frontier_size,
+                "peakFrontierSize",
+            )?,
+            depth_reached: super::arguments::count_to_js(
+                env,
+                output.depth_reached,
+                "depthReached",
+            )?,
             results: output
                 .results
                 .into_iter()
                 .map(|value| to_js_reachability(env, value))
                 .collect::<napi::Result<_>>()?,
-            visited_nodes: output.visited_nodes as f64,
-            traversed_edges: output.traversed_edges as f64,
+            visited_nodes: super::arguments::count_to_js(
+                env,
+                output.visited_nodes,
+                "visitedNodes",
+            )?,
+            traversed_edges: super::arguments::count_to_js(
+                env,
+                output.traversed_edges,
+                "traversedEdges",
+            )?,
             truncated: output.truncated,
         })
     }

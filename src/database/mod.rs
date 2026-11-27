@@ -3741,6 +3741,69 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     //  TQL 统一查询接口
     // ════════════════════════════════════════════════════════
 
+    fn prepare_tql_indexes_with_source(
+        &self,
+        query: &crate::query::tql_ast::TqlQuery,
+        source: Option<&std::sync::Arc<crate::query::tql_source::TqlSource>>,
+    ) -> Result<()> {
+        use crate::error::QueryErrorStage;
+        use crate::query::{tql_ast::QueryEntry, tql_source::SourceSelector};
+        if query.explain && !query.analyze {
+            return Ok(());
+        }
+        let locate = |error: TriviumError, stage, selector| match source {
+            Some(source) => source.origin(selector).error(error, stage),
+            None => error.at_query_source(stage, None),
+        };
+        let plan = |error| locate(error, QueryErrorStage::Plan, SourceSelector::Entry);
+        if matches!(
+            query.entry,
+            QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. }
+        ) {
+            let mut parameters = std::collections::BTreeSet::new();
+            crate::query::tql_prepared::collect_query_parameters(query, &mut parameters);
+            if !parameters.is_empty() {
+                return Ok(());
+            }
+        }
+        let prepare = match &query.entry {
+            QueryEntry::Search { .. } => self.prepare_quiver_rerank(false),
+            QueryEntry::Pelorus { request }
+                if self.missing_index_policy == MissingIndexPolicy::BuildInMemory =>
+            {
+                let request =
+                    crate::query::tql_pelorus::PelorusSource::<T>::new(request).map_err(plan)?;
+                request.options.validate().map_err(plan)?;
+                self.prepare_pelorus_search(
+                    std::iter::once(request.vector.as_slice()),
+                    request.options.exact,
+                )
+            }
+            QueryEntry::Documents { request } => {
+                let request = crate::query::tql_documents::DocumentRequest::<T>::parse(request)
+                    .map_err(plan)?;
+                request
+                    .validate(&read_or_recover(&self.memtable))
+                    .map_err(plan)?;
+                if request.compressed() {
+                    self.prepare_quiver_rerank(true)
+                } else if request.pelorus()
+                    && let (Some(vector), Some(options)) =
+                        (request.vector(), request.vector_options())
+                {
+                    self.prepare_pelorus_search(
+                        std::iter::once(vector),
+                        options.strategy == crate::document::DocumentVectorStrategy::Exact,
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+        prepare.map_err(|error| locate(error, QueryErrorStage::Execute, SourceSelector::Root))
+    }
+
     /// TQL (Trivium Query Language) 统一查询入口
     ///
     /// 支持三种查询模式：
@@ -3755,7 +3818,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     pub fn tql(&self, input: &str) -> Result<crate::query::tql_executor::TqlValueResult<T>> {
         let _operation = self.enter_operation()?;
         let parsed = crate::query::tql_parser::parse_tql_located(input)?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &parsed.ast,
@@ -3781,7 +3844,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             false,
         )?;
         let _scope = context.enter()?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         let mut limits = self.tql_limits.clone();
         limits.query_control = Some(control);
@@ -3797,7 +3860,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     pub fn tql_nodes(&self, input: &str) -> Result<crate::query::tql_executor::TqlResult<T>> {
         let _operation = self.enter_operation()?;
         let parsed = crate::query::tql_parser::parse_tql_located(input)?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_with_source(
             &parsed.ast,
@@ -3811,7 +3874,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     pub fn query(&self, input: &str) -> Result<crate::query::tql_executor::TqlValueResult<T>> {
         let _operation = self.enter_operation()?;
         let parsed = crate::query::tql_parser::parse_tql_located(input)?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &parsed.ast,
@@ -3841,7 +3904,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<crate::query::tql_executor::TqlValueResult<T>> {
         let _operation = self.enter_operation()?;
         let query = prepared.bind(parameters)?;
-        self.prepare_quiver_rerank_with_source(&query, prepared.source().as_ref())?;
+        self.prepare_tql_indexes_with_source(&query, prepared.source().as_ref())?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &query,
@@ -3895,7 +3958,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             limits.max_query_rows = Some(ceiling);
             limits.row_overflow = RowOverflowPolicy::Throw;
         }
-        self.prepare_quiver_rerank_with_source(&query, prepared.source().as_ref())?;
+        self.prepare_tql_indexes_with_source(&query, prepared.source().as_ref())?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &query,

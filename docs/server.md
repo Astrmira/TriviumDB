@@ -281,6 +281,7 @@ Content-Type: application/vnd.triviumdb.vector+f32
 - 删除节点或边后移除对应版本条目，并更新仍存在的关联节点版本。对已删除实体使用旧 ETag 会返回冲突。TQL 写入统一推进细粒度版本代际并释放旧版本表。
 - Core 版本不匹配返回 `409 TDB_WRITE_CONFLICT`，HTTP 前置头条件拒绝使用 `TDB_HTTP_PRECONDITION_FAILED` 并保留 `legacyCode=WRITE_CONFLICT`。
 - `Idempotency-Key` 同键同请求重放首次结果，同键不同请求返回 `409 TDB_IDEMPOTENCY_CONFLICT`，旧类别为 IDEMPOTENCY_KEY_REUSED。
+- `--idempotency-capacity 0` 时，带 `Idempotency-Key` 的写请求在入队前返回 HTTP 400、`TDB_INVALID_INPUT` 和 `write.outcome = not_committed`。省略该请求头可执行普通写入。
 - 幂等缓存按键保存请求的 SHA-256 摘要与回执。组同步完成后确认回执；实体 ETag 刷新遇到读取错误时，Server 整体失效旧 ETag。缓存和 generation 在进程重启后重置。
 
 统一错误响应包含 `code`、双语 `title`、`detail` 和 `retryable`。常见状态码包括 400、404、409、413、415、422、423、500、503 和 504。

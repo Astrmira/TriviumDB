@@ -8,6 +8,9 @@
 
 本页记录下一批变更。最近的预发布版本见 [0.9.4-beta.2 双语说明](0.9.4-beta.2.md)，最近的正式版本见 [0.9.3 双语说明](0.9.3.md)。
 
+- TQL 在匹配前校验 `CREATE` 的节点绑定和边权。`EXPLAIN MATCH` 保留边变量与方向。精确扫描逐槽检查取消并报告缺失的活跃向量，FISTA 残差召回复用精确余弦评分。节点相似度直接遍历有序邻接表。
+- CLI JSONL 导入和离线迁移按单份事实解码，节点 Payload 和边元数据各支持 127 层嵌套。Windows 代际回收按文件系统解析的实际制品名称校验旧代。
+- `BuildInMemory` 在 Pelorus 专用 API、TQL 和文档 ANN 入口共享惰性重建。Node 详细遍历返回原始边方向、峰值前沿和到达深度。Server 关闭幂等缓存时，在执行前拒绝带幂等键的写请求。
 - 位图过滤按节点顺序合并唯一候选。`MATCH … COUNT(*)` 直接计数，`ALL_PATHS` 在枚举时聚合，同分的正负零路径按节点序列决胜。Rust 集合的交、并、差统一比较完整行身份；TQL 的 `IDS` 仍按节点筛选。
 - 混合检索在扩散后检查分数范围，越界返回 `TDB_QUERY_EXECUTION`。Leiden 在零轮时保留单节点社区，并按最小社区大小筛选。`u64` 质心在求均值后舍入；JSON 整数及 Python 整数转换为 `f32` 时直接舍入。
 - 准备代际时校验 256 字节的 UTF-8 名称上限。数据库名以 `.manifest.json` 结尾时，旧代际可在读租约释放后正常回收。TQL 的默认图边对象省略 `graph_id`，显式属性投影返回 `null`。
@@ -28,6 +31,9 @@
 
 This page tracks upcoming changes. See the [0.9.4-beta.2 prerelease notes](0.9.4-beta.2.md) and the [0.9.3 stable release notes](0.9.3.md).
 
+- TQL validates `CREATE` node bindings and edge weights before matching. `EXPLAIN MATCH` preserves edge variables and direction. Exact scans check cancellation per slot and report missing live vectors. FISTA residual recall uses exact cosine scoring. Node similarity iterates the ordered adjacency map directly.
+- CLI JSONL import and offline migration decode each fact independently, preserving node payloads and edge metadata nested up to 127 levels. Windows generation reclamation checks the actual artifact names resolved by the filesystem.
+- Pelorus searches through the dedicated API, TQL and document ANN share lazy rebuilding under `BuildInMemory`. Detailed Node.js traversal returns stored edge direction, peak frontier size and depth reached. When the Server idempotency cache is disabled, keyed writes are rejected before execution.
 - Bitmap filters merge distinct candidates in node order. `MATCH … COUNT(*)` counts directly. `ALL_PATHS` aggregates during enumeration and breaks signed-zero ties by node sequence. Rust set operations compare full row identity. TQL `IDS` filters by node ID.
 - Hybrid search returns `TDB_QUERY_EXECUTION` when a diffusion score exceeds the output range. Zero Leiden iterations leave singleton communities subject to the minimum size. Integer centroids round after averaging. JSON and Python integers round directly to `f32`.
 - Generation preparation enforces the 256-byte UTF-8 name limit. Retired databases whose filenames end in `.manifest.json` can be reclaimed after readers release their leases. TQL omits `graph_id` on whole default-graph edges and returns `null` for an explicit property projection.

@@ -444,14 +444,18 @@ impl GenerationStore {
         validate_component(&record.database_file, "database_file")?;
         if !record.files.contains(&record.database_file)
             || record.files.iter().any(|name| {
-                name.strip_prefix(&record.database_file)
-                    .is_none_or(|suffix| {
-                        !super::artifacts::CHECKPOINT_SUFFIXES.contains(&suffix)
-                            && !matches!(suffix, ".manifest.json" | ".lock" | ".wal")
-                            && !suffix
-                                .strip_prefix(".pld.")
-                                .is_some_and(|n| n.parse::<u64>().is_ok())
-                    })
+                super::artifacts::reserved_suffix(name, &record.database_file).is_none_or(
+                    |suffix| {
+                        !super::artifacts::CHECKPOINT_SUFFIXES
+                            .iter()
+                            .chain(&[".manifest.json", ".lock", ".wal"])
+                            .any(|expected| super::artifacts::names_equal(expected, suffix))
+                            && !suffix.rsplit_once('.').is_some_and(|(prefix, n)| {
+                                super::artifacts::names_equal(prefix, ".pld")
+                                    && n.parse::<u64>().is_ok()
+                            })
+                    },
+                )
             })
         {
             return Err(invalid());
@@ -597,28 +601,52 @@ fn validate_reclaim_target(directory: &Path) -> Result<ReclaimRecord> {
     }
     names.sort_unstable();
     // 主文件也可以以清单后缀结尾；只有主文件与对应清单成对出现才是候选。
-    let mut pairs = names
-        .iter()
-        .filter_map(|name| name.strip_suffix(".manifest.json"))
-        .filter(|file| {
-            names
-                .binary_search_by(|name| name.as_str().cmp(file))
-                .is_ok()
-        });
-    let database_file = pairs.next().ok_or_else(invalid)?.to_owned();
-    if pairs.next().is_some() {
-        return Err(invalid());
+    let mut main_file = None;
+    for name in &names {
+        let Some((prefix, suffix)) =
+            name.split_at_checked(name.len().saturating_sub(".manifest.json".len()))
+        else {
+            continue;
+        };
+        if prefix.is_empty() || !super::artifacts::names_equal(suffix, ".manifest.json") {
+            continue;
+        }
+        validate_component(prefix, "database_file").map_err(|_| invalid())?;
+        let candidate = directory.join(prefix);
+        if !candidate.try_exists()? {
+            continue;
+        }
+        let physical = candidate.canonicalize()?;
+        let file = physical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(invalid)?;
+        if !names.iter().any(|name| name == file) || main_file.replace(file.to_owned()).is_some() {
+            return Err(invalid());
+        }
     }
+    let database_file = main_file.ok_or_else(invalid)?;
     validate_component(&database_file, "database_file")?;
     let database_path = directory.join(&database_file);
     let suffixes =
         super::snapshot::generation_suffixes(database_path.to_str().ok_or_else(invalid)?);
-    if names.iter().any(|name| {
-        name.strip_prefix(&database_file).is_none_or(|suffix| {
-            !matches!(suffix, ".manifest.json" | ".lock" | ".wal")
-                && !suffixes.iter().any(|expected| expected == suffix)
-        })
-    }) {
+    // 让文件系统解析每个已知制品名称，按实际目录项验证，兼容区分大小写的卷。
+    let mut allowed = std::collections::BTreeSet::new();
+    for suffix in suffixes
+        .iter()
+        .map(String::as_str)
+        .chain([".manifest.json", ".lock", ".wal"])
+    {
+        let path = directory.join(format!("{database_file}{suffix}"));
+        if path.try_exists()? {
+            let physical = path.canonicalize()?;
+            allowed.insert(physical.file_name().ok_or_else(invalid)?.to_owned());
+        }
+    }
+    if names
+        .iter()
+        .any(|name| !allowed.contains(std::ffi::OsStr::new(name)))
+    {
         return Err(invalid());
     }
     validate_generation_database(&database_path, generation_id)?;

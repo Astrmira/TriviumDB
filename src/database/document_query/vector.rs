@@ -11,7 +11,12 @@ pub(crate) struct Recall<'a, T: VectorType> {
 }
 
 impl<T: VectorType> Recall<'_, T> {
-    pub fn validate(&self, query: &DocumentSearchQuery, mt: &MemTable<T>) -> Result<()> {
+    pub fn validate(
+        &self,
+        query: &DocumentSearchQuery,
+        mt: &MemTable<T>,
+        preparing_index: bool,
+    ) -> Result<()> {
         crate::vector::validate_query_vector(self.vector, mt.dim())
             .map_err(|error| error.at_field("vector"))?;
         let prefix = if self.text_weight.is_some() {
@@ -53,7 +58,10 @@ impl<T: VectorType> Recall<'_, T> {
             })?;
             crate::index::pelorus::boundary_factor(state.config.curvature, self.vector)
                 .map_err(|error| error.at_field("vector"))?;
-            if self.options.strategy == DocumentVectorStrategy::Ann && state.index.is_none() {
+            let missing = state.index.is_none()
+                && !(preparing_index
+                    && mt.pelorus_policy == crate::database::MissingIndexPolicy::BuildInMemory);
+            if self.options.strategy == DocumentVectorStrategy::Ann && missing {
                 return Err(invalid(
                     prefix,
                     "文档双曲 ANN 需要已构建的索引 (Hyperbolic document ANN requires a built index)",
@@ -61,7 +69,7 @@ impl<T: VectorType> Recall<'_, T> {
             }
             if self.options.rerank == DocumentVectorRerank::Compressed
                 && (self.options.strategy == DocumentVectorStrategy::Exact
-                    || state.index.is_none()
+                    || missing
                     || state.config.rerank == Default::default())
             {
                 return Err(invalid(

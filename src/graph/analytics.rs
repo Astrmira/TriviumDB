@@ -991,17 +991,12 @@ pub fn node_similarity(
             "PairSet 超过临时内存预算 (PairSet exceeds temporary memory budget)".into(),
         ));
     }
-    let ids = graph.undirected.keys().copied().collect::<Vec<_>>();
     let mut pairs = Vec::with_capacity(capacity);
     let mut work = 0usize;
-    for (index, &left) in ids.iter().enumerate() {
+    let mut nodes = graph.undirected.iter();
+    while let Some((&left, left_neighbors)) = nodes.next() {
         crate::graph::budget::check_control(&control)?;
-        let left_neighbors = graph
-            .undirected
-            .get(&left)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        for &right in &ids[index + 1..] {
+        for (&right, right_neighbors) in nodes.clone() {
             crate::graph::budget::check_control(&control)?;
             work = work
                 .checked_add(1)
@@ -1011,11 +1006,6 @@ pub fn node_similarity(
                     "节点相似度超过比较预算 (Node similarity exceeds comparison budget)".into(),
                 ));
             }
-            let right_neighbors = graph
-                .undirected
-                .get(&right)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
             let mut left_index = 0usize;
             let mut right_index = 0usize;
             let mut intersection = 0usize;

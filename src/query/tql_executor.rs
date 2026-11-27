@@ -4944,7 +4944,13 @@ fn format_pattern_detail(pattern: &TqlPattern) -> String {
             } else {
                 String::new()
             };
-            parts.push(format!("-[{}{}]->", labels, hops));
+            let var = edge.var.as_deref().unwrap_or("");
+            let (left, right) = match edge.direction {
+                EdgeDirection::Forward => ("-", "->"),
+                EdgeDirection::Backward => ("<-", "-"),
+                EdgeDirection::Both => ("-", "-"),
+            };
+            parts.push(format!("{left}[{var}{labels}{hops}]{right}"));
         }
     }
     parts.join("")
@@ -5285,6 +5291,17 @@ fn execute_create<T: VectorType>(
 ) -> Result<Vec<MutationOp<T>>, TriviumError> {
     if let Some(source) = source {
         for node in &create.nodes {
+            if let Some(var) = &node.var
+                && source
+                    .pattern
+                    .edges
+                    .iter()
+                    .any(|edge| edge.var.as_ref() == Some(var))
+            {
+                return Err(limits.error(TriviumError::QueryExecution(format!(
+                    "CREATE 的节点名称 {var} 已绑定为边 (CREATE node name {var} is bound to an edge)"
+                )), QueryErrorStage::Plan, SourceSelector::Action));
+            }
             if node
                 .payload
                 .as_object()

@@ -779,6 +779,50 @@ async fn tql查询写入解析错误和预算错误映射稳定http契约() {
 }
 
 #[tokio::test]
+async fn 关闭幂等缓存时带键写入在分配节点前被拒绝() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("receipts.tdb");
+    let (app, shutdown) = triviumdb_server::build_app_with_shutdown(ServerConfig {
+        database_path: path.clone(),
+        database: Config {
+            dim: 1,
+            ..Default::default()
+        },
+        idempotency_capacity: 0,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let body =
+        serde_json::json!({"operations":[{"op":"insert","vector":[1],"payload":{"ok":true}}]});
+    for _ in 0..2 {
+        let response = request(
+            app.clone(),
+            "POST",
+            "/v1/transactions",
+            Some(body.clone()),
+            &[("idempotency-key", "once")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = json(response).await;
+        assert_eq!(error["code"], "TDB_INVALID_INPUT");
+        assert_eq!(error["target"]["field"], "Idempotency-Key");
+        assert_eq!(error["write"]["outcome"], "not_committed");
+    }
+    let response = request(app, "POST", "/v1/transactions", Some(body), &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["createdIds"], serde_json::json!(["1"]));
+    shutdown.shutdown().await.unwrap();
+    let db = triviumdb::Database::<f32>::open_read_only(path.to_str().unwrap(), 1).unwrap();
+    assert_eq!(db.all_node_ids().unwrap(), [1]);
+    assert_eq!(
+        db.get(1).unwrap().unwrap().payload,
+        serde_json::json!({"ok":true})
+    );
+}
+
+#[tokio::test]
 async fn 幂等键重放不重复写且同键不同请求返回409() {
     let (app, _directory) = app("idempotency").await;
     let body = serde_json::json!({

@@ -46,7 +46,12 @@ pub(crate) enum DocumentRequest<T: VectorType> {
 
 impl<T: VectorType> DocumentRequest<T> {
     pub(crate) fn validate(&self, mt: &crate::storage::memtable::MemTable<T>) -> Result<()> {
-        crate::database::document_query::validate_search(mt, self.query(), self.recall().as_ref())
+        crate::database::document_query::validate_search(
+            mt,
+            self.query(),
+            self.recall().as_ref(),
+            true,
+        )
     }
     fn recall(&self) -> Option<Recall<'_, T>> {
         match self {

@@ -91,6 +91,8 @@ export interface JsReachabilityOptions {
 }
 
 export interface JsReachabilityStep {
+  edgeSource: number;
+  edgeTarget: number;
   from: number;
   to: number;
   label: string;
@@ -107,6 +109,8 @@ export interface JsReachabilityResult {
 }
 
 export interface JsReachabilityOutput {
+  peakFrontierSize: number;
+  depthReached: number;
   results: JsReachabilityResult[];
   visitedNodes: number;
   traversedEdges: number;

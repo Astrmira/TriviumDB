@@ -7,6 +7,71 @@ use triviumdb::query::tql_executor::{QueryControl, TqlValue};
 use triviumdb::{Database, TriviumError};
 
 #[test]
+fn 创建动作按变量种类和有限边权准入且拒绝时保留全部事实() {
+    let root = TestDir::new("create-binding");
+    let path = root.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 1).unwrap();
+    for id in 1..=3 {
+        db.insert_with_id(id, &[1.], json!({"id":id})).unwrap();
+    }
+    db.link(1, 2, "rel", 1.).unwrap();
+    db.link(2, 3, "rel", 1.).unwrap();
+    for label in ["rel", "absent"] {
+        for action in ["(e)", "(e {x:8})", "(x)-[:new]->(e)"] {
+            let sql = format!("MATCH (a)-[e:{label}]->(b) CREATE {action}");
+            assert_eq!(db.tql_mut(&sql).unwrap_err().code(), "TDB_QUERY_EXECUTION");
+        }
+        let sql = format!("MATCH (a)-[:{label}]->(b) CREATE (a)-[:x {{weight:1e80}}]->(b)");
+        assert_eq!(db.tql_mut(&sql).unwrap_err().code(), "TDB_QUERY_PARSE");
+    }
+    for pattern in ["(a)-[e:rel]->(b)", "(a)<-[e:rel]-(b)", "(a)-[e:rel]-(b)"] {
+        let rows = db
+            .tql_nodes(&format!("EXPLAIN MATCH {pattern} RETURN a"))
+            .unwrap();
+        assert_eq!(rows[0]["plan"].payload["detail"], pattern);
+    }
+    db.close().unwrap();
+    let db = Database::<f32>::open_read_only(&path, 1).unwrap();
+    assert_eq!(db.all_node_ids().unwrap(), [1, 2, 3]);
+    for id in 1..=3 {
+        let n = db.get(id).unwrap().unwrap();
+        assert_eq!(n.payload, json!({"id":id}));
+        let edges: Vec<_> = n
+            .edges
+            .iter()
+            .map(|e| (e.target_id, e.label.as_str(), e.weight))
+            .collect();
+        let expected = if id < 3 {
+            vec![(id + 1, "rel", 1.)]
+        } else {
+            vec![]
+        };
+        assert_eq!(edges, expected);
+    }
+}
+
+#[test]
+fn 残差精确召回的等方向向量同分并按节点编号决胜() {
+    let root = TestDir::new("residual-tie");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    for (id, vector) in [(1, [1., 0.]), (2, [1., 1.]), (3, [3., 3.])] {
+        db.insert_with_id(id, &vector, Value::Null).unwrap();
+    }
+    for k in [1, 2] {
+        let q = format!(
+            "MATCH (s {{id:1}}) WITH s RESIDUAL s BY VECTOR [0,1] TOP {k} LAMBDA 0.1 THRESHOLD 0 ITERATIONS 2 AS r WITH r RETURN id(r) AS id, residual_score(r) AS score ORDER BY score DESC"
+        );
+        let rows = db.tql(&q).unwrap();
+        let expected = f64::from(std::f32::consts::FRAC_1_SQRT_2);
+        assert_eq!(rows.len(), k);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(scalar(&row["id"]), json!(2 + i));
+            assert!(matches!(row["score"], TqlValue::Float(v) if v == expected));
+        }
+    }
+}
+
+#[test]
 fn 有限BM25参数保留精确排名与可表示分数() {
     let root = TestDir::new("bm25_finite_top");
     let mut db = Database::<f32>::open(&root.file("text.tdb"), 1).unwrap();

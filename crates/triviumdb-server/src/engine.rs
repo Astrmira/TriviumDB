@@ -231,6 +231,7 @@ struct EngineInner {
     writer_released: Notify,
     versions: Arc<Mutex<VersionState>>,
     prepared: Mutex<PreparedCache>,
+    idempotency_enabled: bool,
     metrics: EngineMetricState,
     max_write_batch_size: usize,
     max_write_batch_delay: Duration,
@@ -457,6 +458,7 @@ impl EngineHandle {
             #[cfg(all(test, feature = "test-hooks"))]
             batch_before_execute: Mutex::new(None),
             database,
+            idempotency_enabled: config.idempotency_capacity != 0,
             read_slots,
             max_concurrent_reads,
             waiting_writers: AtomicUsize::new(0),
@@ -1120,6 +1122,11 @@ impl EngineHandle {
             .map_err(write_admission_error)?;
         if Instant::now() >= deadline {
             return Err(write_admission_error(ApiError::timeout()));
+        }
+        if idempotency.is_some() && !self.inner.idempotency_enabled {
+            return Err(write_admission_error(ApiError::invalid_request(
+                "服务端已关闭幂等回执，带幂等键的写入需要正数回执容量 (Keyed writes require a positive idempotency capacity)"
+            ).at_field("Idempotency-Key")));
         }
         let (response, receiver) = oneshot::channel();
         self.inner
