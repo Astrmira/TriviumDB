@@ -10,14 +10,15 @@ use std::collections::{HashMap, HashSet};
 
 /// 遍历和预算共用同一出口；纯计数只保留基数。
 pub(super) trait MatchSink<R> {
-    fn emit(&mut self, row: R);
+    fn emit(&mut self, row: R) -> crate::Result<()>;
     fn len(&self) -> usize;
     fn truncate(&mut self, limit: usize);
 }
 
 impl<R> MatchSink<R> for Vec<R> {
-    fn emit(&mut self, row: R) {
+    fn emit(&mut self, row: R) -> crate::Result<()> {
         self.push(row);
+        Ok(())
     }
     fn len(&self) -> usize {
         Vec::len(self)
@@ -29,8 +30,9 @@ impl<R> MatchSink<R> for Vec<R> {
 
 pub(super) struct Count(pub usize);
 impl<R> MatchSink<R> for Count {
-    fn emit(&mut self, _: R) {
+    fn emit(&mut self, _: R) -> crate::Result<()> {
         self.0 += 1;
+        Ok(())
     }
     fn len(&self) -> usize {
         self.0
@@ -270,6 +272,7 @@ pub(super) fn walk<T: VectorType>(
     pattern: &TqlPattern,
     predicate: Option<&super::Predicate>,
     return_vars: &[String],
+    snapshot: &impl Fn(&str, NodeId) -> crate::Result<crate::node::Node<T>>,
     var_map: &HashMap<String, usize>,
     env: &mut [Option<NodeId>],
     start: NodeId,
@@ -346,12 +349,12 @@ pub(super) fn walk<T: VectorType>(
                     for var in return_vars {
                         if let Some(&slot) = var_map.get(var)
                             && let Some(id) = env[slot]
-                            && let node = memory.snapshot(id, mt)?
+                            && let node = snapshot(var, id)?
                         {
                             row.insert(var.clone(), node);
                         }
                     }
-                    results.emit(row);
+                    results.emit(row)?;
                     if results.len() >= row_limit {
                         return Ok(false);
                     }

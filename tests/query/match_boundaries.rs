@@ -16,6 +16,154 @@ fn number(value: &TqlValue<f32>) -> u64 {
 }
 
 #[test]
+fn 投影重绑定后的对象字段独立于顶层索引() {
+    let root = TestDir::new("projected_index");
+    let path = root.file("data.tdb");
+    let config = Config {
+        dim: 1,
+        auto_build_quiver: false,
+        ..Default::default()
+    };
+    let mut db = Database::<f32>::open_with_config(&path, config).unwrap();
+    for id in 1..=500 {
+        db.insert_with_id(
+            id,
+            &[1.],
+            json!({"g":true, "x":id, "s":if id == 1 {"yes"} else {"no"},
+            "obj":{"x":u8::from(id == 248), "s":if id == 248 {"yes"} else {"no"}, "origin":id}}),
+        )
+        .unwrap();
+    }
+    let verify = |db: &Database<f32>| {
+        for q in [
+            "MATCH (n) WITH n.obj AS n WHERE n.x == 1 RETURN n.origin AS id",
+            "FIND {g:true} AS n WITH n.obj AS n WHERE n.s == 'yes' RETURN n.origin AS id",
+            "MATCH (n) WITH n.obj AS o WITH o AS n WHERE n.x == 1 RETURN n.origin AS id",
+        ] {
+            let rows = db.tql(q).unwrap();
+            assert_eq!(
+                rows.iter().map(|r| number(&r["id"])).collect::<Vec<_>>(),
+                [248],
+                "{q}"
+            );
+        }
+    };
+    verify(&db);
+    db.create_index("x").unwrap();
+    db.create_index("s").unwrap();
+    verify(&db);
+    db.close().unwrap();
+    verify(
+        &Database::<f32>::open_with_config(
+            &path,
+            Config {
+                access_mode: triviumdb::database::AccessMode::ReadOnly,
+                ..config
+            },
+        )
+        .unwrap(),
+    );
+}
+
+#[test]
+fn 扩展保留来源行并跳过空起点() {
+    let root = TestDir::new("expand_source");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 1).unwrap();
+    for id in 1..=5 {
+        db.insert_with_id(id, &[1.], json!({})).unwrap();
+    }
+    for (src, dst, label) in [(3, 1, "v"), (4, 1, "v"), (5, 2, "v"), (2, 1, "w")] {
+        db.link(src, dst, label, 1.).unwrap();
+    }
+    for entry in ["MATCH", "OPTIONAL MATCH"] {
+        for edge in [":v", "e:v"] {
+            let query = format!(
+                "{entry} (origin)-[{edge}]->(s) WITH s AS seed, origin.id AS ctx EXPAND seed [:w*1..1] AS r WITH r,ctx,seed RETURN ctx, seed.id AS seed,r.id AS r ORDER BY ctx"
+            );
+            let rows = db.tql(&query).unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|r| ["ctx", "seed", "r"].map(|k| number(&r[k])))
+                    .collect::<Vec<_>>(),
+                [[5, 2, 1]],
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn 图排名在完整匹配集超限前拒绝第十万零一个不同锚点() {
+    use triviumdb::error::QueryErrorStage;
+    let mut mt = MemTable::<f32>::new(1);
+    mt.set_auto_build_quiver(false);
+    for id in 1..=100_002 {
+        mt.insert_with_id(id, &[1.], serde_json::Value::Null)
+            .unwrap();
+    }
+    let q = parse_tql("MATCH (n) RANK n BY VECTOR [1] TOP 1 RETURN n.id").unwrap();
+    // 第 100002 行才会超出行预算；应先命中第 100001 个锚点的排名预算。
+    let error = execute_tql_with_limits(
+        &q,
+        &mt,
+        TqlLimits {
+            max_query_rows: Some(100_001),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error.underlying(), TriviumError::QueryExecution(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.info().stage, Some(QueryErrorStage::Plan));
+}
+
+#[test]
+fn 结构投影和图精排只读取实际返回的正文() {
+    let root = TestDir::new("rank_payloads");
+    let path = root.file("data.tdb");
+    let config = Config {
+        dim: 2,
+        payload_cache_bytes: 0,
+        auto_build_quiver: false,
+        ..Default::default()
+    };
+    let mut db = Database::<f32>::open_with_config(&path, config).unwrap();
+    for id in 1..=4 {
+        db.insert_with_id(id, &[1., 0.], json!({"value":id*10}))
+            .unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::<f32>::open_with_config(&path, config).unwrap();
+    for (q, expected, reads) in [
+        ("MATCH (n) RETURN n.id AS v ORDER BY v", vec![1, 2, 3, 4], 0),
+        (
+            "MATCH (n) RANK n BY VECTOR [1,0] TOP 1 RETURN n.id AS v",
+            vec![1],
+            0,
+        ),
+        (
+            "MATCH (n) RANK n BY VECTOR [1,0] TOP 1 RETURN n.value AS v",
+            vec![10],
+            1,
+        ),
+    ] {
+        let before = db.payload_memory_stats();
+        let rows = db.tql(q).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| number(&r["v"])).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            db.payload_memory_stats().payload_lookups - before.payload_lookups,
+            reads,
+            "{q}"
+        );
+    }
+}
+
+#[test]
 fn 字段拼写在修改过滤和返回中保持一致() {
     let root = TestDir::new("rank_field_case");
     let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();

@@ -11,6 +11,7 @@ mod support;
 thread_local! { static METER: Cell<(usize, usize, usize)> = const { Cell::new((0,0,0)) }; }
 static EPOCH: AtomicUsize = AtomicUsize::new(1);
 struct Metered;
+
 #[global_allocator]
 static ALLOCATOR: Metered = Metered;
 
@@ -487,4 +488,61 @@ fn 稠密图匿名和具名匹配计数的分配与行数无关() {
         assert!(matches!(rows[0]["n"], TqlValue::Int(4096)));
         assert!(peak < 4096 * size_of::<usize>(), "计数峰值 {edge} {peak}");
     }
+}
+
+#[test]
+fn 批量建边在复制每行标签前检查写计划预算() {
+    use triviumdb::query::{
+        tql_ast::TqlStatement,
+        tql_executor::{MutationOp, TqlLimits, execute_tql_mutation_with_limits},
+        tql_parser::parse_tql_statement,
+    };
+    use triviumdb::storage::memtable::MemTable;
+    let mut mt = MemTable::<f32>::new(1);
+    for id in 1..=24 {
+        mt.insert_with_id(id, &[1.], serde_json::json!({})).unwrap();
+    }
+    let plan = |label: &str, memory_limit| {
+        let stmt = parse_tql_statement(&format!("MATCH (a) CREATE (a)-[:{label}]->(a)")).unwrap();
+        let TqlStatement::Mutation(mutation) = stmt else {
+            panic!("需要写语句")
+        };
+        execute_tql_mutation_with_limits(
+            &mutation,
+            &mt,
+            TqlLimits {
+                memory_limit,
+                ..Default::default()
+            },
+        )
+    };
+    let long = "k".repeat(8192);
+    for (label, budget) in [("k", 128 * 1024), (&*long, 512 * 1024)] {
+        let ops = plan(label, budget).unwrap();
+        let mut ids = ops
+            .iter()
+            .map(|op| match op {
+                MutationOp::LinkEdge {
+                    src_id: src,
+                    dst_id: dst,
+                    label: actual,
+                    ..
+                } => {
+                    assert_eq!(src, dst);
+                    assert_eq!(actual, label);
+                    *src
+                }
+                _ => panic!("只应生成指向自身的边"),
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=24).collect::<Vec<_>>());
+    }
+    let error = plan(&long, 128 * 1024).unwrap_err();
+    assert!(
+        matches!(error.underlying(), TriviumError::ResourceBudgetExceeded {
+        resource: "query_memory_bytes", requested, used, limit
+    } if *requested >= long.len() && *used + *requested > *limit),
+        "{error:?}"
+    );
 }

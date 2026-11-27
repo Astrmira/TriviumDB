@@ -202,6 +202,57 @@ pub struct WithStage {
     pub items: Vec<WithItem>,
 }
 
+/// 规划和执行共用的节点身份作用域。只有直接投影节点的别名可以用行 ID 访问属性索引。
+pub(crate) struct PipelineNodeScope<'a> {
+    pub current: Option<&'a str>,
+    nodes: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> PipelineNodeScope<'a> {
+    pub fn new(entry: &'a QueryEntry) -> Self {
+        let mut nodes = std::collections::BTreeSet::from(["_"]);
+        let mut current = Some("_");
+        if let QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } = entry {
+            nodes.extend(pattern.nodes.iter().filter_map(|node| node.var.as_deref()));
+            current = pattern
+                .nodes
+                .first()
+                .and_then(|node| node.var.as_deref())
+                .or(current);
+        }
+        Self { current, nodes }
+    }
+
+    pub fn advance(&mut self, stage: &'a PipelineStage, rest: &'a [PipelineStage]) {
+        if let PipelineStage::With(with) = stage {
+            let preferred = rest
+                .iter()
+                .find(|next| !matches!(next, PipelineStage::Filter(_)))
+                .and_then(PipelineStage::node_input);
+            let projected = with
+                .items
+                .iter()
+                .filter_map(|item| match &item.expr {
+                    TqlExpr::Variable(var) if self.nodes.contains(var.as_str()) => {
+                        Some((item.alias.as_str(), var.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.current = projected
+                .iter()
+                .find(|(alias, _)| Some(*alias) == preferred)
+                .or_else(|| projected.iter().find(|(_, var)| Some(*var) == self.current))
+                .or_else(|| projected.first())
+                .map(|(alias, _)| *alias);
+            self.nodes = projected.into_iter().map(|(alias, _)| alias).collect();
+        } else if let Some(name) = stage.node_output() {
+            self.nodes.insert(name);
+            self.current = Some(name);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WithItem {
     pub expr: TqlExpr,
@@ -542,6 +593,20 @@ pub enum TqlLiteral {
     Str(String),
     Bool(bool),
     Null,
+}
+
+impl TqlLiteral {
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        match self {
+            TqlLiteral::Int(value) => (*value).into(),
+            TqlLiteral::UInt(value) => (*value).into(),
+            TqlLiteral::Float(value) => serde_json::Number::from_f64(*value)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            TqlLiteral::Str(value) => value.clone().into(),
+            TqlLiteral::Bool(value) => (*value).into(),
+            TqlLiteral::Null => serde_json::Value::Null,
+        }
+    }
 }
 
 /// 比较运算符

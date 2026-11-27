@@ -31,6 +31,48 @@ fn parse(db: &mut Database<f32>, name: &str, content: &str) -> Value {
 }
 
 #[test]
+fn 网页块边界在解析发布和全文查询中保留独立词() {
+    let root = TestDir::new("html_boundaries");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    let source = "<header>fruit</header><main><dl><dt>ap<i>ples</i></dt><dd>oranges</dd></dl></main><footer>pear</footer>";
+    let parsed = parse(&mut db, "fruit.html", source);
+    assert_eq!(
+        parsed["text"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["fruit", "apples", "oranges", "pear"]
+    );
+    request(
+        &mut db,
+        json!({"operation":"put_parsed","document":{"parsed":parsed,"root":{"id":"1","vector":[1,0],"payload":{}},"representations":[]}}),
+    );
+    for (word, expected) in [
+        ("fruit", vec!["1"]),
+        ("apples", vec!["1"]),
+        ("oranges", vec!["1"]),
+        ("pear", vec!["1"]),
+        ("applesoranges", vec![]),
+    ] {
+        let found = request(
+            &mut db,
+            json!({"operation":"search","query":{"level":"document","text":word}}),
+        );
+        assert_eq!(
+            found["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| g["document_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{word}"
+        );
+    }
+}
+
+#[test]
 fn 扩展名缺失时按纯文本解析并保留CR对应的段落与行证据() {
     let raw = "甲\r\r乙\r丙";
     for source in ["json", "pdf", "nested.json/text"] {

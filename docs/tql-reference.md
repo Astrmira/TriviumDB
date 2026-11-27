@@ -477,6 +477,8 @@ RETURN b
 
 OPTIONAL MATCH 首先筛选符合起点条件的节点；每个起点沿满足模式和 WHERE 的边产生行，无合格边时保留起点并将后续节点与边列补为 Null。具名边的 `RETURN *` 同样包含这些 Null 列。
 
+`WITH` 可以把空节点绑定传给标量表达式和计数。`EXPAND` 只从实际绑定的节点出发，每条结果保留其输入行的变量。投影对象的字段按该对象求值，例如 `WITH n.obj AS n WHERE n.x == 1` 读取原节点的 `obj.x`。
+
 ### 执行器安全机制
 
 | 机制 | 配置 | 说明 |
@@ -595,6 +597,8 @@ LIMIT 10 OFFSET 5
 4. 执行聚合或 DISTINCT、显式 `ORDER BY`、`OFFSET`、`LIMIT` 和投影裁剪。
 
 因此显式 `ORDER BY` 会覆盖向量排名顺序；不写 `ORDER BY` 时保留 RANK 顺序。RANK score 当前仅用于排序，不作为可投影字段暴露。anchor 超过 100,000 个、变量未绑定或向量维度不匹配时明确报错。
+
+匹配过程中每遇到一个新的 anchor 就检查数量上限。只投影节点 ID 时可直接返回结构身份。返回节点属性时，精排完成后再读取入选行的属性。匹配谓词引用的属性仍在筛选时读取。
 
 `EXPLAIN MATCH ... RANK ...` 会在 `optimizations` 中报告 `GraphFirst exact anchor ranking`。
 

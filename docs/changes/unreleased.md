@@ -8,6 +8,9 @@
 
 本页记录下一批变更。最近的预发布版本见 [0.9.4-beta.2 双语说明](0.9.4-beta.2.md)，最近的正式版本见 [0.9.3 双语说明](0.9.3.md)。
 
+- TQL 按 `WITH` 后的节点身份选择属性索引。`EXPAND` 保留每条结果的来源绑定，跳过可选匹配产生的空起点。GraphFirst 在匹配时检查唯一锚点数，仅返回 ID 的结构查询跳过 Payload 读取。批量建边的写计划按行预留边标签和端点变量名的空间。
+- DPP 用双精度计算余弦核，相同方向的重复候选在向量旋转后保持选择数量。Rust 的 `cognitive::dot` 保留大乘积抵消后的有限结果。HTML 定义列表和页面区域在正文及全文索引中保留分词边界。CLI 与内核对 CR、LF 和 CRLF 使用相同的查询错误行列。
+
 - 重复 `link` 更新边权并保留元数据，显式 `upsert_edge` 可同时替换两者。Payload 补丁先为旧值解码和复制预留内存。TQL 在匹配前拒绝给节点结构属性 `id` 赋值。
 - HTTP 批量导入要求 UTF-8 的 `application/x-ndjson` 和逐行 JSON 对象，支持 127 层节点 Payload。零跳、无自定义 Hook 的纯向量 ID 查询可在 DPP 重排时跳过候选 Payload。
 - 双向最短路按相关入边计费，Yen 使用节点对之间的最低成本计算公共前缀。路径强度和调和中心性超出返回类型时报告查询错误。Rust 低层 `TextIndex::search_ac` 现返回 `Result`，调用方可用 `?` 传播自动机构建和取消错误。混合查询在 BM25 posting 累加期间响应取消。
@@ -33,6 +36,9 @@
 ## English
 
 This page tracks upcoming changes. See the [0.9.4-beta.2 prerelease notes](0.9.4-beta.2.md) and the [0.9.3 stable release notes](0.9.3.md).
+
+- TQL selects property indexes using the node identity in scope after `WITH`. Each `EXPAND` result keeps its input bindings and skips null starting nodes from optional matches. GraphFirst enforces the distinct-anchor limit during matching, and structural ID projections skip payload reads. Batch edge creation reserves space for each copy of the label and endpoint variable names.
+- DPP computes its cosine kernel in double precision so rotating identical candidate vectors preserves the number selected. Rust's `cognitive::dot` preserves finite results after large products cancel. HTML definition lists and page sections preserve word boundaries in extracted text and full-text search. CLI and core query diagnostics agree on line and column positions for CR, LF and CRLF.
 
 - Repeated `link` calls update the edge weight and preserve metadata. Use `upsert_edge` to replace both. Payload patches reserve space to decode and copy the previous value. TQL rejects assignments to the structural node ID before matching.
 - HTTP bulk import requires UTF-8 `application/x-ndjson` with one JSON object per line and supports node payloads nested up to 127 levels. ID-only vector searches with zero graph depth and no custom hooks skip candidate payloads during DPP reranking.

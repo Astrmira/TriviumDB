@@ -237,6 +237,10 @@ impl NodeSet {
         &self.rows
     }
 
+    pub(super) fn retain_rows(&mut self, keep: impl FnMut(&NodeRow) -> bool) {
+        self.rows.retain(keep);
+    }
+
     pub fn into_rows(self) -> Vec<NodeRow> {
         self.rows
     }

@@ -838,10 +838,14 @@ fn html_fragment(
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "title" => Some("heading"),
                     "p" => Some("paragraph"),
                     "pre" => Some("code"),
-                    "li" => Some("list_item"),
+                    "li" | "dt" | "dd" => Some("list_item"),
                     "td" | "th" => Some("cell"),
                     "blockquote" => Some("quote"),
-                    "div" | "section" | "article" | "table" | "tr" | "ul" | "ol" => Some("section"),
+                    "address" | "article" | "aside" | "caption" | "details" | "dialog" | "div"
+                    | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form"
+                    | "header" | "hgroup" | "legend" | "main" | "menu" | "nav" | "ol"
+                    | "section" | "summary" | "table" | "tbody" | "tfoot" | "thead" | "tr"
+                    | "ul" => Some("section"),
                     _ => None,
                 };
                 if matches!(name.as_str(), "br" | "hr") {
