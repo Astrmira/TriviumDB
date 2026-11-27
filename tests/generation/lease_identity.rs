@@ -248,6 +248,79 @@ fn 文件解除占用后可由新的代际管理器继续回收() {
     );
 }
 
+#[cfg(all(windows, feature = "test-hooks"))]
+#[test]
+fn 旧版尾点空格代际在部分回收后仍可重试() {
+    use triviumdb::test_hooks::{IoPoint, fail_io_at};
+    let parent = TestDir::new("legacy_generation_names");
+    let store = GenerationStore::new(&parent.0);
+    publish(&store, "current", 1.);
+    store.publish_current("current", "data.tdb").unwrap();
+    for (generation, file) in [("dot", "data.tdb."), ("space", "data.tdb ")] {
+        assert_eq!(
+            store
+                .prepare_generation(generation, file)
+                .unwrap_err()
+                .code(),
+            "TDB_INVALID_INPUT"
+        );
+        // 用扩展路径还原旧版已发布代际的物理文件名。
+        let dir = parent.0.join(generation);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.canonicalize().unwrap().join(file);
+        let mut writer = triviumdb::Database::<f32>::open(path.to_str().unwrap(), 2).unwrap();
+        writer
+            .insert(&[0., 1.], serde_json::json!({"legacy":true}))
+            .unwrap();
+        writer.publish_generation_manifest(generation).unwrap();
+        writer.close().unwrap();
+        assert_eq!(
+            store.publish_current(generation, file).unwrap_err().code(),
+            "TDB_INVALID_INPUT"
+        );
+        let mut legacy = store.resolve_current().unwrap();
+        legacy.generation_id = generation.into();
+        legacy.database_file = file.into();
+        std::fs::write(
+            parent.0.join("current.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let reader = store.open_current::<f32>(2).unwrap();
+        assert_eq!(
+            reader.get(1).unwrap().unwrap().payload,
+            serde_json::json!({"legacy":true})
+        );
+        store.publish_current("current", "data.tdb").unwrap();
+        assert!(matches!(
+            store.reclaim_generation(generation),
+            Err(TriviumError::GenerationBusy { .. })
+        ));
+        drop(reader);
+        {
+            let _fault = fail_io_at(IoPoint::GenerationArtifactRemoved);
+            assert!(matches!(
+                store.reclaim_generation(generation),
+                Err(TriviumError::Io(_))
+            ));
+        }
+        assert!(!dir.exists());
+        let reopened = GenerationStore::new(&parent.0);
+        reopened.reclaim_generation(generation).unwrap();
+        assert_eq!(
+            reopened
+                .open_current::<f32>(2)
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .unwrap()
+                .payload["generation"],
+            "current"
+        );
+        reopened.prepare_generation(generation, "new.tdb").unwrap();
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn 旧代部分删除后重建管理器可完成回收并复用名称() {

@@ -2373,7 +2373,7 @@ async fn explain_analyze通过http返回实际行数和执行耗时() {
 async fn 请求级profile和索引建议只建议未索引字段() {
     let (app, _directory) = app("profile_advice").await;
     let response = request(
-        app,
+        app.clone(),
         "POST",
         "/v1/tql",
         Some(serde_json::json!({
@@ -2390,6 +2390,44 @@ async fn 请求级profile和索引建议只建议未索引字段() {
     assert!(body["profile"]["executionMicros"].is_number());
     assert_eq!(body["indexAdvice"][0]["kind"], "ordered");
     assert_eq!(body["indexAdvice"][0]["fields"][0], "age");
+    for (kind, fields, expected) in [
+        ("composite", vec!["category", "age"], true),
+        ("hash", vec!["age"], true),
+        ("ordered", vec!["age"], false),
+    ] {
+        let res = request(
+            app.clone(),
+            "POST",
+            "/v1/indexes",
+            Some(serde_json::json!({"kind":kind,"fields":fields})),
+            &[],
+        )
+        .await;
+        assert!(res.status().is_success(), "{}", res.status());
+        let res = request(
+            app.clone(),
+            "POST",
+            "/v1/tql",
+            Some(serde_json::json!({"query":"FIND {age: {$gte: 18}} RETURN *"})),
+            &[],
+        )
+        .await;
+        let body = json(res).await;
+        let advice = body["indexAdvice"].as_array().unwrap();
+        assert_eq!(advice.len(), usize::from(expected));
+        if expected {
+            assert_eq!(advice[0]["kind"], "ordered");
+        }
+    }
+    let res = request(
+        app,
+        "POST",
+        "/v1/tql",
+        Some(serde_json::json!({"query":"MATCH (n {id:1}) RETURN n.id AS id"})),
+        &[],
+    )
+    .await;
+    assert_eq!(json(res).await["indexAdvice"], serde_json::json!([]));
 }
 
 #[tokio::test]

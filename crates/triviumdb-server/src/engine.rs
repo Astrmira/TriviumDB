@@ -33,7 +33,7 @@ pub struct QueryResult {
     pub rows: QueryRows,
     pub version: VersionSnapshot,
     pub columns: Vec<String>,
-    pub index_fields: Vec<String>,
+    pub index_advice: Vec<serde_json::Value>,
 }
 
 #[derive(Debug)]
@@ -548,8 +548,8 @@ impl EngineHandle {
         let versions = self.inner.versions.clone();
         let control = QueryControl::with_deadline(deadline);
         self.run_read(deadline, control.clone(), move |database| {
-            let rows = database
-                .tql_with_control(&query, control.clone())
+            let (rows, advice) = control
+                .collecting_index_advice(|tracked| database.tql_with_control(&query, tracked))
                 .map_err(ApiError::from)?;
             let columns = if rows.is_empty() {
                 triviumdb::query::tql_parser::parse_tql_diagnostic(&query)
@@ -558,17 +558,15 @@ impl EngineHandle {
             } else {
                 Vec::new()
             };
-            let index_fields = database
-                .index_info()
-                .map_err(ApiError::from)?
-                .into_iter()
-                .flat_map(|index| index.fields)
-                .collect();
+            let index_advice = advice.into_iter().map(|(field, kind)| serde_json::json!({
+                "kind": kind, "fields": [field],
+                "reason": "查询扫描此属性，可建立对应索引 (The query scans this property; consider creating an index of the suggested kind)",
+            })).collect();
             control.check().map_err(ApiError::from)?;
             Ok(QueryResult {
                 rows,
                 columns,
-                index_fields,
+                index_advice,
                 version: lock_or_recover(&versions).snapshot(),
             })
         })
@@ -646,7 +644,7 @@ impl EngineHandle {
                     Vec::new()
                 },
                 rows,
-                index_fields: Vec::new(),
+                index_advice: Vec::new(),
                 version: lock_or_recover(&versions).snapshot(),
             })
         })

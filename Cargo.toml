@@ -31,7 +31,7 @@ usearch-bench = ["dep:usearch"]
 test-hooks = [] # 并发确定性交错测试专用，生产构建不得启用
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
 thiserror = "1.0"
 bincode = "1.3"

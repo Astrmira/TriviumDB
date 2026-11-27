@@ -84,6 +84,19 @@
       "error":{"code":"TDB_QUERY_BUDGET","details":{"budget":1}}
     },
     {
+      "name":"同一节点多字段赋值只计一条写指令",
+      "options":{"readOnly":false,"maxOperations":1},
+      "command":{"operation":"mutate","query":"MATCH (n {id:1}) SET n.x == 1, n.y == 2"},
+      "expected":{"affected":1,"createdIds":[]},
+      "verify":[{"id":"1","vector":[1.0,0.0],"payload":{"kind":"alpha","x":1,"y":2}}]
+    },
+    {
+      "name":"零匹配创建不占写指令额度",
+      "options":{"readOnly":false,"maxOperations":1},
+      "command":{"operation":"mutate","query":"MATCH (n {id:99}) CREATE (x), (y)"},
+      "expected":{"affected":0,"createdIds":[]}
+    },
+    {
       "name":"写匹配预算在计划物化前拒绝",
       "options":{"readOnly":false,"maxOperations":1},
       "command":{"operation":"mutate","query":"MATCH (n) CREATE (m {kind: \"不得出现\"})"},

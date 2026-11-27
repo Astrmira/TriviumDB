@@ -161,6 +161,27 @@ pub(crate) fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 独立导出的暂存文件由本次调用排他持有，失败时只清理自身文件。
+pub(crate) fn write_atomic_file(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<&std::fs::File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = std::io::BufWriter::new(tmp.as_file());
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    let tmp = tmp.into_temp_path();
+    robust_rename_and_sync(&tmp, path)
+}
+
 /// 稳健重命名并同步父目录：rename 后对父目录执行 sync_all，
 /// 确保目录元数据（dentry）落盘，防止断电后出现新旧文件并存。
 ///

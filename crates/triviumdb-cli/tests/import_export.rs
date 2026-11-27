@@ -31,6 +31,46 @@ fn files(path: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+#[test]
+fn 缺失的维护来源不会创建文件且重复边按身份计入回执() {
+    use triviumdb::database::inspection::transfer;
+    let root = TempDir::new().unwrap();
+    let missing = root.path().join("missing.tdb");
+    let missing = missing.to_str().unwrap();
+    tdb()
+        .args(["compact", missing, "--dim", "1"])
+        .assert()
+        .failure();
+    tdb()
+        .args(["import", missing, "missing.jsonl", "--dim", "1"])
+        .current_dir(root.path())
+        .assert()
+        .failure();
+    assert_eq!(
+        transfer::export_current::<f32>(missing, 1, 0, root.path())
+            .unwrap_err()
+            .code(),
+        "TDB_IO"
+    );
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    let input = root.path().join("edges.jsonl");
+    let record = json!({"id":1,"vector":[1.0],"edges":[{"target":1,"label":"r","weight":1.0},{"target":1,"label":"r","weight":2.0}]});
+    std::fs::write(&input, record.to_string()).unwrap();
+    let result = tdb()
+        .args(["import", missing, input.to_str().unwrap(), "--dim", "1"])
+        .assert()
+        .success();
+    let receipt = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(receipt.contains("1 条边（处理 2 条边记录）"), "{receipt}");
+    let db = Database::<f32>::open_read_only(missing, 1).unwrap();
+    let edges = db.get(1).unwrap().unwrap().edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        (edges[0].target_id, edges[0].label.as_str(), edges[0].weight),
+        (1, "r", 2.)
+    );
+}
+
 fn roundtrip<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     dtype: &str,
     vector: &[T],

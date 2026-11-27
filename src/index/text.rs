@@ -7,10 +7,10 @@
 use crate::node::NodeId;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, BufWriter};
+use std::collections::HashMap;
+use std::io::BufReader;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) mod analyzer;
 pub(crate) mod positions;
@@ -52,22 +52,61 @@ pub struct TextIndexDocument {
 
 #[derive(Serialize)]
 struct TextIndexSnapshotRef<'a> {
-    keyword_to_nodes: &'a HashMap<String, Vec<NodeId>>,
-    bm25_tf: &'a HashMap<String, HashMap<NodeId, usize>>,
+    keyword_to_nodes: &'a HashMap<Arc<str>, Vec<NodeId>>,
+    bm25_tf: &'a HashMap<Arc<str>, HashMap<NodeId, usize>>,
     doc_lengths: &'a HashMap<NodeId, usize>,
 }
 
 #[derive(Deserialize)]
 struct TextIndexSnapshot {
-    keyword_to_nodes: HashMap<String, Vec<NodeId>>,
-    bm25_tf: HashMap<String, HashMap<NodeId, usize>>,
+    keyword_to_nodes: HashMap<Arc<str>, Vec<NodeId>>,
+    bm25_tf: HashMap<Arc<str>, HashMap<NodeId, usize>>,
     doc_lengths: HashMap<NodeId, usize>,
 }
 
 struct CompiledKeywords {
     matcher: AhoCorasick,
-    keywords: Vec<String>,
+    keywords: Vec<Arc<str>>,
     bytes: usize,
+}
+
+/// 同一词项在所有 posting 与反向目录中共享一份字符存储。
+fn shared_term<P>(directory: &HashMap<Arc<str>, P>, word: String) -> Arc<str> {
+    directory
+        .get_key_value(word.as_str())
+        .map(|(key, _)| key.clone())
+        .unwrap_or_else(|| Arc::from(word))
+}
+
+fn term_heap_bytes(term: &str) -> usize {
+    // 引用计数与 UTF-8 正文位于同一分配中。
+    2 * std::mem::size_of::<usize>() + term.len()
+}
+
+/// 从正向 posting 派生，仅用于按节点更新；快照仍只保存一份事实。
+#[derive(Default)]
+struct NodeTerms {
+    by_node: HashMap<NodeId, Vec<Arc<str>>>,
+    heap_bytes: usize,
+}
+
+impl NodeTerms {
+    fn add(&mut self, id: NodeId, term: Arc<str>) {
+        let words = self.by_node.entry(id).or_default();
+        let before = words.capacity();
+        words.push(term);
+        self.heap_bytes += (words.capacity() - before) * std::mem::size_of::<Arc<str>>();
+    }
+
+    fn take(&mut self, id: NodeId) -> Vec<Arc<str>> {
+        let words = self.by_node.remove(&id).unwrap_or_default();
+        self.heap_bytes -= words.capacity() * std::mem::size_of::<Arc<str>>();
+        words
+    }
+
+    fn bytes(&self) -> usize {
+        self.heap_bytes + self.by_node.capacity() * std::mem::size_of::<(NodeId, Vec<Arc<str>>)>()
+    }
 }
 
 /// 综合文本搜索引擎：AC自动机 (精准关键词触发) + BM25 (大段落兜底打分)
@@ -80,14 +119,14 @@ pub struct TextIndex {
     // 用于精确捕获非常短、但置信度极高的指代特征词
     ac_matcher: OnceLock<CompiledKeywords>,
     compile_lock: std::sync::Mutex<()>,
-    keyword_to_nodes: HashMap<String, Vec<NodeId>>,
-    // 只记录注册过关键词的节点，删除无关键词节点时不扫描整个词典。
-    keyword_nodes: HashSet<NodeId>,
+    keyword_to_nodes: HashMap<Arc<str>, Vec<NodeId>>,
+    keywords_by_node: NodeTerms,
+    terms_by_node: NodeTerms,
 
     // === 2. BM25 稀疏倒排索引 ===
     // 基于 2-Gram 滑动窗口的轻量级实现，兼容中英无分词器环境
     // Term -> NodeId -> TF (Term Frequency)
-    bm25_tf: HashMap<String, HashMap<NodeId, usize>>,
+    bm25_tf: HashMap<Arc<str>, HashMap<NodeId, usize>>,
     // Document Lengths (节点对应的文档长度)
     doc_lengths: HashMap<NodeId, usize>,
     avg_dl: f32,
@@ -130,7 +169,7 @@ impl TextIndex {
         record(writer, &lengths)
     }
     pub(crate) fn contains_node(&self, id: NodeId) -> bool {
-        self.doc_lengths.contains_key(&id) || self.keyword_nodes.contains(&id)
+        self.doc_lengths.contains_key(&id) || self.keywords_by_node.by_node.contains_key(&id)
     }
 
     pub fn new() -> Self {
@@ -141,7 +180,8 @@ impl TextIndex {
     pub fn clear(&mut self) {
         self.ac_matcher.take();
         self.keyword_to_nodes.clear();
-        self.keyword_nodes.clear();
+        self.keywords_by_node = NodeTerms::default();
+        self.terms_by_node = NodeTerms::default();
         self.bm25_tf.clear();
         self.doc_lengths.clear();
         self.avg_dl = 0.0;
@@ -157,20 +197,21 @@ impl TextIndex {
         if kw.is_empty() {
             return;
         }
+        let kw = shared_term(&self.keyword_to_nodes, kw);
         let new_keyword = !self.keyword_to_nodes.contains_key(&kw);
-        self.keyword_nodes.insert(id);
         let before = self
             .keyword_to_nodes
             .get_key_value(&kw)
-            .map_or(0, |(term, ids)| term.capacity() + ids.capacity() * 8);
+            .map_or(0, |(term, ids)| term_heap_bytes(term) + ids.capacity() * 8);
         let nodes = self.keyword_to_nodes.entry(kw.clone()).or_default();
         if let Err(position) = nodes.binary_search(&id) {
             nodes.insert(position, id);
+            self.keywords_by_node.add(id, kw.clone());
         }
         let after = self
             .keyword_to_nodes
             .get_key_value(&kw)
-            .map_or(0, |(term, ids)| term.capacity() + ids.capacity() * 8);
+            .map_or(0, |(term, ids)| term_heap_bytes(term) + ids.capacity() * 8);
         self.keyword_bytes = self
             .keyword_bytes
             .saturating_sub(before)
@@ -204,10 +245,13 @@ impl TextIndex {
         self.total_tokens += dl as u128;
 
         for (token, tf) in local_tf {
+            let token = shared_term(&self.bm25_tf, token);
             let before = self
                 .bm25_tf
                 .get_key_value(&token)
-                .map_or(0, |(term, docs)| term.capacity() + docs.capacity() * 16);
+                .map_or(0, |(term, docs)| {
+                    term_heap_bytes(term) + docs.capacity() * 16
+                });
             self.bm25_tf
                 .entry(token.clone())
                 .or_default()
@@ -215,8 +259,11 @@ impl TextIndex {
             let after = self
                 .bm25_tf
                 .get_key_value(&token)
-                .map_or(0, |(term, docs)| term.capacity() + docs.capacity() * 16);
+                .map_or(0, |(term, docs)| {
+                    term_heap_bytes(term) + docs.capacity() * 16
+                });
             self.bm25_bytes = self.bm25_bytes.saturating_sub(before).saturating_add(after);
+            self.terms_by_node.add(id, token);
         }
         self.refresh_statistics();
     }
@@ -233,17 +280,22 @@ impl TextIndex {
     fn remove_document(&mut self, id: NodeId) {
         if let Some(length) = self.doc_lengths.remove(&id) {
             self.total_tokens -= length as u128;
-            self.bm25_tf.retain(|term, documents| {
-                let before = term.capacity() + documents.capacity() * 16;
-                documents.remove(&id);
-                let after = if documents.is_empty() {
-                    0
-                } else {
-                    term.capacity() + documents.capacity() * 16
-                };
-                self.bm25_bytes = self.bm25_bytes.saturating_sub(before).saturating_add(after);
-                !documents.is_empty()
-            });
+            for term in self.terms_by_node.take(id) {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    self.bm25_tf.entry(term)
+                {
+                    let key_bytes = term_heap_bytes(entry.key());
+                    let documents = entry.get_mut();
+                    let before = key_bytes + documents.capacity() * 16;
+                    documents.remove(&id);
+                    self.bm25_bytes -= before;
+                    if documents.is_empty() {
+                        entry.remove();
+                    } else {
+                        self.bm25_bytes += key_bytes + documents.capacity() * 16;
+                    }
+                }
+            }
             self.refresh_statistics();
         }
     }
@@ -251,26 +303,20 @@ impl TextIndex {
     /// 清理节点的正文、关键词与统计；重复删除保持幂等。
     pub fn remove_node(&mut self, id: NodeId) {
         self.remove_document(id);
-        if !self.keyword_nodes.remove(&id) {
-            return;
-        }
-        let before = self.keyword_to_nodes.len();
-        self.keyword_to_nodes.retain(|term, nodes| {
-            let before = term.capacity() + nodes.capacity() * 8;
-            nodes.retain(|node| *node != id);
-            let after = if nodes.is_empty() {
-                0
-            } else {
-                term.capacity() + nodes.capacity() * 8
-            };
-            self.keyword_bytes = self
-                .keyword_bytes
-                .saturating_sub(before)
-                .saturating_add(after);
-            !nodes.is_empty()
-        });
-        if before != self.keyword_to_nodes.len() {
-            self.ac_matcher.take();
+        for term in self.keywords_by_node.take(id) {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.keyword_to_nodes.entry(term)
+            {
+                let nodes = entry.get_mut();
+                if let Ok(index) = nodes.binary_search(&id) {
+                    nodes.remove(index);
+                }
+                if nodes.is_empty() {
+                    self.keyword_bytes -= nodes.capacity() * 8 + term_heap_bytes(entry.key());
+                    entry.remove();
+                    self.ac_matcher.take();
+                }
+            }
         }
     }
 
@@ -287,16 +333,27 @@ impl TextIndex {
             nodes.dedup();
             !keyword.is_empty() && !nodes.is_empty()
         });
-        self.keyword_nodes = self.keyword_to_nodes.values().flatten().copied().collect();
+        self.keywords_by_node = NodeTerms::default();
+        self.terms_by_node = NodeTerms::default();
+        for (word, ids) in &self.keyword_to_nodes {
+            for &id in ids {
+                self.keywords_by_node.add(id, word.clone());
+            }
+        }
+        for (term, docs) in &self.bm25_tf {
+            for &id in docs.keys() {
+                self.terms_by_node.add(id, term.clone());
+            }
+        }
         self.keyword_bytes = self
             .keyword_to_nodes
             .iter()
-            .map(|(term, ids)| term.capacity() + ids.capacity() * 8)
+            .map(|(term, ids)| term_heap_bytes(term) + ids.capacity() * 8)
             .sum();
         self.bm25_bytes = self
             .bm25_tf
             .iter()
-            .map(|(term, docs)| term.capacity() + docs.capacity() * 16)
+            .map(|(term, docs)| term_heap_bytes(term) + docs.capacity() * 16)
             .sum();
         self.ac_matcher.take();
         self.total_tokens = self
@@ -347,21 +404,18 @@ impl TextIndex {
         let matcher = AhoCorasickBuilder::new()
             .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
             .dense_depth(0)
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(&keywords)
+            .match_kind(MatchKind::Standard)
+            .build(keywords.iter().map(|key| key.as_bytes()))
             .map_err(|error| {
                 crate::TriviumError::InvalidInput(format!(
                     "关键词自动机构建失败 (Keyword automaton build failed): {error}"
                 ))
             })?;
-        let bytes = matcher
-            .memory_usage()
-            .saturating_add(
-                keywords
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<String>()),
-            )
-            .saturating_add(keywords.iter().map(String::capacity).sum::<usize>());
+        let bytes = matcher.memory_usage().saturating_add(
+            keywords
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Arc<str>>()),
+        );
         let _extra = if bytes > peak {
             Some(reserve(bytes - peak)?)
         } else {
@@ -384,7 +438,8 @@ impl TextIndex {
         self.keyword_bytes
             + self.bm25_bytes
             + self.ac_matcher.get().map_or(0, |compiled| compiled.bytes)
-            + self.keyword_nodes.capacity() * std::mem::size_of::<NodeId>()
+            + self.keywords_by_node.bytes()
+            + self.terms_by_node.bytes()
             + self.doc_lengths.capacity()
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<usize>())
     }
@@ -396,24 +451,20 @@ impl TextIndex {
             }
             return Ok(());
         }
-        let tmp = path.with_extension("text.tmp");
-        let mut writer = BufWriter::new(std::fs::File::create(&tmp)?);
-        use std::io::Write;
-        writer.write_all(TEXT_INDEX_MAGIC)?;
-        writer.write_all(&TEXT_INDEX_VERSION.to_le_bytes())?;
-        bincode::serialize_into(
-            &mut writer,
-            &TextIndexSnapshotRef {
-                keyword_to_nodes: &self.keyword_to_nodes,
-                bm25_tf: &self.bm25_tf,
-                doc_lengths: &self.doc_lengths,
-            },
-        )
-        .map_err(std::io::Error::other)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        drop(writer);
-        crate::storage::fs::robust_rename_and_sync(&tmp, path)
+        crate::storage::fs::write_atomic_file(path, |writer| {
+            use std::io::Write;
+            writer.write_all(TEXT_INDEX_MAGIC)?;
+            writer.write_all(&TEXT_INDEX_VERSION.to_le_bytes())?;
+            bincode::serialize_into(
+                writer,
+                &TextIndexSnapshotRef {
+                    keyword_to_nodes: &self.keyword_to_nodes,
+                    bm25_tf: &self.bm25_tf,
+                    doc_lengths: &self.doc_lengths,
+                },
+            )
+            .map_err(std::io::Error::other)
+        })
     }
 
     pub fn load_from_file(path: &Path) -> std::io::Result<Self> {
@@ -479,10 +530,10 @@ impl TextIndex {
                 return true;
             }
             let folded = fold_keyword(word);
-            if &folded == word {
+            if folded == word.as_ref() {
                 return true;
             }
-            changed.push((folded, std::mem::take(ids)));
+            changed.push((Arc::from(folded), std::mem::take(ids)));
             false
         });
         for (folded, ids) in changed {
@@ -499,7 +550,8 @@ impl TextIndex {
             ac_matcher: OnceLock::new(),
             compile_lock: Default::default(),
             keyword_to_nodes: keywords,
-            keyword_nodes: HashSet::new(),
+            keywords_by_node: NodeTerms::default(),
+            terms_by_node: NodeTerms::default(),
             bm25_tf: snapshot.bm25_tf,
             doc_lengths: snapshot.doc_lengths,
             avg_dl: 0.0,
@@ -607,7 +659,7 @@ impl TextIndex {
     }
 
     pub(crate) fn keyword_node_count(&self) -> usize {
-        self.keyword_nodes.len()
+        self.keywords_by_node.by_node.len()
     }
 
     // 调用方先完成自动机准入，再按 posting 检查请求状态与候选预算。
@@ -618,7 +670,7 @@ impl TextIndex {
     ) -> std::result::Result<(), E> {
         if let Some(compiled) = self.ac_matcher.get() {
             let folded = fold_keyword(query);
-            for mat in compiled.matcher.find_iter(&folded) {
+            for mat in compiled.matcher.find_overlapping_iter(&folded) {
                 let kw = &compiled.keywords[mat.pattern()];
                 if let Some(nodes) = self.keyword_to_nodes.get(kw) {
                     for &id in nodes {
@@ -634,6 +686,53 @@ impl TextIndex {
 #[cfg(test)]
 mod ledger_tests {
     use super::*;
+
+    #[test]
+    fn 独立快照保存及重载后按重叠别名逐次召回() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("news.text.tmp");
+        let second = dir.path().join("news.idx");
+        let mut index = TextIndex::new();
+        index.add_keyword(1, "York");
+        index.save_to_file(&first).unwrap();
+        index.add_keyword(2, "New York");
+        index.add_keyword(2, "York");
+        index.add_text(1, "original");
+        index.add_text(2, "shared");
+        index.save_to_file(&second).unwrap();
+        assert_eq!(
+            TextIndex::load_from_file(&first)
+                .unwrap()
+                .search_ac("new YORK")
+                .unwrap(),
+            HashMap::from([(1, 1.)])
+        );
+        let mut restored = TextIndex::load_from_file(&second).unwrap();
+        assert_eq!(
+            restored.search_ac("new York York").unwrap(),
+            HashMap::from([(1, 2.), (2, 3.)])
+        );
+        restored.add_text(1, "replacement");
+        restored.remove_node(2);
+        assert_eq!(
+            restored.search_ac("new York").unwrap(),
+            HashMap::from([(1, 1.)])
+        );
+        assert!(
+            restored
+                .search_bm25("original shared", 1.2, 0.75)
+                .is_empty()
+        );
+        assert_eq!(
+            restored
+                .search_bm25("replacement", 1.2, 0.75)
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        assert_allocations(&restored);
+    }
 
     #[test]
     fn 取消关键词查询在冷索引和热索引上均传播错误() {
@@ -685,28 +784,42 @@ mod ledger_tests {
         let keywords = index
             .keyword_to_nodes
             .iter()
-            .map(|(key, ids)| key.capacity() + ids.capacity() * std::mem::size_of::<NodeId>())
+            .map(|(key, ids)| {
+                2 * std::mem::size_of::<usize>()
+                    + key.len()
+                    + ids.capacity() * std::mem::size_of::<NodeId>()
+            })
             .sum::<usize>();
         let terms = index
             .bm25_tf
             .iter()
             .map(|(key, ids)| {
-                key.capacity() + ids.capacity() * std::mem::size_of::<(NodeId, usize)>()
+                2 * std::mem::size_of::<usize>()
+                    + key.len()
+                    + ids.capacity() * std::mem::size_of::<(NodeId, usize)>()
             })
             .sum::<usize>();
         assert_eq!(index.keyword_bytes, keywords);
         assert_eq!(index.bm25_bytes, terms);
         let compiled = index.ac_matcher.get().map_or(0, |ac| {
-            ac.matcher.memory_usage()
-                + ac.keywords.capacity() * std::mem::size_of::<String>()
-                + ac.keywords.iter().map(String::capacity).sum::<usize>()
+            ac.matcher.memory_usage() + ac.keywords.capacity() * std::mem::size_of::<Arc<str>>()
         });
         assert_eq!(
             index.estimated_memory_bytes(),
             keywords
                 + terms
                 + compiled
-                + index.keyword_nodes.capacity() * std::mem::size_of::<NodeId>()
+                + [&index.keywords_by_node, &index.terms_by_node]
+                    .iter()
+                    .map(|reverse| {
+                        reverse.by_node.capacity() * std::mem::size_of::<(NodeId, Vec<Arc<str>>)>()
+                            + reverse
+                                .by_node
+                                .values()
+                                .map(|words| words.capacity() * std::mem::size_of::<Arc<str>>())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
                 + index.doc_lengths.capacity() * std::mem::size_of::<(NodeId, usize)>()
         );
     }

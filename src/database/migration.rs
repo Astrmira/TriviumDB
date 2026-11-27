@@ -43,6 +43,11 @@ pub(super) fn ensure_empty(target: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let lock = parent.join(format!("{leaf}.lock"));
     for entry in std::fs::read_dir(parent)? {
         let entry = entry?;
@@ -292,6 +297,7 @@ pub(super) fn migrate<T: VectorType + serde::Serialize + serde::de::DeserializeO
         reservation,
         destination.lease.take(),
         None,
+        false,
     )?;
     Ok((database, ids))
 }

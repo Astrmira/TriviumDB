@@ -782,7 +782,7 @@ ORDER BY score DESC
 | 类型 | 语义 |
 | --- | --- |
 | `BM25` | 使用 TextIndex 的 BM25 相关度召回 |
-| `AC` | 使用 Aho-Corasick 关键词命中召回 |
+| `AC` | 召回所有命中的登记别名，包括重叠匹配。每个别名每出现一次，为登记该别名的各节点加一分 |
 | `HYBRID` | 将 BM25 与 AC 分数相加，`AC_WEIGHT` 控制 AC 权重 |
 
 可选参数为 `K1`、`B` 和 `AC_WEIGHT`。结果按 `score DESC, NodeId ASC` 确定性排序。查询文本最多 4096 字节、按空白拆分最多 256 个 token；`TOP`、所选正文或关键词索引的节点数，以及混合召回的去重候选数受管线节点预算约束。扫描 posting 期间响应取消和截止期限。
@@ -863,7 +863,7 @@ Python 返回精确 `int`。Node 的整数标量在安全整数范围内返回 `
 
 TQL 数值等值谓词采用相同的索引候选和精确复核语义：整数 `1` 与浮点 `1.0` 数值相等，2^53 以上的相邻整数保持可区分。文档 Filter 与 Hash/Bitmap 的 JSON 类型键继续按其文档值契约工作。
 
-聚合支持 `COUNT/SUM/AVG/MIN/MAX/COLLECT` 与 aggregate `DISTINCT`。RETURN 中非聚合表达式构成隐式分组键，`DISTINCT b.id`、`DISTINCT id(b)` 和 `DISTINCT b.field` 按实际投影值去重。无值聚合中，`COUNT` 返回 `0`，`COLLECT` 返回 `[]`，数值聚合返回 Null。Rust 的 `tql()` 与 Python/Node 动态语言入口均返回统一一等值，`tql_nodes()` 保留给只需要节点绑定的 Rust 调用方，`tql_values()` 是兼容别名。
+聚合支持 `COUNT/SUM/AVG/MIN/MAX/COLLECT` 与 aggregate `DISTINCT`。RETURN 中非聚合表达式构成隐式分组键，`DISTINCT b.id`、`DISTINCT id(b)` 和 `DISTINCT b.field` 按实际投影值去重。无值聚合中，`COUNT` 返回 `0`，`COLLECT` 返回 `[]`，数值聚合返回 Null。Rust 的 `tql()` 与 Python/Node 动态语言入口均返回统一一等值，`tql_nodes()` 保留给只需要节点绑定的 Rust 调用方，`tql_values()` 是兼容别名。节点结果中，`RETURN a AS person, COUNT(*) AS a` 分别以 `person` 和 `a` 保存实体和聚合结果。多变量表达式保留所有引用的来源节点。
 
 `COUNT(*)` 统计匹配行，`COUNT(expr)` 统计求值后非 Null 的值。`0`、`false`、空字符串与空容器均为有效值。使用 `RETURN DISTINCT COUNT(n.g) AS total` 可先对 `n.g` 的非 Null 值去重再计数。`DISTINCT COUNT(*)` 在解析阶段返回错误。单跳具名边按实际边产生行，多标签平行边分别参与计数。`FIND` 的隐式节点变量 `_` 可用于 `COUNT(_)`，同名 Payload 字段通过 `_._` 访问。
 

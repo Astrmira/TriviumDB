@@ -683,6 +683,33 @@ fn 兼容节点接口区分同函数的多个聚合列() {
 }
 
 #[test]
+fn 节点兼容投影同时保留实体别名和表达式所有来源() {
+    let root = TestDir::new("node_alias_sources");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 1).unwrap();
+    db.tql_mut("CREATE (RANK {v: 10})-[:rel]->(MATCHES {v: 20})")
+        .unwrap();
+    let query = "MATCH (RANK)-[MATCHES:rel]->(b) RETURN RANK AS person, COUNT(*) AS RANK";
+    let rows = db.tql_nodes(query).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 2);
+    assert_eq!(rows[0]["person"].payload["v"], 10);
+    assert_eq!(rows[0]["RANK"].payload, json!({"RANK": 1}));
+    for expression in ["a.v+b.v", "b.v+a.v", "COALESCE(a.v,b.v)"] {
+        let rows = db
+            .tql_nodes(&format!(
+                "MATCH (a)-[:rel]->(b) RETURN {expression} AS result"
+            ))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0]["a"].id, rows[0]["b"].id), (1, 2));
+    }
+    let rows = db
+        .tql_nodes("MATCH (a)-[:rel]->(b) RETURN a AS b, b AS a")
+        .unwrap();
+    assert_eq!((rows[0]["a"].id, rows[0]["b"].id), (2, 1));
+}
+
+#[test]
 fn 数值减法与行注释支持不同空白形式() {
     let root = TestDir::new("expression_spacing");
     let mut db = Database::<f32>::open(&root.file("data.tdb"), 1).unwrap();

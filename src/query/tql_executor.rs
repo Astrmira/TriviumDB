@@ -37,8 +37,12 @@ use std::sync::{
 };
 use std::time::Instant;
 
+type AdviceEntry = (String, crate::index::property::PropertyIndexKind);
+type ScanAdvice = Arc<std::sync::OnceLock<Vec<AdviceEntry>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct QueryControl {
+    scan_advice: Option<ScanAdvice>,
     cancelled: Arc<AtomicBool>,
     deadline: Option<Instant>,
     additional: Vec<(Arc<AtomicBool>, Option<Instant>)>,
@@ -47,10 +51,24 @@ pub struct QueryControl {
 impl QueryControl {
     pub fn with_deadline(deadline: Instant) -> Self {
         Self {
+            scan_advice: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             deadline: Some(deadline),
             additional: Vec::new(),
         }
+    }
+
+    /// 收集单次查询的入口扫描建议。复用取消句柄时，各次收集独立。
+    pub fn collecting_index_advice<R, E>(
+        &self,
+        execute: impl FnOnce(Self) -> Result<R, E>,
+    ) -> Result<(R, Vec<AdviceEntry>), E> {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let mut control = self.clone();
+        control.scan_advice = Some(slot.clone());
+        let result = execute(control)?;
+        let advice = Arc::unwrap_or_clone(slot).into_inner().unwrap_or_default();
+        Ok((result, advice))
     }
 
     pub fn cancel(&self) {
@@ -60,6 +78,7 @@ impl QueryControl {
     /// 传输层取消与内核预算共用同一标志，外部 deadline 只能缩短会话预算。
     pub(crate) fn bounded_by(&self, deadline: Instant) -> Self {
         Self {
+            scan_advice: self.scan_advice.clone(),
             cancelled: self.cancelled.clone(),
             deadline: Some(
                 self.deadline
@@ -1113,6 +1132,7 @@ fn execute_pipeline_set<T: VectorType>(
                         QueryEntry::Find { filter },
                         Some(crate::query::cascades::PhysicalOperator::NodeScan),
                     ) => {
+                        record_scan_advice(limits.query_control.as_ref(), &AccessPath::FullNodeScan, Some(filter), false, mt);
                         vec![Box::new(crate::query::pipeline::FilteredNodeScanSource {
                             filter: filter.clone(),
                         })]
@@ -2081,6 +2101,53 @@ struct EdgeBindingRow<T> {
     anchor: NodeId,
 }
 
+fn record_scan_advice<T: VectorType>(
+    control: Option<&QueryControl>,
+    path: &AccessPath,
+    filter: Option<&Filter>,
+    structural: bool,
+    mt: &MemTable<T>,
+) {
+    use crate::index::property::PropertyIndexKind as Kind;
+    let Some(slot) = control.and_then(|control| control.scan_advice.as_ref()) else {
+        return;
+    };
+    let Some(filter) = filter else { return };
+    if !matches!(path, AccessPath::FullNodeScan | AccessPath::ColdPayloadScan) {
+        return;
+    }
+    slot.get_or_init(|| {
+        let definitions = mt.property_indexes().index_definitions();
+        let mut advice = std::collections::BTreeSet::new();
+        let mut pending = vec![filter];
+        while let Some(filter) = pending.pop() {
+            let (field, kind) = match filter {
+                Filter::And(items) | Filter::Or(items) => {
+                    pending.extend(items);
+                    continue;
+                }
+                Filter::Eq(field, _) => (field, Kind::Hash),
+                Filter::Gt(field, _)
+                | Filter::Gte(field, _)
+                | Filter::Lt(field, _)
+                | Filter::Lte(field, _)
+                | Filter::Range(field, ..) => (field, Kind::Ordered),
+                Filter::Contains(field, _) => (field, Kind::Ngram),
+                _ => continue,
+            };
+            if !(structural && field == "id")
+                && !definitions.iter().any(|(existing, fields)| {
+                    (*existing == kind || (kind == Kind::Hash && *existing == Kind::Bitmap))
+                        && fields.as_slice() == std::slice::from_ref(field)
+                })
+            {
+                advice.insert((field.clone(), kind));
+            }
+        }
+        advice.into_iter().collect()
+    });
+}
+
 fn scoped_match_plan<T: VectorType>(
     query: &TqlQuery,
     pattern: &TqlPattern,
@@ -2096,6 +2163,16 @@ fn scoped_match_plan<T: VectorType>(
                 crate::database::RowOverflowPolicy::Break
             );
         let mut plan = plan_match_scan(pattern, mt, optional, !paged);
+        record_scan_advice(
+            limits.query_control.as_ref(),
+            &plan.access_path,
+            plan.pattern
+                .nodes
+                .first()
+                .and_then(|node| node.filter.as_ref()),
+            true,
+            mt,
+        );
         plan.candidates.sort_unstable();
         return plan;
     };
@@ -3464,6 +3541,7 @@ fn execute_find<T: VectorType>(
         expression.ids(mt)
     } else {
         let mut plan = plan_find_filter(query, filter, mt, row_limit);
+        record_scan_advice(control, &plan.access_path, Some(filter), false, mt);
         filter_covered = query.predicate.is_none()
             && matches!(
                 (&plan.access_path, filter),
@@ -4399,98 +4477,6 @@ fn build_node_with_payload<T: VectorType>(
 //  Phase 2: 聚合 + DISTINCT + 辅助函数
 // ═══════════════════════════════════════════════════════════════════════
 
-/// 从 ReturnExpr 列表中提取涉及的变量名（用于 MATCH 投影）
-fn extract_vars_from_exprs(exprs: &[ReturnExpr]) -> Vec<String> {
-    let mut vars = Vec::new();
-    for expr in exprs {
-        collect_vars_from_kind(&expr.kind, &mut vars);
-    }
-    vars.dedup();
-    vars
-}
-
-fn expr_first_var(expr: &TqlExpr) -> Option<&String> {
-    match expr {
-        TqlExpr::Variable(var)
-        | TqlExpr::Similarity { var }
-        | TqlExpr::GraphScore { var }
-        | TqlExpr::GraphMetric { var, .. }
-        | TqlExpr::TextScore { var }
-        | TqlExpr::DiversityScore { var }
-        | TqlExpr::ResidualScore { var }
-        | TqlExpr::Topic { var }
-        | TqlExpr::TopicScore { var }
-        | TqlExpr::Depth { var }
-        | TqlExpr::PathStrength { var }
-        | TqlExpr::PathCount { var }
-        | TqlExpr::PathTruncated { var }
-        | TqlExpr::Community { var }
-        | TqlExpr::Path { var }
-        | TqlExpr::PathLength { var }
-        | TqlExpr::PathRank { var }
-        | TqlExpr::PairLeft { var }
-        | TqlExpr::PairRight { var }
-        | TqlExpr::Property { var, .. } => Some(var),
-        TqlExpr::Binary { left, right, .. } => {
-            expr_first_var(left).or_else(|| expr_first_var(right))
-        }
-        TqlExpr::Coalesce(values) => values.iter().find_map(expr_first_var),
-        TqlExpr::IsNull { expr, .. } => expr_first_var(expr),
-        TqlExpr::Parameter(_) | TqlExpr::Literal(_) => None,
-    }
-}
-
-fn collect_vars_from_kind(kind: &ReturnExprKind, out: &mut Vec<String>) {
-    match kind {
-        ReturnExprKind::Var(v) => {
-            if !out.contains(v) {
-                out.push(v.clone());
-            }
-        }
-        ReturnExprKind::Property(v, _) => {
-            if !out.contains(v) {
-                out.push(v.clone());
-            }
-        }
-        ReturnExprKind::Scalar(expr) => {
-            let var = match expr {
-                TqlExpr::Variable(var)
-                | TqlExpr::Similarity { var }
-                | TqlExpr::GraphScore { var }
-                | TqlExpr::GraphMetric { var, .. }
-                | TqlExpr::TextScore { var }
-                | TqlExpr::DiversityScore { var }
-                | TqlExpr::ResidualScore { var }
-                | TqlExpr::Topic { var }
-                | TqlExpr::TopicScore { var }
-                | TqlExpr::Depth { var }
-                | TqlExpr::PathStrength { var }
-                | TqlExpr::PathCount { var }
-                | TqlExpr::PathTruncated { var }
-                | TqlExpr::Community { var }
-                | TqlExpr::Path { var }
-                | TqlExpr::PathLength { var }
-                | TqlExpr::PathRank { var }
-                | TqlExpr::PairLeft { var }
-                | TqlExpr::PairRight { var }
-                | TqlExpr::Property { var, .. } => Some(var),
-                TqlExpr::Binary { left, right, .. } => {
-                    expr_first_var(left).or_else(|| expr_first_var(right))
-                }
-                TqlExpr::Coalesce(values) => values.iter().find_map(expr_first_var),
-                TqlExpr::IsNull { expr, .. } => expr_first_var(expr),
-                TqlExpr::Parameter(_) | TqlExpr::Literal(_) => None,
-            };
-            if let Some(var) = var
-                && !out.contains(var)
-            {
-                out.push(var.clone());
-            }
-        }
-        ReturnExprKind::Aggregate(_, inner) => collect_vars_from_kind(inner, out),
-    }
-}
-
 fn aggregate_numbers(
     func: AggFunc,
     values: impl Iterator<Item = serde_json::Number>,
@@ -4635,6 +4621,13 @@ fn generate_explain_plan<T: VectorType>(
         QueryEntry::Find { filter } => {
             let planned =
                 find_plan.unwrap_or_else(|| plan_filter_with_limit(filter, Some(usize::MAX), mt));
+            record_scan_advice(
+                limits.query_control.as_ref(),
+                &planned.access_path,
+                Some(filter),
+                false,
+                mt,
+            );
             (planned.access_path, planned.estimated_rows, false)
         }
         QueryEntry::Match { pattern } => {
@@ -5147,34 +5140,6 @@ fn format_return_expr_kind(kind: &ReturnExprKind) -> String {
 //  投影裁剪
 // ═══════════════════════════════════════════════════════════════════════
 
-/// 投影裁剪：仅属性引用的变量剥离 vector + edges
-///
-/// 优化逻辑：
-/// - 扫描 ReturnClause::Expressions，识别仅通过 Property(var, field) 引用的变量
-/// - 对这些变量的 Node，清空 vector 和 edges（保留 id + payload）
-/// - 全变量引用 (Var(v)) 的节点保持完整
-fn apply_projection_pruning<T: VectorType>(returns: &ReturnClause, results: &mut TqlResult<T>) {
-    let exprs = match returns {
-        ReturnClause::Expressions(exprs) => exprs,
-        _ => return, // All / Variables 模式不裁剪
-    };
-
-    let prunable = get_prunable_vars(exprs);
-    if prunable.is_empty() {
-        return;
-    }
-
-    for row in results.iter_mut() {
-        for var in &prunable {
-            if let Some(node) = row.get_mut(var) {
-                // 清空重量级字段，只保留 id + payload
-                node.vector.clear();
-                node.edges.clear();
-            }
-        }
-    }
-}
-
 /// 找出"仅通过属性访问引用"的变量（可安全裁剪 vector + edges）
 ///
 /// 规则：
@@ -5206,9 +5171,9 @@ fn classify_vars(
             prop_vars.insert(v.clone());
         }
         ReturnExprKind::Scalar(expr) => {
-            if let Some(var) = expr_first_var(expr) {
-                full_vars.insert(var.clone());
-            }
+            let mut vars = Vec::new();
+            super::tql_parser::collect_expr_vars(expr, &mut vars, false);
+            full_vars.extend(vars);
         }
         ReturnExprKind::Aggregate(_, inner) => {
             classify_vars(inner, full_vars, prop_vars);
@@ -5253,83 +5218,75 @@ pub(crate) fn execute_tql_mutation_with_source<T: VectorType>(
         focus: None,
     };
     context.row_overflow = crate::database::RowOverflowPolicy::Throw;
-    let result = match max_operations {
-        Some(budget) => {
-            execute_tql_mutation_with_operation_budget(mutation, mt, context.clone(), budget)
-        }
-        None => {
-            context.max_query_rows = Some(0);
-            execute_tql_mutation_planned(mutation, mt, context.clone())
-        }
-    };
+    // 会话的匹配工作集和写指令分别计数，语法项数不参与任一预算。
+    context.max_query_rows = Some(max_operations.map_or(0, |limit| {
+        context
+            .max_query_rows
+            .filter(|&rows| rows > 0)
+            .map_or(limit, |rows| rows.min(limit))
+    }));
+    let result = execute_tql_mutation_planned(mutation, mt, &context, max_operations);
     result.map_err(|error| context.error(error, QueryErrorStage::Plan, SourceSelector::Action))
 }
 
-/// 宿主显式预算在匹配集和写向量物化前准入；原有写入口仍保持自己的完整匹配契约。
-fn execute_tql_mutation_with_operation_budget<T: VectorType>(
-    mutation: &TqlMutation,
-    mt: &MemTable<T>,
-    mut limits: ExecutionContext,
-    max_operations: usize,
-) -> Result<Vec<MutationOp<T>>, TriviumError> {
-    let per_match = match &mutation.action {
-        MutationAction::Create(create) => {
-            let bound = mutation
-                .source
-                .iter()
-                .flat_map(|source| &source.pattern.nodes)
-                .filter_map(|node| node.var.as_deref())
-                .collect::<HashSet<_>>();
-            create
-                .nodes
-                .iter()
-                .filter(|node| node.var.as_deref().is_none_or(|var| !bound.contains(var)))
-                .count()
-                .saturating_add(create.edges.len())
-        }
-        MutationAction::Set(assignments) => assignments.len(),
-        MutationAction::SetVector { .. } => 1,
-        MutationAction::Delete { vars, .. } => vars.len(),
-    }
-    .max(1);
-    if per_match > max_operations || max_operations == 0 {
+/// 每条实际写指令在分配前计费；匹配行数仍由查询预算独立限制。
+fn admit_write_operation(limit: Option<usize>, used: usize) -> Result<(), TriviumError> {
+    if let Some(limit) = limit
+        && used >= limit
+    {
         return Err(TriviumError::ResourceBudgetExceeded {
             resource: "console_operations",
-            requested: per_match,
-            used: 0,
-            limit: max_operations,
+            requested: 1,
+            used,
+            limit,
         });
     }
-    let write_rows = max_operations / per_match;
-    limits.max_query_rows = Some(
-        limits
-            .max_query_rows
-            .filter(|&rows| rows > 0)
-            .map_or(write_rows, |rows| rows.min(write_rows)),
-    );
-    execute_tql_mutation_planned(mutation, mt, limits)
+    Ok(())
 }
 
 fn execute_tql_mutation_planned<T: VectorType>(
     mutation: &TqlMutation,
     mt: &MemTable<T>,
-    limits: ExecutionContext,
+    limits: &ExecutionContext,
+    max_operations: Option<usize>,
 ) -> Result<Vec<MutationOp<T>>, TriviumError> {
     let memory = QueryMemory::new(limits.memory_limit, mt);
     limits.check_cancelled()?;
     match &mutation.action {
-        MutationAction::Create(create) => {
-            execute_create(create, &mutation.source, mt, &limits, &memory)
-        }
-        MutationAction::Set(assignments) => {
-            execute_set(assignments, &mutation.source, mt, &limits, &memory)
-        }
-        MutationAction::SetVector { var, vector } => {
-            execute_set_vector(var, vector, &mutation.source, mt, &limits, &memory)
-        }
-        MutationAction::Delete { vars, detach } => {
-            execute_delete(vars, *detach, &mutation.source, mt, &limits, &memory)
-        }
+        MutationAction::Create(create) => execute_create(
+            create,
+            &mutation.source,
+            mt,
+            limits,
+            &memory,
+            max_operations,
+        ),
+        MutationAction::Set(assignments) => execute_set(
+            assignments,
+            &mutation.source,
+            mt,
+            limits,
+            &memory,
+            max_operations,
+        ),
+        MutationAction::SetVector { var, vector } => execute_set_vector(
+            var,
+            vector,
+            &mutation.source,
+            mt,
+            limits,
+            &memory,
+            max_operations,
+        ),
+        MutationAction::Delete { vars, detach } => execute_delete(
+            vars,
+            *detach,
+            &mutation.source,
+            mt,
+            limits,
+            &memory,
+            max_operations,
+        ),
     }
 }
 
@@ -5340,6 +5297,7 @@ fn execute_create<T: VectorType>(
     mt: &MemTable<T>,
     limits: &ExecutionContext,
     memory: &QueryMemory,
+    max_operations: Option<usize>,
 ) -> Result<Vec<MutationOp<T>>, TriviumError> {
     if let Some(source) = source {
         for node in &create.nodes {
@@ -5390,6 +5348,7 @@ fn execute_create<T: VectorType>(
             {
                 continue;
             }
+            admit_write_operation(max_operations, ops.len())?;
             let scoped = format!("__create_{row_index}_{node_index}");
             if let Some(var) = &node.var {
                 created.insert(var.clone(), scoped.clone());
@@ -5406,6 +5365,7 @@ fn execute_create<T: VectorType>(
             });
         }
         for edge in &create.edges {
+            admit_write_operation(max_operations, ops.len())?;
             let endpoint = |var: &str| -> Result<NodeId, TriviumError> {
                 if let Some(node) = matched.get(var) {
                     Ok(node.id)
@@ -5449,6 +5409,7 @@ fn execute_set_vector<T: VectorType>(
     mt: &MemTable<T>,
     limits: &ExecutionContext,
     memory: &QueryMemory,
+    max_operations: Option<usize>,
 ) -> Result<Vec<MutationOp<T>>, TriviumError> {
     if vector.len() != mt.dim() {
         return Err(TriviumError::DimensionMismatch {
@@ -5467,10 +5428,16 @@ fn execute_set_vector<T: VectorType>(
         .iter()
         .map(T::from_json_number)
         .collect::<Result<Vec<_>, _>>()?;
-    let ids: BTreeSet<_> = results
+    let mut ids = BTreeSet::new();
+    for id in results
         .iter()
         .filter_map(|row| row.get(var).map(|node| node.id))
-        .collect();
+    {
+        if !ids.contains(&id) {
+            admit_write_operation(max_operations, ids.len())?;
+            ids.insert(id);
+        }
+    }
     memory.retain(
         ids.len()
             .saturating_mul(std::mem::size_of_val(converted.as_slice())),
@@ -5511,6 +5478,7 @@ fn execute_set<T: VectorType>(
     mt: &MemTable<T>,
     limits: &ExecutionContext,
     memory: &QueryMemory,
+    max_operations: Option<usize>,
 ) -> Result<Vec<MutationOp<T>>, TriviumError> {
     let source = source
         .as_ref()
@@ -5549,9 +5517,14 @@ fn execute_set<T: VectorType>(
                         assign.var, assign.var
                     ))
                 })?;
-                let payload = payloads
-                    .entry(node.id)
-                    .or_insert_with(|| node.payload.clone());
+                let used = payloads.len();
+                let payload = match payloads.entry(node.id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        admit_write_operation(max_operations, used)?;
+                        entry.insert(node.payload.clone())
+                    }
+                };
                 memory.retain(
                     crate::storage::payload_store::query_clone_peak(&assign.value)
                         .saturating_add(assign.field.len())
@@ -5590,6 +5563,7 @@ fn execute_delete<T: VectorType>(
     mt: &MemTable<T>,
     limits: &ExecutionContext,
     memory: &QueryMemory,
+    max_operations: Option<usize>,
 ) -> Result<Vec<MutationOp<T>>, TriviumError> {
     let source = source.as_ref().ok_or_else(|| {
         TriviumError::QueryParse("DELETE requires a preceding MATCH clause".into())
@@ -5608,8 +5582,10 @@ fn execute_delete<T: VectorType>(
     for row in &results {
         for var in vars {
             if let Some(node) = row.get(var)
-                && deleted.insert(node.id)
+                && !deleted.contains(&node.id)
             {
+                admit_write_operation(max_operations, ops.len())?;
+                deleted.insert(node.id);
                 ops.push(MutationOp::DeleteNode {
                     id: node.id,
                     detach,

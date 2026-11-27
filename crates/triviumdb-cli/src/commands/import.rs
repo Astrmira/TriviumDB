@@ -72,22 +72,28 @@ fn fact(value: Option<&RawValue>, lineno: usize) -> Result<Value, Box<dyn std::e
         .unwrap_or(Value::Null))
 }
 
-pub fn run(handle: &mut DbHandle, input: &str, max_bytes: usize, max_ops: usize) -> CliResult {
+pub fn run(
+    handle: &mut DbHandle,
+    file: File,
+    input: &str,
+    max_bytes: usize,
+    max_ops: usize,
+) -> CliResult {
     match handle {
-        DbHandle::F32(database) => run_typed(database, input, false, max_bytes, max_ops),
-        DbHandle::F16(database) => run_typed(database, input, false, max_bytes, max_ops),
-        DbHandle::U64(database) => run_typed(database, input, true, max_bytes, max_ops),
+        DbHandle::F32(database) => run_typed(database, file, input, false, max_bytes, max_ops),
+        DbHandle::F16(database) => run_typed(database, file, input, false, max_bytes, max_ops),
+        DbHandle::U64(database) => run_typed(database, file, input, true, max_bytes, max_ops),
     }
 }
 
 fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     database: &mut Database<T>,
+    file: File,
     input: &str,
     integer_literals: bool,
     max_bytes: usize,
     max_ops: usize,
 ) -> CliResult {
-    let file = File::open(input)?;
     let size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
     let admit = |resource, used: usize, requested: usize, limit: usize| {
         if requested > limit.saturating_sub(used) {
@@ -153,12 +159,15 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     }
 
     let inserted = outgoing_edges.len();
-    let linked = outgoing_edges
-        .iter()
-        .try_fold(0usize, |total, edges| total.checked_add(edges.len()))
-        .ok_or("导入边计数溢出 (Import edge count overflow)")?;
+    let edge_records = operations - inserted;
+    let mut linked = 0usize;
     // 原生向量直接缓冲到事务；完整解析后按插入序号连接本批节点。
     for (insert_index, edges) in outgoing_edges.into_iter().enumerate() {
+        linked += edges
+            .iter()
+            .map(|edge| (edge.target_id, edge.label.as_str()))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         for edge in edges {
             builder.upsert_edge_from_insert(
                 insert_index,
@@ -172,7 +181,7 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     database.commit_tx(builder)?;
     super::checkpoint_after_commit(|| database.flush())?;
     println!(
-        "{} 已导入 {inserted} 个节点、{linked} 条边 / Imported {inserted} nodes and {linked} edges <- {input}",
+        "{} 已导入 {inserted} 个节点、{linked} 条边（处理 {edge_records} 条边记录）/ Imported {inserted} nodes and {linked} edges ({edge_records} edge records processed) <- {input}",
         "✓".green().bold()
     );
     Ok(())

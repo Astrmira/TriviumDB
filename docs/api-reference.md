@@ -298,6 +298,8 @@ let mut db = Database::<f32>::open_with_config("my_data.tdb", Config {
 db.set_sync_mode(SyncMode::Off)?;
 ```
 
+Rust 维护工具可以用 `Database::<T>::open_existing_with_config(path, config)` 打开已有库。可写模式下仍会取得独占租约，并在返回句柄前恢复待处理的发布和 WAL。源路径缺失时返回 I/O 错误。
+
 `close()` 先进入 `Closing`，拒绝新操作并等待已有操作结束，完成必要检查点及最终 WAL 同步，再释放 WAL、mmap、Payload、数据库持有的 Hook 与文件锁并进入 `Closed`。关闭成功后，即使包装对象仍被持有，数据库自身的文件资源也已释放；没有其他占用时可以立即移动、删除文件组或重新打开。持久化失败会返回原始错误，恢复为 `Open` 并保留内存和文件锁供重试。
 
 数据访问统一执行生命周期检查：Rust 的 `get`、`get_payload`、`get_edge`、`get_edges`、`get_incoming_edges`、`get_all_ids`、`all_node_ids`、`node_count`、`contains`、`neighbors`、`neighbors_with_labels`、`shortest_path`、`graph_stats`、`validate_graph`、`list_indexes`、`list_unique_indexes`、`index_info` 与 `clear_search_state` 返回 `Result`；`set_hook` 也返回 `Result<()>`。调用方使用 `?` 或显式处理错误。Python/Node 的打开状态返回类型保持一致，关闭后抛错。状态、资源统计和配置诊断继续可读。
@@ -794,7 +796,7 @@ const hits = db.searchGraphFirst(
 
 TriviumDB 核心杀手锏：引入稀疏文本表示（BM25/AC自动机）与稠密向量（Dense Vector）构成双路融合召回锚定，再在第二阶段进行图谱激活扩散。这极大弥补了纯向量检索容易导致的专有名词幻觉（Hallucination）。
 
-固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
+AC 统计所有登记关键词在查询中的出现次数，包括重叠出现的词。例如，查询 `New York` 同时召回登记 `York` 和 `New York` 的节点。固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
 
 **Python：**
 ```python

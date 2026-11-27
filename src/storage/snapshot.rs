@@ -164,8 +164,13 @@ pub(crate) fn write_manifest_with_write_info(
         files,
         complete: true,
     };
+    super::file_format::validate_snapshot_metadata(db_path, &manifest)?;
     let path = manifest_path(db_path);
-    let tmp = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         TriviumError::ImmutableArtifactInvalid {
             reason: error.to_string(),
@@ -173,12 +178,12 @@ pub(crate) fn write_manifest_with_write_info(
     })?;
     {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
     }
     write.phase = crate::error::WritePhase::Publish;
-    rename_publication_entry(&tmp, &path)?;
+    let temporary = temporary.into_temp_path();
+    rename_publication_entry(&temporary, &path)?;
     write.outcome = crate::error::WriteOutcome::Unknown;
     #[cfg(feature = "test-hooks")]
     crate::test_hooks::io_result(crate::test_hooks::IoPoint::ManifestDirectorySync)?;

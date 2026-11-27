@@ -746,7 +746,7 @@ async fn execute_prepared(
             request_deadline(started, state.request_timeout)?,
         )
         .await?;
-    query_response(result, wants_ndjson, request.profile, true, started, None)
+    query_response(result, wants_ndjson, request.profile, true, started)
 }
 
 async fn search_vector(
@@ -886,14 +886,7 @@ async fn tql(
         let started = std::time::Instant::now();
         let wants_ndjson = prefers_ndjson(&headers)?;
         let result = state.engine.query(query.to_owned(), deadline).await?;
-        query_response(
-            result,
-            wants_ndjson,
-            request.profile,
-            false,
-            started,
-            Some(query),
-        )
+        query_response(result, wants_ndjson, request.profile, false, started)
     }
 }
 
@@ -1108,11 +1101,9 @@ fn query_response(
     profile: bool,
     prepared_cache_hit: bool,
     started: std::time::Instant,
-    advice_query: Option<&str>,
 ) -> Result<Response, ApiError> {
     let profile_value = profile.then(|| request_profile(started, prepared_cache_hit));
-    let index_advice =
-        advice_query.map_or_else(Vec::new, |query| index_advice(query, &result.index_fields));
+    let index_advice = result.index_advice;
     let rows = result.rows;
     let row_count = rows.len();
     let columns = projection_columns(&rows, result.columns);
@@ -1186,53 +1177,6 @@ fn query_response(
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("accept"));
     Ok(response)
-}
-
-fn index_advice(query: &str, indexed_fields: &[String]) -> Vec<serde_json::Value> {
-    use triviumdb::filter::Filter;
-    use triviumdb::query::tql_ast::QueryEntry;
-    let Ok(parsed) = triviumdb::query::tql_parser::parse_tql(query) else {
-        return Vec::new();
-    };
-    let mut filters = match &parsed.entry {
-        QueryEntry::Find { filter } => vec![filter],
-        QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } => pattern
-            .nodes
-            .iter()
-            .filter_map(|node| node.filter.as_ref())
-            .collect(),
-        _ => return Vec::new(),
-    };
-    let mut advice = std::collections::BTreeSet::new();
-    while let Some(filter) = filters.pop() {
-        let (field, kind) = match filter {
-            Filter::And(parts) | Filter::Or(parts) => {
-                filters.extend(parts);
-                continue;
-            }
-            Filter::Eq(field, _) => (field, "hash"),
-            Filter::Range(field, ..)
-            | Filter::Gt(field, _)
-            | Filter::Gte(field, _)
-            | Filter::Lt(field, _)
-            | Filter::Lte(field, _) => (field, "ordered"),
-            Filter::Contains(field, _) => (field, "ngram"),
-            _ => continue,
-        };
-        if !indexed_fields.contains(field) {
-            advice.insert((field, kind));
-        }
-    }
-    advice
-        .into_iter()
-        .map(|(field, kind)| {
-            serde_json::json!({
-                "kind": kind,
-                "fields": [field],
-                "reason": "查询使用未索引属性过滤 (Query filters on an unindexed property)",
-            })
-        })
-        .collect()
 }
 
 async fn get_node(

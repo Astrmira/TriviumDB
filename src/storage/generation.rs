@@ -124,7 +124,7 @@ impl GenerationStore {
     }
 
     pub fn database_path(&self, generation_id: &str, database_file: &str) -> Result<PathBuf> {
-        validate_component(database_file, "database_file")?;
+        validate_new_database_name(database_file)?;
         Ok(self.generation_dir(generation_id)?.join(database_file))
     }
 
@@ -156,7 +156,7 @@ impl GenerationStore {
         self.ensure_path()?;
         std::fs::create_dir_all(&self.root)?;
         let _management = self.lock_management_exclusive()?;
-        validate_component(database_file, "database_file")?;
+        validate_new_database_name(database_file)?;
         let database_path = self
             .canonical_generation_dir(generation_id)?
             .join(database_file);
@@ -388,6 +388,8 @@ impl GenerationStore {
             }
         }
         // 只删除初次校验过的普通文件，重试时允许其中部分文件已经移除。
+        // 使用物理目录的扩展路径，保留旧版 Windows 主文件名末尾的点和空格。
+        let directory = directory.canonicalize()?;
         let mut remaining = Vec::new();
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
@@ -444,6 +446,9 @@ impl GenerationStore {
         validate_component(&record.database_file, "database_file")?;
         if !record.files.contains(&record.database_file)
             || record.files.iter().any(|name| {
+                if name == &record.database_file {
+                    return false;
+                }
                 super::artifacts::reserved_suffix(name, &record.database_file).is_none_or(
                     |suffix| {
                         !super::artifacts::CHECKPOINT_SUFFIXES
@@ -697,6 +702,19 @@ fn validate_component(value: &str, field: &str) -> Result<()> {
         return Err(TriviumError::InvalidInput(format!(
             "{field} 必须是不含路径分隔符的单一安全名称"
         )));
+    }
+    Ok(())
+}
+
+fn validate_new_database_name(value: &str) -> Result<()> {
+    validate_component(value, "database_file")?;
+    #[cfg(windows)]
+    if value.ends_with(['.', ' ']) {
+        return Err(TriviumError::InvalidInput(
+            "数据库文件名不得以点或空格结尾 (Database filenames cannot end in a dot or space)"
+                .into(),
+        )
+        .at_field("database_file"));
     }
     Ok(())
 }

@@ -186,6 +186,22 @@ impl DbHandle {
         Self::open(path, dim, dtype)
     }
 
+    pub fn open_existing(path: &str, dim: Option<usize>, dtype: DType) -> Result<Self> {
+        let dim = match dim {
+            Some(dim) => dim,
+            None => sniff_header(path)?.dim,
+        };
+        let config = triviumdb::database::Config {
+            dim,
+            ..Default::default()
+        };
+        Ok(match dtype {
+            DType::F32 => DbHandle::F32(Database::<f32>::open_existing_with_config(path, config)?),
+            DType::F16 => DbHandle::F16(Database::<f16>::open_existing_with_config(path, config)?),
+            DType::U64 => DbHandle::U64(Database::<u64>::open_existing_with_config(path, config)?),
+        })
+    }
+
     pub fn open_read_only(path: &str, dim: Option<usize>, dtype: DType) -> Result<Self> {
         let dim = match dim {
             Some(dim) => dim,

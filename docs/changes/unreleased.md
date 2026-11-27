@@ -8,6 +8,10 @@
 
 本页记录下一批变更。最近的预发布版本见 [0.9.4-beta.2 双语说明](0.9.4-beta.2.md)，最近的正式版本见 [0.9.3 双语说明](0.9.3.md)。
 
+- AC 对每次出现的登记别名计分，包括重叠别名。更新正文和删除关键词按节点定位相关词项。独立文本和 QuIVer 索引导出使用专用暂存文件。
+- Windows 新代际拒绝以点或空格结尾的主文件名，旧代际在回收中断后可继续清理。快照发布前核对主文件的类型、维度和存活节点数。事实导出及 CLI 压实要求源库已存在，事实恢复支持单文件名相对路径。CLI 导入先打开输入文件，回执分别列出处理的边记录数和不同边数。
+- Rust `tql_nodes()` 按显式别名返回实体，多变量表达式保留各来源节点。模式与创建语句支持上下文关键字作为变量名，批量创建按变量名查找已有定义。控制台按实际写指令限制操作数，Server 根据执行所用扫描路径和索引种类提供建议。
+
 - TQL 按 `WITH` 后的节点身份选择属性索引。`EXPAND` 保留每条结果的来源绑定，跳过可选匹配产生的空起点。GraphFirst 在匹配时检查唯一锚点数，仅返回 ID 的结构查询跳过 Payload 读取。批量建边的写计划按行预留边标签和端点变量名的空间。
 - DPP 用双精度计算余弦核，相同方向的重复候选在向量旋转后保持选择数量。Rust 的 `cognitive::dot` 保留大乘积抵消后的有限结果。HTML 定义列表和页面区域在正文及全文索引中保留分词边界。CLI 与内核对 CR、LF 和 CRLF 使用相同的查询错误行列。
 
@@ -36,6 +40,10 @@
 ## English
 
 This page tracks upcoming changes. See the [0.9.4-beta.2 prerelease notes](0.9.4-beta.2.md) and the [0.9.3 stable release notes](0.9.3.md).
+
+- AC scores every occurrence of a registered alias, including overlapping matches. Text replacement and keyword deletion visit the affected node's postings. Standalone text and QuIVer index exports use private temporary files.
+- Windows rejects trailing dots and spaces in new generation database filenames and can resume reclaiming older generations. Snapshot publication checks the file's type, dimension and live node count. Fact export and CLI compaction require an existing database. Fact restore accepts bare relative filenames. CLI import opens the source first and reports both input edge records and distinct edges.
+- Rust `tql_nodes()` uses explicit entity aliases and retains the source nodes of multi-variable expressions. Pattern and CREATE variables accept contextual keywords. Batch CREATE resolves repeated names through a lookup table. Console mutation limits count planned writes. Server index advice reflects the entry scan and the index kind required by its filter.
 
 - TQL selects property indexes using the node identity in scope after `WITH`. Each `EXPAND` result keeps its input bindings and skips null starting nodes from optional matches. GraphFirst enforces the distinct-anchor limit during matching, and structural ID projections skip payload reads. Batch edge creation reserves space for each copy of the label and endpoint variable names.
 - DPP computes its cosine kernel in double precision so rotating identical candidate vectors preserves the number selected. Rust's `cognitive::dot` preserves finite results after large products cancel. HTML definition lists and page sections preserve word boundaries in extracted text and full-text search. CLI and core query diagnostics agree on line and column positions for CR, LF and CRLF.

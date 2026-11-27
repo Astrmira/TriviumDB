@@ -52,6 +52,8 @@ Server 支持多客户端访问、Writer Actor、Group Commit、OCC、健康监�
 
 开始关闭后，新读写请求使用 HTTP 503 和 `TDB_DATABASE_CLOSED`，`details` 为空对象，保留 `legacyCode: "SERVICE_UNAVAILABLE"`，`retryable` 为 `false`。调用方按实例生命周期处理该错误；已经准入的请求继续遵守排空与提交契约。
 
+普通 `POST /v1/tql` 的 `indexAdvice` 反映入口实际使用的扫描路径。例如，`age >= 18` 仍需扫描且缺少有序索引时，建议创建 `ordered(age)`。通过结构主键访问节点时，建议列表为空。
+
 TQL 词法／语法拒绝使用 HTTP 400 和 `TDB_QUERY_PARSE`，保留 `legacyCode: "QUERY_PARSE_ERROR"`。`stage` 区分 `lex`、`parse`，`target.query_span` 按内核提供的准确位置可选返回。嵌入 Console HTTP 的 `error` 信封保留相同字段；完整定义见 [TQL 结构化诊断](tql-reference.md#结构化查询诊断)。
 
 ```text

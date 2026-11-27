@@ -163,7 +163,7 @@ Python/Node 提供同步 JSON 调用入口。HTTP 或 IPC 包装、端口监听�
 | `features` | `query`、`vector`、`graph`、`indexes`、`transactions`、`import` | 枚举，未知值拒绝 |
 | `maxRequestBytes` | `4194304` | `1..=67108864`，单位为字节 |
 | `maxResponseBytes` | `16777216` | `1..=67108864`，单位为字节 |
-| `maxOperations` | `1000` | `1..=1000`，限制读取工作集行数、批量记录、写计划、显式 `topK` 及图预算 |
+| `maxOperations` | `1000` | `1..=1000`，限制读取工作集行数、批量记录、实际写指令、显式 `topK` 及图预算。TQL 对同一节点的多字段 `SET` 计一次写入，零匹配计零次。匹配行数和实际写指令分别受 `maxOperations` 限制，匹配还受数据库配置的行数上限约束 |
 | `queryTimeoutMs` | `30000` | `1..=300000`，单位为毫秒；受外部 deadline 约束 |
 
 `edges` 在复制结果前检查实际需要读取的邻接表。查询入边时，预算覆盖来源节点中需要检查的全部出边。`path` 分别限制已发现节点数与已扫描原始边数，标签过滤前扫描的边也计入预算。超限由当前请求返回 `QueueFull`，详情字段 `resource` 为 `console_operations`。

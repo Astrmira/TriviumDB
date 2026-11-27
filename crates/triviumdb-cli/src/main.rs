@@ -288,11 +288,16 @@ fn run(cli: Cli, cfg: config::Config) -> CliResult {
             max_input_bytes,
             max_operations,
         } => {
+            let source = std::fs::File::open(&input)?;
             let mut handle = open(&db, &cfg)?;
-            commands::import::run(&mut handle, &input, max_input_bytes, max_operations)
+            commands::import::run(&mut handle, source, &input, max_input_bytes, max_operations)
         }
         Commands::Compact(db) => {
-            let mut handle = open(&db, &cfg)?;
+            let mut handle = db_handle::DbHandle::open_existing(
+                &db.path,
+                db.dim,
+                resolve_dtype(&db.dtype, &cfg)?,
+            )?;
             commands::compact::run(&mut handle)
         }
         Commands::BuildPelorus { db, config } => {

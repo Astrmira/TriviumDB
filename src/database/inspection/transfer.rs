@@ -74,7 +74,7 @@ pub fn export_current<T: VectorType + Serialize + DeserializeOwned>(
     memory: usize,
     directory: &Path,
 ) -> Result<FactFingerprint> {
-    let mut db = Database::<T>::open_with_config(
+    let mut db = Database::<T>::open_existing_with_config(
         path,
         Config {
             dim: dimension,
