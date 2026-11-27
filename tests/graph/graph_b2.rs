@@ -10,6 +10,57 @@ use triviumdb::storage::memtable::MemTable;
 
 const DIM: usize = 2;
 
+#[test]
+fn 反向最短路只扫描指向当前节点的边() {
+    let mut mt = MemTable::<f32>::new(1);
+    for id in 1..=9 {
+        mt.insert_with_id(id, &[1.], json!(null)).unwrap();
+    }
+    for (a, b) in [(1, 2), (1, 3), (2, 9)] {
+        mt.link(a, b, "a".into(), 1.).unwrap();
+    }
+    for id in 4..=8 {
+        mt.link(2, id, "b".into(), 1.).unwrap();
+    }
+    let budget = TraversalBudget {
+        max_examined_edges: 3,
+        ..generous_budget()
+    };
+    let result =
+        triviumdb::graph::pathfinding::shortest_path_bidirectional(&mt, 1, 9, None, &budget)
+            .unwrap();
+    assert_eq!(result.path, Some(vec![1, 2, 9]));
+    assert_eq!(result.metrics.examined_edges, 3);
+    assert!(!result.truncated);
+}
+
+#[test]
+fn 有界路径拒绝无法表示的强度乘积() {
+    use triviumdb::graph::pathfinding::{BoundedPathConfig, bounded_all_paths};
+    let mut mt = MemTable::<f32>::new(1);
+    for id in 1..=3 {
+        mt.insert_with_id(id, &[1.], json!(null)).unwrap();
+    }
+    mt.link(1, 2, "a".into(), f32::MAX).unwrap();
+    let config = BoundedPathConfig {
+        max_depth: 2,
+        max_paths: 2,
+        label_sequence: None,
+        forbidden_nodes: Default::default(),
+    };
+    for weight in [1., 2., -2.] {
+        mt.link(2, 3, "a".into(), weight).unwrap();
+        let result = bounded_all_paths(&mt, 1, 3, &config, &generous_budget());
+        if weight == 1. {
+            let paths = result.unwrap().paths;
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].strength_product, f32::MAX);
+        } else {
+            assert_eq!(result.unwrap_err().code(), "TDB_QUERY_EXECUTION");
+        }
+    }
+}
+
 fn graph() -> MemTable<f32> {
     let mut mt = MemTable::new(DIM);
     for id in 1..=12 {

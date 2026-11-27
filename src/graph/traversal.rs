@@ -372,13 +372,10 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
                 EdgeDirection::Incoming | EdgeDirection::Both
             ) {
                 for source in db.get_incoming_sources(curr_id) {
-                    for edge in db.get_edges(*source).unwrap_or_default() {
+                    for edge in db.edges_between(*source, curr_id) {
                         metrics.examined_edges = metrics.examined_edges.saturating_add(1);
                         admit(metrics)?;
-                        if edge.target_id == curr_id
-                            && !(matches!(edge_direction, EdgeDirection::Both)
-                                && *source == curr_id)
-                        {
+                        if !(matches!(edge_direction, EdgeDirection::Both) && *source == curr_id) {
                             edges.push(ExpansionEdge {
                                 target_id: *source,
                                 label: &edge.label,

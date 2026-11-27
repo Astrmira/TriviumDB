@@ -120,21 +120,31 @@ fn build_transaction<T: crate::VectorType>(
                     .ok_or_else(|| invalid("payload"))?,
             ),
             "updateVector" => tx.update_vector(id("id")?, &vector()?),
-            "upsertEdge" | "link" => tx.upsert_edge(
-                id("src")?,
-                id("dst")?,
-                operation
+            "upsertEdge" | "link" => {
+                let src = id("src")?;
+                let dst = id("dst")?;
+                let label = operation
                     .get("label")
                     .map(|value| value.as_str().ok_or_else(|| invalid("label")))
                     .transpose()?
-                    .unwrap_or("related"),
-                operation
+                    .unwrap_or("related");
+                let weight = operation
                     .get("weight")
                     .map(|value| value.as_f64().ok_or_else(|| invalid("weight")))
                     .transpose()?
-                    .unwrap_or(1.0) as f32,
-                operation.get("metadata").cloned().unwrap_or_default(),
-            ),
+                    .unwrap_or(1.0) as f32;
+                if kind == "link" && operation.get("metadata").is_none() {
+                    tx.link(src, dst, label, weight);
+                } else {
+                    tx.upsert_edge(
+                        src,
+                        dst,
+                        label,
+                        weight,
+                        operation.get("metadata").cloned().unwrap_or_default(),
+                    );
+                }
+            }
             "unlink" => tx.unlink(id("src")?, id("dst")?),
             "unlinkLabel" => tx.unlink_label(
                 id("src")?,

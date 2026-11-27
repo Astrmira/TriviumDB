@@ -2128,14 +2128,20 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             {
                 let mut mt = write_or_recover(&self.memtable);
                 mt.validate_link(src, dst)?;
-                let growth =
-                    mt.estimate_edge_write_bytes(src, dst, label, &serde_json::Value::Null)?;
+                let metadata = mt
+                    .get_edge(src, dst, label)
+                    .map_or(&serde_json::Value::Null, |edge| &edge.metadata);
+                let growth = mt.estimate_edge_write_bytes(src, dst, label, metadata)?;
                 mt.ensure_additional_memory(self.memory_limit, growth)?;
                 if !weight.is_finite() {
                     return Err(TriviumError::InvalidInput(
                         "边权重必须是有限浮点数 (Edge weight must be finite)".into(),
                     ));
                 }
+                let _metadata_workspace = mt.reserve_instance_workspace(
+                    crate::storage::payload_store::json_encoded_len(metadata)?.saturating_mul(2),
+                )?;
+                let metadata = metadata.to_string();
                 self.apply_wal_entry(
                     &mut mt,
                     WalEntry::Link::<T> {
@@ -2143,7 +2149,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                         dst,
                         label: label.to_string(),
                         weight,
-                        metadata: "null".to_string(),
+                        metadata,
                     },
                     write,
                     |mt| mt.link(src, dst, label.to_string(), weight),
@@ -2566,9 +2572,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             lock_or_recover(&self.wal).ensure_writable()?;
             write.phase = WritePhase::Validation;
             self.admit_payload(&patch)?;
-            let final_payload = {
+            let (_old_payload_workspace, final_payload) = {
                 let mt = read_or_recover(&self.memtable);
-                mt.preview_patch_payload(id, &patch)?
+                let workspace = mt.reserve_instance_workspace(mt.payload_query_peak(id)?)?;
+                (workspace, mt.preview_patch_payload(id, &patch)?)
             };
 
             self.admit_payload(&final_payload)?;
@@ -4103,12 +4110,11 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                                 } else {
                                     dst_id
                                 };
-                                tx_ops.push(transaction::TxOp::Link {
+                                tx_ops.push(transaction::TxOp::LinkWeight {
                                     src,
                                     dst,
                                     label,
                                     weight,
-                                    metadata: serde_json::Value::Null,
                                 });
                                 affected += 1;
                             }

@@ -139,8 +139,7 @@ pub(crate) fn shortest_path_bidirectional_view<T: VectorType>(
                     )
                 } else {
                     Box::new(mt.get_incoming_sources(current).iter().flat_map(|source| {
-                        mt.get_edges(*source)
-                            .unwrap_or_default()
+                        mt.edges_between(*source, current)
                             .iter()
                             .map(move |edge| (*source, edge))
                     }))
@@ -154,9 +153,7 @@ pub(crate) fn shortest_path_bidirectional_view<T: VectorType>(
                     break;
                 }
                 metrics.examined_edges += 1;
-                if (expand_forward || edge.target_id == current)
-                    && label_filter.is_none_or(|label| edge.label == label)
-                {
+                if label_filter.is_none_or(|label| edge.label == label) {
                     if neighbors.len() == neighbors.capacity() {
                         let capacity = neighbors.len().saturating_mul(2).max(4);
                         mt.facts().resize_instance_workspace(
@@ -459,7 +456,7 @@ pub fn bounded_all_paths<T: VectorType>(
                 nodes: nodes.to_vec(),
                 edge_weights: weights.to_vec(),
                 labels: labels.iter().map(|s| (*s).to_owned()).collect(),
-                strength_product: path_product(weights),
+                strength_product: path_product(weights)?,
                 strength_average: path_average(weights),
             });
             Ok(())
@@ -595,7 +592,7 @@ pub(crate) fn path_average(weights: &[f32]) -> f32 {
     sum.into_f32(weights.len())
 }
 
-pub(crate) fn path_product(weights: &[f32]) -> f32 {
+pub(crate) fn path_product(weights: &[f32]) -> Result<f32> {
     let mut significand = 1.0;
     let mut exponent = 0i128;
     let mut negative = false;
@@ -623,7 +620,12 @@ pub(crate) fn path_product(weights: &[f32]) -> f32 {
     } else {
         (significand * 2.0f64.powi(exponent as i32)) as f32
     };
-    if negative { -magnitude } else { magnitude }
+    if !magnitude.is_finite() {
+        return Err(crate::TriviumError::QueryExecution(
+            "路径强度乘积超出有限 f32 范围 (Path strength product exceeds finite f32 range)".into(),
+        ));
+    }
+    Ok(if negative { -magnitude } else { magnitude })
 }
 
 fn path_frame<'a, T: VectorType>(

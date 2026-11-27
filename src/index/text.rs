@@ -592,14 +592,18 @@ impl TextIndex {
     }
 
     /// 执行 AC 自动机精准锚点激发
-    pub fn search_ac(&self, query: &str) -> HashMap<NodeId, f32> {
+    pub fn search_ac(&self, query: &str) -> crate::Result<HashMap<NodeId, f32>> {
+        let control = crate::request::control().unwrap_or_default();
+        control.check()?;
         let mut results = HashMap::new();
-        let _ = self.prepare_keywords(|_| Ok(()));
-        let _: std::result::Result<(), std::convert::Infallible> = self.visit_ac(query, |id| {
+        self.prepare_keywords(|_| Ok(()))?;
+        self.visit_ac(query, |id| {
+            control.check()?;
             *results.entry(id).or_insert(0.0) += 1.0;
-            Ok(())
-        });
-        results
+            Ok::<(), crate::TriviumError>(())
+        })?;
+        control.check()?;
+        Ok(results)
     }
 
     pub(crate) fn keyword_node_count(&self) -> usize {
@@ -632,22 +636,48 @@ mod ledger_tests {
     use super::*;
 
     #[test]
+    fn 取消关键词查询在冷索引和热索引上均传播错误() {
+        let mut index = TextIndex::new();
+        index.add_keyword(7, "abc");
+        for warm in [false, true] {
+            if warm {
+                assert_eq!(index.search_ac("abc").unwrap(), HashMap::from([(7, 1.)]));
+            }
+            let ctx = crate::sdk::RequestContext::new("ac", Default::default(), false).unwrap();
+            let result = ctx.run(|| {
+                ctx.cancel();
+                index.search_ac("abc")
+            });
+            assert_eq!(result.unwrap_err().code(), "TDB_QUERY_CANCELLED");
+        }
+    }
+
+    #[test]
     fn 关键词按字符折叠并合并已有索引的等价词形() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("terms");
         let mut index = TextIndex::new();
         index.add_keyword(1, "ΟΣ");
         index.add_keyword(2, "Straße");
-        assert_eq!(index.search_ac("ΟΣΑ"), HashMap::from([(1, 1.)]));
-        assert_eq!(index.search_ac("STRASSE"), HashMap::from([(2, 1.)]));
+        assert_eq!(index.search_ac("ΟΣΑ").unwrap(), HashMap::from([(1, 1.)]));
+        assert_eq!(
+            index.search_ac("STRASSE").unwrap(),
+            HashMap::from([(2, 1.)])
+        );
         // 构造旧快照中实际保存的两种键，交叠的 posting 必须合并且每次只计一分。
         index.keyword_to_nodes.insert("ος".into(), vec![1, 3]);
         index.save_to_file(&path).unwrap();
         let restored = TextIndex::load_from_file(&path).unwrap();
         for text in ["ΟΣ", "ος", "ΟΣΑ"] {
-            assert_eq!(restored.search_ac(text), HashMap::from([(1, 1.), (3, 1.)]));
+            assert_eq!(
+                restored.search_ac(text).unwrap(),
+                HashMap::from([(1, 1.), (3, 1.)])
+            );
         }
-        assert_eq!(restored.search_ac("Straße"), HashMap::from([(2, 1.)]));
+        assert_eq!(
+            restored.search_ac("Straße").unwrap(),
+            HashMap::from([(2, 1.)])
+        );
     }
 
     fn assert_allocations(index: &TextIndex) {
@@ -707,7 +737,10 @@ mod ledger_tests {
         index.save_to_file(&path).unwrap();
         let mut loaded = TextIndex::load_from_file(&path).unwrap();
         assert_allocations(&loaded);
-        assert_eq!(loaded.search_ac("共享锚点"), index.search_ac("共享锚点"));
+        assert_eq!(
+            loaded.search_ac("共享锚点").unwrap(),
+            index.search_ac("共享锚点").unwrap()
+        );
         assert_eq!(
             loaded.search_bm25("alpha", 1.2, 0.75),
             index.search_bm25("alpha", 1.2, 0.75)

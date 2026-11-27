@@ -1664,7 +1664,7 @@ async fn ndjson分块协议包含meta_rows_summary与profile() {
         "POST",
         "/v1/import/nodes",
         br#"{"id":1,"vector":[1,0],"payload":{"kind":"stream"}}"#.to_vec(),
-        &[],
+        &[("content-type", "application/x-ndjson")],
     )
     .await;
     assert_eq!(inserted.status(), StatusCode::OK);
@@ -1683,6 +1683,59 @@ async fn ndjson分块协议包含meta_rows_summary与profile() {
         &serde_json::json!([{"name":"_","kind":"node"}]),
         &[serde_json::json!({"_":{"type":"node","id":"1","vector":[1.0,0.0],"payload":{"kind":"stream"},"edges":[]}})]).await;
     assert_eq!(profile["preparedCacheHit"], false);
+}
+
+#[tokio::test]
+async fn 导入按媒体类型对象形态和单份事实深度准入() {
+    let (app, _dir) = app("ndjson-wire-boundaries").await;
+    let media = [("content-type", "application/x-ndjson; charset=UTF-8")];
+    let path = "/v1/import/nodes";
+    let row = |id, depth| {
+        format!(
+            "{{\"id\":{id},\"vector\":[1,0],\"payload\":{}42{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    for headers in [&[][..], &[("content-type", "text/plain")][..]] {
+        let response =
+            raw_request(app.clone(), "POST", path, row(1, 1).into_bytes(), headers).await;
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    for (endpoint, data) in [
+        (path, format!("{}\n[2,[1,0],null]", row(1, 1))),
+        ("/v1/import/edges", String::from("[1,2,\"rel\",1]")),
+        (path, format!("{}\n{}", row(1, 1), row(2, 128))),
+    ] {
+        let response = raw_request(app.clone(), "POST", endpoint, data.into_bytes(), &media).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        request(app.clone(), "GET", "/v1/nodes/1", None, &[])
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = raw_request(app.clone(), "POST", path, row(1, 127).into_bytes(), &media).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(app, "GET", "/v1/nodes/1", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    #[derive(serde::Deserialize)]
+    struct NodeBody<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        node: NodeBody<'a>,
+    }
+    let body = text(response).await;
+    let response: Envelope = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        response.node.payload.get(),
+        format!("{}42{}", "[".repeat(127), "]".repeat(127))
+    );
 }
 
 #[tokio::test]
@@ -1723,7 +1776,10 @@ async fn 两种导入均重放已确认回执并在写入前检查版本() {
             "POST",
             path,
             body.to_vec(),
-            &[("idempotency-key", key)],
+            &[
+                ("idempotency-key", key),
+                ("content-type", "application/x-ndjson"),
+            ],
         )
         .await;
         assert_eq!(first.status(), StatusCode::OK);
@@ -1737,7 +1793,10 @@ async fn 两种导入均重放已确认回执并在写入前检查版本() {
                 "POST",
                 path,
                 body.to_vec(),
-                &[("idempotency-key", key)],
+                &[
+                    ("idempotency-key", key),
+                    ("content-type", "application/x-ndjson"),
+                ],
             )
             .await,
         )
@@ -1759,7 +1818,10 @@ async fn 两种导入均重放已确认回执并在写入前检查版本() {
             "POST",
             path,
             body.to_vec(),
-            &[("if-match", &stale)],
+            &[
+                ("if-match", &stale),
+                ("content-type", "application/x-ndjson"),
+            ],
         )
         .await;
         assert_eq!(rejected.status(), StatusCode::CONFLICT);
@@ -1777,9 +1839,15 @@ async fn 投影列类型与行顺序和传输编码无关() {
     let rows = br#"{"id":1,"vector":[1,0],"payload":{"k":1,"v":42}}
 {"id":2,"vector":[0,1],"payload":{"k":1,"v":"word"}}"#;
     assert_eq!(
-        raw_request(app.clone(), "POST", "/v1/import/nodes", rows.to_vec(), &[])
-            .await
-            .status(),
+        raw_request(
+            app.clone(),
+            "POST",
+            "/v1/import/nodes",
+            rows.to_vec(),
+            &[("content-type", "application/x-ndjson")]
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     let number = serde_json::json!({"v":{"type":"int","value":42}});

@@ -6,6 +6,87 @@ use triviumdb::database::{Config, SearchConfig, StorageMode};
 use triviumdb::index::quiver::{BqNavigationScorer, QuIVer, QuIVerConfig, QuIVerSearchConfig};
 use triviumdb::{Database, VectorType};
 
+#[cfg(feature = "test-hooks")]
+#[test]
+fn 固定混合召回在词项倒排记录中取消并可重试() {
+    use triviumdb::sdk::RequestContext;
+    use triviumdb::test_hooks::{ConcurrencyPoint, pause_at_request};
+
+    let root = support::TestDir::new("hybrid-posting-cancel");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(17, &[1., 0.], json!({})).unwrap();
+    db.index_text(17, "alpha").unwrap();
+    let cfg = SearchConfig {
+        top_k: 1,
+        min_score: 0.,
+        expand_depth: 0,
+        enable_text_hybrid_search: true,
+        ..Default::default()
+    };
+    let search = || db.search_hybrid(Some("alpha"), None, &cfg);
+    let ctx = RequestContext::new("hybrid-bm25-cancel", Default::default(), false).unwrap();
+    let gate = pause_at_request(ConcurrencyPoint::TextPosting, ctx.request_id());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| ctx.run(search));
+        gate.wait_until_arrived();
+        ctx.cancel();
+        drop(gate);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().code(),
+            "TDB_QUERY_CANCELLED"
+        );
+    });
+    assert_eq!(
+        search()
+            .unwrap()
+            .iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>(),
+        [17]
+    );
+}
+
+#[test]
+fn 仅取编号时多样性重排保持零正文读取() {
+    let root = support::TestDir::new("dpp_ids");
+    let mut db = Database::<f32>::open_with_config(
+        &root.file("db.tdb"),
+        Config {
+            dim: 2,
+            payload_cache_bytes: 0,
+            auto_build_quiver: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (i, v) in [[1., 0.], [0.5, 1.], [0.1, 1.], [-1., 0.]]
+        .iter()
+        .enumerate()
+    {
+        db.insert_with_id(i as u64 + 1, v, json!({"msg":"x".repeat(1024)}))
+            .unwrap();
+    }
+    let cfg = SearchConfig {
+        top_k: 2,
+        recall_k: 4,
+        rerank_k: 4,
+        expand_depth: 0,
+        min_score: -1.,
+        force_brute_force: true,
+        enable_text_hybrid_search: false,
+        enable_advanced_pipeline: true,
+        enable_dpp: true,
+        ..Default::default()
+    };
+    let before = db.payload_memory_stats();
+    assert_eq!(db.search_ids(&[1., 0.], &cfg).unwrap(), [1, 2]);
+    let after = db.payload_memory_stats();
+    assert_eq!(
+        (after.payload_lookups, after.payload_parsed_bytes),
+        (before.payload_lookups, before.payload_parsed_bytes)
+    );
+}
+
 #[test]
 fn 精确余弦在相邻中间分数上按同一分数排序和过滤() {
     let root = support::TestDir::new("exact_adjacent_scores");

@@ -613,7 +613,7 @@ db.link(1, 2, "knows", 0.95)?;
 
 ### 精确边读取与 Upsert
 
-边的唯一键是 `(src, dst, label)`。`get_edge/getEdge` 精确读取单边；`upsert_edge/upsertEdge` 创建或覆盖 `weight` 与任意 JSON `metadata`；`update_edge/updateEdge` 只更新已存在边的指定字段。省略 `metadata` 保留原值。Rust 传 `Some(Value::Null)`、Python 显式传 `None`、Node 显式传 `null` 可将元数据设为 JSON 空值。边元数据随 WAL、检查点和维度迁移持久化。
+边的唯一键是 `(src, dst, label)`。`link` 创建边或更新已有边的权重，已有元数据保留，新边的元数据为 `null`。`get_edge/getEdge` 精确读取单边；`upsert_edge/upsertEdge` 创建或覆盖 `weight` 与任意 JSON `metadata`；`update_edge/updateEdge` 只更新已存在边的指定字段。省略 `metadata` 保留原值。Rust 传 `Some(Value::Null)`、Python 显式传 `None`、Node 显式传 `null` 可将元数据设为 JSON 空值。边元数据随 WAL、检查点和维度迁移持久化。
 
 ```rust
 let metadata = serde_json::json!({"confidence": 0.98});

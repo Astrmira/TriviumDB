@@ -261,7 +261,7 @@ Content-Type: application/vnd.triviumdb.vector+f32
 {"source":1,"target":2,"label":"related","weight":1.0}
 ```
 
-请求体使用 `Content-Type: application/x-ndjson`。当前协议边界：
+请求体使用 UTF-8 编码及 `Content-Type: application/x-ndjson`，可附带 `charset=utf-8`。缺失或不支持的媒体类型返回 HTTP 415。每行是具名字段的 JSON 对象。节点 Payload 独立校验，最多支持 127 层嵌套。
 
 - 整个 HTTP body 受 `max_body_bytes` 限制；
 - 单行最大 1 MiB；

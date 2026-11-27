@@ -900,7 +900,11 @@ fn collect_steps<'a, T: VectorType>(
         Ok(())
     };
     let mut scan = |source, incoming: bool| -> Result<bool> {
-        let edges = db.get_edges(source).unwrap_or_default();
+        let edges = if incoming {
+            db.edges_between(source, current)
+        } else {
+            db.get_edges(source).unwrap_or_default()
+        };
         if let Some(target) = target {
             // 目标路径只读取到第一条匹配边，按实际检查的原始边数扣费。
             for edge in edges {
@@ -920,9 +924,7 @@ fn collect_steps<'a, T: VectorType>(
         scanned += allowed_count;
         for edge in &edges[..allowed_count] {
             crate::graph::budget::check_control(&control)?;
-            if !incoming || edge.target_id == current {
-                add(source, edge)?;
-            }
+            add(source, edge)?;
         }
         Ok(allowed_count < edges.len())
     };

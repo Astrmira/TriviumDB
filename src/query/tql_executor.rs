@@ -5461,6 +5461,15 @@ fn execute_set<T: VectorType>(
             limits,
             SourceSelector::Assignment(index),
         )?;
+        if assignment.field == "id" {
+            return Err(limits.error(
+                TriviumError::InvalidInput(
+                    "节点标识是只读属性 (Node identity is read-only)".into(),
+                ),
+                QueryErrorStage::Plan,
+                SourceSelector::Assignment(index),
+            ));
+        }
     }
 
     // DML 匹配集不能因查询行上限发生静默的部分写入。

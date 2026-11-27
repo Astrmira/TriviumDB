@@ -7,6 +7,23 @@ use triviumdb::query::tql_executor::{QueryControl, TqlValue};
 use triviumdb::{Database, TriviumError};
 
 #[test]
+fn 结构标识在匹配前拒绝赋值且保留业务同名字段() {
+    let root = TestDir::new("readonly_node_id");
+    let path = root.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 1).unwrap();
+    db.insert_with_id(1, &[1.], json!({"id":8,"x":0})).unwrap();
+    for target in [1, 2] {
+        let error = db
+            .tql_mut(&format!(
+                "MATCH (n) WHERE n.id == {target} SET n.x == 1, n.id == 123"
+            ))
+            .unwrap_err();
+        assert_eq!(error.code(), "TDB_INVALID_INPUT");
+    }
+    assert_eq!(db.get_payload(1).unwrap(), Some(json!({"id":8,"x":0})));
+}
+
+#[test]
 fn 创建动作按变量种类和有限边权准入且拒绝时保留全部事实() {
     let root = TestDir::new("create-binding");
     let path = root.file("data.tdb");

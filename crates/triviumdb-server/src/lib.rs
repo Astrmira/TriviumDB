@@ -568,9 +568,34 @@ const MAX_IMPORT_RECORDS: usize = 10_000;
 const MAX_IMPORT_LINE_BYTES: usize = 1024 * 1024;
 
 fn decode_ndjson<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
     body: &[u8],
     operation: impl Fn(T, usize) -> Result<TransactionOperation, ApiError>,
 ) -> Result<Vec<TransactionOperation>, ApiError> {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let media = types
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok());
+    if types.next().is_some()
+        || !media.is_some_and(|media| {
+            media
+                .essence_str()
+                .eq_ignore_ascii_case("application/x-ndjson")
+                && media
+                    .get_param(mime::CHARSET)
+                    .is_none_or(|encoding| encoding == mime::UTF_8)
+        })
+    {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "UNSUPPORTED_MEDIA_TYPE",
+            "导入媒体类型无效 (Unsupported import media type)",
+            "请发送 UTF-8 的 application/x-ndjson (Send application/x-ndjson encoded as UTF-8)",
+            false,
+        )
+        .at_field("Content-Type"));
+    }
     let mut records = Vec::new();
     for (line_index, line) in body.split(|byte| *byte == b'\n').enumerate() {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -584,6 +609,12 @@ fn decode_ndjson<T: serde::de::DeserializeOwned>(
             return Err(ApiError::invalid_request(
                 "批量导入记录数超过上限 (Bulk import record count exceeds limit)",
             ));
+        }
+        if !line.trim_ascii_start().starts_with(b"{") {
+            return Err(ApiError::invalid_request(format!(
+                "NDJSON 第 {0} 行必须是对象 (NDJSON line {0} must be an object)",
+                line_index + 1
+            )));
         }
         let record = serde_json::from_slice(line).map_err(|error| {
             ApiError::invalid_request(format!(
@@ -607,7 +638,7 @@ async fn import_nodes(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let operations = decode_ndjson(&body, |record: BulkNodeRecord, line| {
+    let operations = decode_ndjson(&headers, &body, |record: BulkNodeRecord, line| {
         triviumdb::document::validate_node_import_payload(&record.payload, line)?;
         Ok(TransactionOperation::Insert {
             id: record.id,
@@ -623,7 +654,7 @@ async fn import_edges(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let operations = decode_ndjson(&body, |record: BulkEdgeRecord, _| {
+    let operations = decode_ndjson(&headers, &body, |record: BulkEdgeRecord, _| {
         Ok(TransactionOperation::Link {
             source: record.source,
             target: record.target,

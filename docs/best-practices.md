@@ -637,15 +637,15 @@ rows = db.tql('MATCH (a {type: "concept"})-[:related]->(b) RETURN b')
 
 ### 模式三：更新边权
 
-`(src, dst, label)` 是边的唯一键，重复 `link` 会原位更新 weight：
+`(src, dst, label)` 是边的唯一键。对已有边调用 `update_edge` 并只传 `weight`，会保留现有元数据。
 
 ```python
 def update_edge_weight(db, src, dst, label, new_weight):
     """更新特定边的权重"""
-    db.link(src, dst, label=label, weight=new_weight)
+    db.update_edge(src, dst, label, weight=new_weight)
 ```
 
-删除单一标签使用 `db.unlink(src, dst, label=label)`；省略 label 才会删除该节点对之间的全部边。weight 必须是有限浮点数，NaN/Infinity 会在 WAL 前拒绝。
+需要在边缺失时创建它，可用 `link`。新边的元数据为 `null`，重复调用保留该边的元数据并更新权重。要同时替换权重和元数据，使用 `upsert_edge`。删除单一标签使用 `db.unlink(src, dst, label=label)`；省略 label 会删除该节点对之间的全部边。weight 必须是有限浮点数。
 
 ### 模式四：定期清理过期数据
 

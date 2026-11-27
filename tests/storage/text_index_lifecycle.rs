@@ -447,15 +447,15 @@ fn 关键词幂等且新增词查询自动刷新_同词支持多节点() {
     let mut index = TextIndex::new();
     index.add_keyword(1, "Alpha");
     index.add_keyword(1, "ALPHA");
-    assert_eq!(index.search_ac("alpha").get(&1), Some(&1.));
+    assert_eq!(index.search_ac("alpha").unwrap().get(&1), Some(&1.));
     index.add_keyword(2, "alpha");
     index.add_keyword(2, "beta");
-    assert_eq!(index.search_ac("alpha").len(), 2);
-    assert_eq!(index.search_ac("beta").get(&2), Some(&1.));
+    assert_eq!(index.search_ac("alpha").unwrap().len(), 2);
+    assert_eq!(index.search_ac("beta").unwrap().get(&2), Some(&1.));
     index.remove_node(1);
-    assert_eq!(index.search_ac("alpha"), HashMap::from([(2, 1.)]));
+    assert_eq!(index.search_ac("alpha").unwrap(), HashMap::from([(2, 1.)]));
     index.remove_node(2);
-    assert!(index.search_ac("alpha beta").is_empty());
+    assert!(index.search_ac("alpha beta").unwrap().is_empty());
 }
 
 #[test]

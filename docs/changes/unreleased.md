@@ -8,6 +8,9 @@
 
 本页记录下一批变更。最近的预发布版本见 [0.9.4-beta.2 双语说明](0.9.4-beta.2.md)，最近的正式版本见 [0.9.3 双语说明](0.9.3.md)。
 
+- 重复 `link` 更新边权并保留元数据，显式 `upsert_edge` 可同时替换两者。Payload 补丁先为旧值解码和复制预留内存。TQL 在匹配前拒绝给节点结构属性 `id` 赋值。
+- HTTP 批量导入要求 UTF-8 的 `application/x-ndjson` 和逐行 JSON 对象，支持 127 层节点 Payload。零跳、无自定义 Hook 的纯向量 ID 查询可在 DPP 重排时跳过候选 Payload。
+- 双向最短路按相关入边计费，Yen 使用节点对之间的最低成本计算公共前缀。路径强度和调和中心性超出返回类型时报告查询错误。Rust 低层 `TextIndex::search_ac` 现返回 `Result`，调用方可用 `?` 传播自动机构建和取消错误。混合查询在 BM25 posting 累加期间响应取消。
 - TQL 在匹配前校验 `CREATE` 的节点绑定和边权。`EXPLAIN MATCH` 保留边变量与方向。精确扫描逐槽检查取消并报告缺失的活跃向量，FISTA 残差召回复用精确余弦评分。节点相似度直接遍历有序邻接表。
 - CLI JSONL 导入和离线迁移按单份事实解码，节点 Payload 和边元数据各支持 127 层嵌套。Windows 代际回收按文件系统解析的实际制品名称校验旧代。
 - `BuildInMemory` 在 Pelorus 专用 API、TQL 和文档 ANN 入口共享惰性重建。Node 详细遍历返回原始边方向、峰值前沿和到达深度。Server 关闭幂等缓存时，在执行前拒绝带幂等键的写请求。
@@ -31,6 +34,9 @@
 
 This page tracks upcoming changes. See the [0.9.4-beta.2 prerelease notes](0.9.4-beta.2.md) and the [0.9.3 stable release notes](0.9.3.md).
 
+- Repeated `link` calls update the edge weight and preserve metadata. Use `upsert_edge` to replace both. Payload patches reserve space to decode and copy the previous value. TQL rejects assignments to the structural node ID before matching.
+- HTTP bulk import requires UTF-8 `application/x-ndjson` with one JSON object per line and supports node payloads nested up to 127 levels. ID-only vector searches with zero graph depth and no custom hooks skip candidate payloads during DPP reranking.
+- Bidirectional shortest paths charge only relevant incoming edges during reverse expansion. Yen uses the cheapest parallel edge for each shared prefix step. Unrepresentable path products and harmonic centrality scores return query errors. The low-level Rust method `TextIndex::search_ac` now returns a `Result`; use `?` to propagate build and cancellation errors. Hybrid search checks cancellation while accumulating BM25 postings.
 - TQL validates `CREATE` node bindings and edge weights before matching. `EXPLAIN MATCH` preserves edge variables and direction. Exact scans check cancellation per slot and report missing live vectors. FISTA residual recall uses exact cosine scoring. Node similarity iterates the ordered adjacency map directly.
 - CLI JSONL import and offline migration decode each fact independently, preserving node payloads and edge metadata nested up to 127 levels. Windows generation reclamation checks the actual artifact names resolved by the filesystem.
 - Pelorus searches through the dedicated API, TQL and document ANN share lazy rebuilding under `BuildInMemory`. Detailed Node.js traversal returns stored edge direction, peak frontier size and depth reached. When the Server idempotency cache is disabled, keyed writes are rejected before execution.

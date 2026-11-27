@@ -467,7 +467,9 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     crate::request::check_current()?;
 
     // 将 seed_map 聚合为 anchor_hits
-    let mut result_workspace = aggregate_seeds(&mt, config, &seed_map, &mut anchor_hits)?;
+    let hydrate_seeds = include_payload || !noop_hook || config.expand_depth != 0;
+    let mut result_workspace =
+        aggregate_seeds(&mt, config, &seed_map, &mut anchor_hits, hydrate_seeds)?;
     ctx.record_count("dense_recall", dense_ranking.len());
     ctx.record_count("sparse_recall", sparse_ranking.len());
     ctx.record_count("fused_recall", anchor_hits.len());
@@ -698,13 +700,21 @@ fn recall_text_ranked<T: VectorType>(
     if let Some(txt) = query_text {
         let text_engine = mt.text_engine();
         let mut combined = std::collections::HashMap::<NodeId, f32>::new();
-        for (id, score) in mt.search_keywords(txt)? {
+        let control = crate::request::control().unwrap_or_default();
+        control.check()?;
+        text_engine.visit_bm25(txt, config.bm25_k1, config.bm25_b, |id, score| {
+            #[cfg(feature = "test-hooks")]
+            crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::TextPosting);
+            control.check()?;
             *combined.entry(id).or_insert(0.0) += score;
-        }
-        for (id, score) in text_engine.search_bm25(txt, config.bm25_k1, config.bm25_b) {
+            Ok::<(), crate::TriviumError>(())
+        })?;
+        for (id, score) in mt.search_keywords(txt)? {
+            control.check()?;
             *combined.entry(id).or_insert(0.0) += score;
         }
         for (id, score) in combined {
+            control.check()?;
             if matches_payload_filter(mt, config.payload_filter.as_ref(), id)? {
                 ranking.push((id, score));
             }
@@ -1045,6 +1055,7 @@ fn aggregate_seeds<T: VectorType>(
     config: &SearchConfig,
     seed_map: &std::collections::HashMap<NodeId, f32>,
     anchor_hits: &mut Vec<SearchHit>,
+    hydrate: bool,
 ) -> Result<crate::resources::RequestWorkspace> {
     let filter_ref = config.payload_filter.as_ref();
     let mut candidates = Vec::new();
@@ -1060,16 +1071,22 @@ fn aggregate_seeds<T: VectorType>(
             .then_with(|| left.0.cmp(&right.0))
     });
     candidates.truncate(effective_rerank_k(config));
-    let bytes = hit_payload_bytes(mt, candidates.iter().map(|&(id, _)| id), candidates.len())?;
+    let bytes = if hydrate {
+        hit_payload_bytes(mt, candidates.iter().map(|&(id, _)| id), candidates.len())?
+    } else {
+        candidates.len().saturating_mul(size_of::<SearchHit>())
+    };
     let workspace = mt.reserve_instance_workspace(bytes)?;
     for (id, score) in candidates {
-        if let Some(payload) = mt.try_get_payload(id)? {
-            anchor_hits.push(SearchHit {
-                id,
-                score,
-                payload: (*payload).clone(),
-            });
-        }
+        crate::request::check_current()?;
+        let payload = if hydrate {
+            (*mt.try_get_payload(id)?
+                .ok_or(crate::TriviumError::NodeNotFound(id))?)
+            .clone()
+        } else {
+            serde_json::Value::Null
+        };
+        anchor_hits.push(SearchHit { id, score, payload });
     }
     Ok(workspace)
 }
@@ -1303,7 +1320,7 @@ mod tests {
         seed_map.insert(3, 0.7);
 
         let mut hits = Vec::new();
-        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits).unwrap();
+        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits, true).unwrap();
 
         assert_eq!(hits.len(), 3);
         // 排序检查：降序
@@ -1334,6 +1351,7 @@ mod tests {
             },
             &seed_map,
             &mut hits,
+            true,
         )
         .unwrap();
         let after = mt.payload_memory_stats();
@@ -1361,7 +1379,7 @@ mod tests {
         seed_map.insert(2, 0.3); // 低于 min_score
 
         let mut hits = Vec::new();
-        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits).unwrap();
+        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits, true).unwrap();
 
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
@@ -1387,7 +1405,7 @@ mod tests {
         seed_map.insert(2, 0.8);
 
         let mut hits = Vec::new();
-        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits).unwrap();
+        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits, true).unwrap();
 
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, 1);
@@ -1399,7 +1417,7 @@ mod tests {
         let cfg = default_config();
         let seed_map = std::collections::HashMap::new();
         let mut hits = Vec::new();
-        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits).unwrap();
+        aggregate_seeds(&mt, &cfg, &seed_map, &mut hits, true).unwrap();
         assert!(hits.is_empty());
     }
 

@@ -332,6 +332,13 @@ pub enum TxOp<T> {
         vector: Vec<T>,
         payload: serde_json::Value,
     },
+    /// 仅写边权，预检后按本事务的操作顺序补全 WAL 需要的元数据。
+    LinkWeight {
+        src: NodeId,
+        dst: NodeId,
+        label: String,
+        weight: f32,
+    },
     Link {
         src: NodeId,
         dst: NodeId,
@@ -411,7 +418,12 @@ impl<'a, T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Transac
 
     /// 缓冲一个连边操作
     pub fn link(&mut self, src: NodeId, dst: NodeId, label: &str, weight: f32) {
-        self.upsert_edge(src, dst, label, weight, serde_json::Value::Null);
+        self.ops.push(TxOp::LinkWeight {
+            src,
+            dst,
+            label: label.into(),
+            weight,
+        });
     }
 
     pub fn upsert_edge(
@@ -610,7 +622,12 @@ impl<T: VectorType> TxBuilder<T> {
     }
 
     pub fn link(&mut self, src: NodeId, dst: NodeId, label: &str, weight: f32) {
-        self.upsert_edge(src, dst, label, weight, serde_json::Value::Null);
+        self.ops.push(TxOp::LinkWeight {
+            src,
+            dst,
+            label: label.into(),
+            weight,
+        });
     }
 
     pub fn upsert_edge(
@@ -676,6 +693,102 @@ impl<T: VectorType> Default for TxBuilder<T> {
 // ════════════════════════════════════════════════════════
 //  commit_ops — 共享的事务提交核心逻辑
 // ════════════════════════════════════════════════════════
+
+// WAL 的 Link 始终携带完整事实。预检使用操作序号区分最近一次显式元数据与删除，
+// 并同时处理节点重建、整组解链、同标签覆盖和事务内新分配的节点 ID。
+fn resolve_link_weights<T: VectorType>(mt: &MemTable<T>, ops: &mut [TxOp<T>]) -> Result<()> {
+    if !ops.iter().any(|op| matches!(op, TxOp::LinkWeight { .. })) {
+        return Ok(());
+    }
+    let tracked = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                TxOp::LinkWeight { .. }
+                    | TxOp::Link { .. }
+                    | TxOp::Delete { .. }
+                    | TxOp::Unlink { .. }
+                    | TxOp::UnlinkLabel { .. }
+            )
+        })
+        .count();
+    let mut bytes = tracked.saturating_mul(256);
+    let mut workspace = mt.reserve_instance_workspace(bytes)?;
+    let mut deleted = std::collections::HashMap::new();
+    let mut unlinked = std::collections::HashMap::new();
+    let mut edges = std::collections::HashMap::new();
+    let mut resolved = Vec::new();
+    for (index, op) in ops.iter().enumerate() {
+        let order = index + 1;
+        match op {
+            TxOp::Delete { id } => {
+                deleted.insert(*id, order);
+            }
+            TxOp::Unlink { src, dst } => {
+                unlinked.insert((*src, *dst), order);
+            }
+            TxOp::UnlinkLabel { src, dst, label } => {
+                edges.insert((*src, *dst, label.as_str()), (order, None));
+            }
+            TxOp::Link {
+                src,
+                dst,
+                label,
+                metadata,
+                ..
+            } => {
+                edges.insert((*src, *dst, label.as_str()), (order, Some(metadata)));
+            }
+            TxOp::LinkWeight {
+                src, dst, label, ..
+            } => {
+                let removed = [
+                    deleted.get(src),
+                    deleted.get(dst),
+                    unlinked.get(&(*src, *dst)),
+                ]
+                .into_iter()
+                .flatten()
+                .copied()
+                .max()
+                .unwrap_or(0);
+                let metadata = match edges.get(&(*src, *dst, label.as_str())) {
+                    Some((written, value)) if *written > removed => *value,
+                    None if removed == 0 => {
+                        mt.get_edge(*src, *dst, label).map(|edge| &edge.metadata)
+                    }
+                    _ => None,
+                };
+                if let Some(value) = metadata {
+                    bytes = bytes
+                        .saturating_add(crate::storage::payload_store::query_clone_peak(value));
+                    mt.resize_instance_workspace(&mut workspace, bytes)?;
+                }
+                resolved.push((index, metadata.cloned().unwrap_or_default()));
+            }
+            _ => {}
+        }
+    }
+    for (index, metadata) in resolved {
+        if let TxOp::LinkWeight {
+            src,
+            dst,
+            label,
+            weight,
+        } = &mut ops[index]
+        {
+            ops[index] = TxOp::Link {
+                src: *src,
+                dst: *dst,
+                label: std::mem::take(label),
+                weight: *weight,
+                metadata,
+            };
+        }
+    }
+    Ok(())
+}
 
 impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T> {
     /// 原子提交一组事务操作（供 Transaction::commit 和 commit_tx 共用）
@@ -899,7 +1012,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                         "事务边引用缺少预分配 ID (Transaction edge reference lacks a pre-assigned ID)".into()
                     ));
                 }
-                TxOp::Link {
+                TxOp::LinkWeight {
+                    src, dst, weight, ..
+                }
+                | TxOp::Link {
                     src, dst, weight, ..
                 } => {
                     if !check_exists!(src) {
@@ -945,6 +1061,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             }
         }
 
+        resolve_link_weights(&mt, &mut ops)?;
         let mut unique_changes =
             std::collections::BTreeMap::<NodeId, Option<&serde_json::Value>>::new();
         for op in &ops {
@@ -1075,7 +1192,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                         snapshot,
                     });
                 }
-                TxOp::Insert { .. } | TxOp::LinkFromInsert { .. } => {
+                TxOp::Insert { .. } | TxOp::LinkFromInsert { .. } | TxOp::LinkWeight { .. } => {
                     return Err(TriviumError::InvalidInput(
                         "事务插入缺少预分配 ID (Transaction insert is missing a pre-assigned ID)"
                             .into(),
@@ -1238,7 +1355,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                     TxOp::UpdateVector { id, vector } => {
                         application.mt.update_vector(id, &vector)?;
                     }
-                    TxOp::Insert { .. } | TxOp::LinkFromInsert { .. } => {
+                    TxOp::Insert { .. } | TxOp::LinkFromInsert { .. } | TxOp::LinkWeight { .. } => {
                         return Err(TriviumError::InvalidInput(
                         "事务插入缺少预分配 ID (Transaction insert is missing a pre-assigned ID)"
                             .into(),

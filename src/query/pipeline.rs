@@ -2386,7 +2386,7 @@ impl<T: VectorType> PipelineOperator<T> for BoundedAllPaths {
                             PathStrengthAggregation::AverageWeight => {
                                 crate::graph::pathfinding::path_average(weights)
                             }
-                            _ => crate::graph::pathfinding::path_product(weights),
+                            _ => crate::graph::pathfinding::path_product(weights)?,
                         };
                         if !score.is_finite() {
                             return Err(path_score_overflow());

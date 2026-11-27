@@ -822,7 +822,7 @@ pub(crate) fn harmonic_centrality_with_work(
             work,
             max_work,
         )?;
-        let score = distances
+        let score: f64 = distances
             .into_iter()
             .map(|(id, cost)| (id, cost.value()))
             .filter(|&(target, distance)| {
@@ -830,6 +830,11 @@ pub(crate) fn harmonic_centrality_with_work(
             })
             .map(|(_, distance)| 1.0 / distance)
             .sum();
+        if !score.is_finite() {
+            return Err(TriviumError::QueryExecution(
+                "调和中心性超出有限 f64 范围 (Harmonic centrality exceeds finite f64 range)".into(),
+            ));
+        }
         output.insert(source, score);
     }
     Ok(output)
@@ -910,13 +915,18 @@ pub(crate) fn yen_k_shortest_paths_with_work(
             let mut cost = spur_cost.clone();
             for edge in root.windows(2) {
                 crate::graph::budget::check_control(&control)?;
+                let mut minimum: Option<f64> = None;
                 for &(neighbor, weight) in graph.weighted.get(&edge[0]).into_iter().flatten() {
                     charge_edge(work, max_work)?;
                     if neighbor == edge[1] {
-                        cost = cost.plus(weight);
-                        break;
+                        minimum = Some(minimum.map_or(weight, |previous| previous.min(weight)));
                     }
                 }
+                cost = cost.plus(minimum.ok_or_else(|| {
+                    TriviumError::QueryExecution(
+                        "Yen 路径前缀缺少边 (Missing edge in Yen path prefix)".into(),
+                    )
+                })?);
             }
             if !accepted.iter().any(|path| path.nodes == nodes) {
                 candidates.entry(nodes).or_insert(cost);

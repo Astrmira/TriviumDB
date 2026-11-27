@@ -145,7 +145,7 @@ fn text_ac_精准匹配() {
     idx.add_keyword(1, "database"); // 同一节点多个关键词
     idx.build();
 
-    let results = idx.search_ac("I love rust and database");
+    let results = idx.search_ac("I love rust and database").unwrap();
     assert!(results.contains_key(&1));
     assert!(!results.contains_key(&2));
 }
@@ -156,7 +156,7 @@ fn text_ac_大小写不敏感() {
     idx.add_keyword(1, "RUST");
     idx.build();
 
-    let results = idx.search_ac("rust is great");
+    let results = idx.search_ac("rust is great").unwrap();
     assert!(results.contains_key(&1));
 }
 
@@ -170,7 +170,7 @@ fn text_clear_重置() {
     idx.build();
 
     assert!(idx.search_bm25("hello", 1.5, 0.75).is_empty());
-    assert!(idx.search_ac("hello").is_empty());
+    assert!(idx.search_ac("hello").unwrap().is_empty());
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn text_空索引不panic() {
     let mut idx = TextIndex::new();
     idx.build();
     assert!(idx.search_bm25("anything", 1.5, 0.75).is_empty());
-    assert!(idx.search_ac("anything").is_empty());
+    assert!(idx.search_ac("anything").unwrap().is_empty());
 }
 
 // ════════════════════════════════════════════════════════════════

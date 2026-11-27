@@ -1372,7 +1372,7 @@ impl<T: VectorType> MemTable<T> {
 
     /// 在两节点间建立图谱边；(src, dst, label) 三元组唯一，重复 link 更新权重。
     pub fn link(&mut self, src: NodeId, dst: NodeId, label: String, weight: f32) -> Result<()> {
-        self.upsert_edge(src, dst, label, weight, serde_json::Value::Null)
+        self.write_edge(src, dst, label, weight, None)
     }
 
     pub fn upsert_edge(
@@ -1383,8 +1383,22 @@ impl<T: VectorType> MemTable<T> {
         weight: f32,
         metadata: serde_json::Value,
     ) -> Result<()> {
+        self.write_edge(src, dst, label, weight, Some(metadata))
+    }
+
+    fn write_edge(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        label: String,
+        weight: f32,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<()> {
         self.validate_link(src, dst)?;
-        Self::validate_edge_value(&label, &metadata)?;
+        Self::validate_edge_value(
+            &label,
+            metadata.as_ref().unwrap_or(&serde_json::Value::Null),
+        )?;
         if !weight.is_finite() {
             return Err(TriviumError::InvalidInput(
                 "边权重必须是有限浮点数 (Edge weight must be finite)".into(),
@@ -1405,7 +1419,9 @@ impl<T: VectorType> MemTable<T> {
                     edge.weight = weight;
                     changed = true;
                 }
-                if edge.metadata != metadata {
+                if let Some(metadata) = metadata
+                    && edge.metadata != metadata
+                {
                     self.edge_heap_bytes = self
                         .edge_heap_bytes
                         .saturating_sub(edge_dynamic_bytes(edge));
@@ -1430,7 +1446,7 @@ impl<T: VectorType> MemTable<T> {
             target_id: dst,
             label: label.clone(),
             weight,
-            metadata,
+            metadata: metadata.unwrap_or_default(),
         };
         self.edge_heap_bytes += edge_dynamic_bytes(&edge);
         outgoing.insert(position, edge);
@@ -2331,11 +2347,8 @@ impl<T: VectorType> MemTable<T> {
         self.get_incoming_sources(id)
             .iter()
             .flat_map(move |&source| {
-                let edges = self.get_edges(source).unwrap_or_default();
-                let start = edges.partition_point(|edge| edge.target_id < id);
-                edges[start..]
+                crate::graph::view::GraphRead::edges_between(self, source, id)
                     .iter()
-                    .take_while(move |edge| edge.target_id == id)
                     .filter(move |edge| label.is_none_or(|name| name == edge.label))
                     .map(move |edge| (source, edge))
             })
@@ -3358,6 +3371,7 @@ impl<T: VectorType> MemTable<T> {
     /// }
     /// ```
     pub fn patch_payload(&mut self, id: NodeId, patch: &serde_json::Value) -> Result<()> {
+        let _workspace = self.reserve_instance_workspace(self.payload_query_peak(id)?)?;
         let new_payload = self.preview_patch_payload(id, patch)?;
         self.update_payload(id, new_payload)
     }
@@ -3395,7 +3409,7 @@ impl<T: VectorType> MemTable<T> {
             }
         }
         let old_payload = self
-            .get_payload(id)
+            .try_get_payload(id)?
             .map(|payload| (*payload).clone())
             .ok_or(TriviumError::NodeNotFound(id))?;
 
@@ -3857,7 +3871,7 @@ impl<T: VectorType> MemTable<T> {
 
     pub(crate) fn search_keywords(&self, query: &str) -> Result<HashMap<NodeId, f32>> {
         self.ensure_keyword_matcher()?;
-        Ok(self.text_index.search_ac(query))
+        self.text_index.search_ac(query)
     }
 
     pub(crate) fn ensure_keyword_matcher(&self) -> Result<()> {
