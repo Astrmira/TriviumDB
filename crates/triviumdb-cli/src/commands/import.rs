@@ -17,17 +17,21 @@ use triviumdb::{Database, TriviumError, VectorType};
 
 #[derive(Deserialize)]
 struct Record<'a> {
-    #[serde(default, deserialize_with = "present_id")]
+    #[serde(default, deserialize_with = "present")]
     id: Option<u64>,
-    vector: Vec<Number>,
+    #[serde(default, deserialize_with = "present")]
+    vector: Option<Vec<Number>>,
     #[serde(borrow)]
     payload: Option<&'a RawValue>,
     #[serde(default, borrow)]
     edges: Vec<&'a RawValue>,
 }
 
-fn present_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
-    u64::deserialize(de).map(Some)
+// 缺失字段留给调用方定位，显式 null 仍须通过字段自身的类型校验。
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -133,7 +137,13 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
         let added = 1usize.saturating_add(record.edges.len());
         admit("import_operations", operations, added, max_ops)?;
         operations += added;
-        let vector = parse_vector::<T>(&record.vector, lineno, integer_literals)?;
+        let numbers = record.vector.as_deref().ok_or_else(|| {
+            TriviumError::InvalidInput(format!(
+                "第 {lineno} 行缺少 vector 字段 (Missing vector field on line {lineno})"
+            ))
+            .at_field("vector")
+        })?;
+        let vector = parse_vector::<T>(numbers, lineno, integer_literals)?;
         let payload = fact(record.payload, lineno)?;
         triviumdb::document::validate_node_import_payload(&payload, lineno)?;
         if let Some(id) = record.id {

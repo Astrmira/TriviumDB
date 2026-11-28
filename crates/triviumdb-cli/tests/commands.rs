@@ -917,17 +917,19 @@ fn import_rejects_missing_vector() {
     writeln!(f, r#"{{"id":1,"payload":{{"k":"v"}}}}"#).unwrap();
     drop(f);
 
-    tdb()
+    let rejected = tdb()
         .args([
             "import",
             db_path.to_str().unwrap(),
             jsonl.to_str().unwrap(),
             "--dim",
             "4",
-            "--color",
-            "never",
+            "--format",
+            "json",
         ])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("缺少 vector 字段"));
+        .failure();
+    let error: serde_json::Value = serde_json::from_slice(&rejected.get_output().stderr).unwrap();
+    assert_eq!(error["code"], "TDB_INVALID_INPUT");
+    assert_eq!(error["target"]["field"], "vector");
 }
