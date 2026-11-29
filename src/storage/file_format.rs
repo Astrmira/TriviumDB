@@ -1011,10 +1011,22 @@ fn save_mmap<T: VectorType>(
         .published_bytes
         .checkpoint
         .fetch_add(payload_size, std::sync::atomic::Ordering::Relaxed);
-    let tdb_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let vec_size = std::fs::metadata(&vec_file_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let tdb_size = std::fs::metadata(path)?.len();
+    let vec_size = match std::fs::metadata(&vec_file_path) {
+        Ok(metadata) => metadata.len(),
+        Err(e) if vec_count == 0 && e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if vec_count
+        .checked_mul(memtable.dim())
+        .and_then(|n| n.checked_mul(size_of::<T>()))
+        .map(|n| n as u64)
+        != Some(vec_size)
+    {
+        return Err(TriviumError::CorruptedFile(
+            "发布前向量长度不匹配 (Vector length mismatch before publication)".into(),
+        ));
+    }
     let marker = FlushMarker {
         generation,
         tdb_size,
@@ -1052,7 +1064,7 @@ fn publish_mmap_marker(path: &str, marker: &FlushMarker) -> Result<()> {
     #[cfg(feature = "test-hooks")]
     crate::test_hooks::io_result(crate::test_hooks::IoPoint::MarkerRename)?;
 
-    robust_rename_and_sync(Path::new(&marker_tmp), Path::new(&marker_path))?;
+    crate::storage::fs::publish_marker_and_sync(Path::new(&marker_tmp), Path::new(&marker_path))?;
 
     #[cfg(feature = "test-hooks")]
     crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::AfterFlushMarkerRename);

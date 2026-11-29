@@ -138,7 +138,51 @@ pub struct TransactionRequest {
     pub expected_nodes: BTreeMap<u64, String>,
     #[serde(default)]
     pub expected_edges: Vec<EdgePrecondition>,
+    #[serde(deserialize_with = "deserialize_transaction_operations")]
     pub operations: Vec<TransactionOperation>,
+}
+
+// 将每个操作字段从请求外壳中独立解码，Payload 使用与导入相同的深度上限。
+fn deserialize_transaction_operations<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<TransactionOperation>, D::Error> {
+    struct Operation(TransactionOperation);
+    impl<'de> Deserialize<'de> for Operation {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct Fields;
+            impl<'de> serde::de::Visitor<'de> for Fields {
+                type Value = Operation;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("事务操作对象 (Transaction operation object)")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> Result<Operation, M::Error> {
+                    use serde::de::Error;
+                    let mut fields = serde_json::Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if fields.contains_key(&key) {
+                            return Err(M::Error::custom(
+                                "事务操作字段重复 (Duplicate transaction operation field)",
+                            ));
+                        }
+                        let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
+                        let value = serde_json::from_str(raw.get()).map_err(M::Error::custom)?;
+                        fields.insert(key, value);
+                    }
+                    serde_json::from_value(serde_json::Value::Object(fields))
+                        .map(Operation)
+                        .map_err(M::Error::custom)
+                }
+            }
+            de.deserialize_map(Fields)
+        }
+    }
+    Ok(Vec::<Operation>::deserialize(de)?
+        .into_iter()
+        .map(|op| op.0)
+        .collect())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

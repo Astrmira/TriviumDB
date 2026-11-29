@@ -11,20 +11,20 @@ use triviumdb::cognitive::*;
 
 #[test]
 fn dot_基础() {
-    assert!((dot(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]) - 32.0).abs() < 1e-6);
+    assert!((dot(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]).unwrap() - 32.0).abs() < 1e-6);
 }
 
 #[test]
 fn dot_零向量() {
-    assert_eq!(dot(&[0.0, 0.0], &[1.0, 2.0]), 0.0);
+    assert_eq!(dot(&[0.0, 0.0], &[1.0, 2.0]).unwrap(), 0.0);
 }
 
 #[test]
 fn 点积保留大乘积抵消后的有限结果() {
-    assert_eq!(dot(&[1e20, 1e20], &[1e20, -1e20]), 0.);
+    assert_eq!(dot(&[1e20, 1e20], &[1e20, -1e20]).unwrap(), 0.);
     let h = 2f32.powi(120);
     let m = 2f32.powi(60);
-    assert_eq!(dot(&[h, m, 1., -m, -h], &[1.; 5]), 1.);
+    assert_eq!(dot(&[h, m, 1., -m, -h], &[1.; 5]).unwrap(), 1.);
 }
 
 #[test]
@@ -55,13 +55,13 @@ fn l2_norm_零向量() {
 
 #[test]
 fn vec_sub_基础() {
-    let result = vec_sub(&[5.0, 3.0, 1.0], &[1.0, 1.0, 1.0]);
+    let result = vec_sub(&[5.0, 3.0, 1.0], &[1.0, 1.0, 1.0]).unwrap();
     assert_eq!(result, vec![4.0, 2.0, 0.0]);
 }
 
 #[test]
 fn vec_add_基础() {
-    let result = vec_add(&[1.0, 2.0], &[3.0, 4.0]);
+    let result = vec_add(&[1.0, 2.0], &[3.0, 4.0]).unwrap();
     assert_eq!(result, vec![4.0, 6.0]);
 }
 
@@ -82,7 +82,7 @@ fn mat_vec_mul_单位矩阵() {
     // 2×2 单位矩阵
     let identity = [1.0, 0.0, 0.0, 1.0];
     let v = [3.0, 5.0];
-    let result = mat_vec_mul(&identity, 2, 2, &v);
+    let result = mat_vec_mul(&identity, 2, 2, &v).unwrap();
     assert_eq!(result, vec![3.0, 5.0]);
 }
 
@@ -91,7 +91,7 @@ fn mat_vec_mul_一般情况() {
     // [[1,2],[3,4]] @ [1,1] = [3, 7]
     let m = [1.0, 2.0, 3.0, 4.0];
     let v = [1.0, 1.0];
-    let result = mat_vec_mul(&m, 2, 2, &v);
+    let result = mat_vec_mul(&m, 2, 2, &v).unwrap();
     assert!((result[0] - 3.0).abs() < 1e-6);
     assert!((result[1] - 7.0).abs() < 1e-6);
 }
@@ -259,4 +259,22 @@ fn nmf_1x1_退化情况() {
     assert_eq!(w.len(), 1);
     assert_eq!(h.len(), 1);
     assert!((w[0] * h[0] - 5.0).abs() < 0.5, "1×1 分解应接近原值");
+}
+
+#[test]
+fn 数学入口在尺寸不符时返回结构化错误() {
+    for error in [
+        dot(&[1.], &[]).unwrap_err(),
+        vec_add(&[1.], &[]).unwrap_err(),
+        vec_sub(&[], &[1.]).unwrap_err(),
+        mat_vec_mul(&[], 2, 1, &[1.]).unwrap_err(),
+        mat_vec_mul(&[0.], 1, 1, &[]).unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            triviumdb::TriviumError::DimensionMismatch { .. }
+        ));
+    }
+    assert!(mat_vec_mul(&[], usize::MAX, 2, &[]).is_err());
+    assert_eq!(mat_vec_mul(&[], 2, 0, &[]).unwrap(), [0., 0.]);
 }

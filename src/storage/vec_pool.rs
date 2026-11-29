@@ -9,7 +9,7 @@ use crate::error::{Result, TriviumError};
 use crate::storage::fs::robust_rename_and_sync;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// 分层向量池：将向量存储分为 mmap 基础层 + 内存增量层
 ///
@@ -25,8 +25,8 @@ pub struct VecPool<T: VectorType> {
     dim: usize,
 
     // ═══ 基础层：mmap MAP_PRIVATE copy-on-write ═══
-    /// 向量文件路径（数据库路径 + ".vec" 后缀）
-    vec_path: Option<PathBuf>,
+    /// 基础映射的文件身份，用于校验原地追加目标。
+    backing: Option<same_file::Handle>,
     /// MAP_PRIVATE 映射：读取来自文件，写入仅影响进程私有页
     mmap: Option<memmap2::MmapMut>,
     /// Windows 加载结束时复用同一文件身份建立冷映射，随后释放此临时句柄。
@@ -81,7 +81,7 @@ impl<T: VectorType> VecPool<T> {
     pub fn new(dim: usize) -> Self {
         Self {
             dim,
-            vec_path: None,
+            backing: None,
             mmap: None,
             #[cfg(windows)]
             startup_file: None,
@@ -125,48 +125,50 @@ impl<T: VectorType> VecPool<T> {
     /// 文件大小 = mmap_count × dim × size_of::<T>()
     pub fn open(vec_path: &Path, dim: usize, expected_count: usize) -> Result<Self> {
         let mut pool = Self::new(dim);
-        pool.vec_path = Some(vec_path.to_path_buf());
-
-        if vec_path.exists() && expected_count > 0 {
-            let file = std::fs::File::open(vec_path)?;
-            let file_len = usize::try_from(file.metadata()?.len())
-                .map_err(|_| TriviumError::CorruptedFile("向量文件大小超出平台寻址范围".into()))?;
-            let elem_size = std::mem::size_of::<T>();
-            let expected_size = expected_count
-                .checked_mul(dim)
-                .and_then(|size| size.checked_mul(elem_size))
-                .filter(|size| *size > 0)
-                .ok_or_else(|| TriviumError::CorruptedFile("向量映射几何无效或溢出".into()))?;
-
-            if file_len < expected_size {
-                return Err(TriviumError::CorruptedFile(format!(
-                    "向量文件大小不匹配 (Vec file size mismatch): 文件 {} 字节, 预期最少 {} 字节",
-                    file_len, expected_size
-                )));
-            }
-
-            if file_len > 0 {
-                let mmap = Self::map_file(&file, expected_size)?;
-                pool.mmap = Some(mmap);
-                #[cfg(windows)]
-                {
-                    pool.startup_file = Some(file);
-                }
-                pool.mmap_count = expected_count;
-
-                // 建立映射后立刻提交顺序预读建议：
-                // BruteForce 全量扫描是 TriviumDB 的主要访问模式，
-                // MADV_SEQUENTIAL 提示 OS 在读到第 N 页时就预读第 N+k 页，
-                // 有效隐藏 page fault 延迟（在数据集大于 L3 Cache 时收益显著）。
-                #[cfg(unix)]
-                if let Some(ref m) = pool.mmap {
-                    madvise(m, memmap2::Advice::Sequential);
+        let size = expected_count
+            .checked_mul(dim)
+            .and_then(|n| n.checked_mul(size_of::<T>()))
+            .filter(|_| dim > 0)
+            .ok_or_else(|| {
+                TriviumError::CorruptedFile("向量映射几何无效 (Invalid vector geometry)".into())
+            })?;
+        match std::fs::File::open(vec_path) {
+            Ok(file) => {
+                Self::check_length(&file, size)?;
+                if size > 0 {
+                    let mmap = Self::map_file(&file, size)?;
+                    #[cfg(unix)]
+                    madvise(&mmap, memmap2::Advice::Sequential);
+                    pool.mmap = Some(mmap);
+                    pool.mmap_count = expected_count;
+                    #[cfg(windows)]
+                    {
+                        pool.startup_file = Some(file.try_clone()?);
+                    }
+                    pool.backing = Some(same_file::Handle::from_file(file)?);
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && size == 0 => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(TriviumError::CorruptedFile(
+                    "缺少向量文件 (Missing vector file)".into(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
         }
 
         pool.invalidate_cache();
         Ok(pool)
+    }
+
+    fn check_length(file: &std::fs::File, expected: usize) -> Result<()> {
+        let actual = file.metadata()?.len();
+        if actual != expected as u64 {
+            return Err(TriviumError::CorruptedFile(format!(
+                "向量长度不匹配 (Vector length mismatch): {actual} != {expected}"
+            )));
+        }
+        Ok(())
     }
 
     fn map_file(file: &std::fs::File, length: usize) -> Result<memmap2::MmapMut> {
@@ -409,7 +411,7 @@ impl<T: VectorType> VecPool<T> {
             };
             self.delta = new_delta;
             self.mmap = None;
-            self.vec_path = None;
+            self.backing = None;
             self.mmap_count = 0;
             self.merged = Vec::new();
             self.merged_valid = false;
@@ -451,6 +453,7 @@ impl<T: VectorType> VecPool<T> {
 
         // ── 边界情况：无数据 ──
         if total == 0 {
+            self.backing = None;
             // P1 fix: 先释放 mmap，再删文件（Windows 强制锁定）
             self.mmap = None;
             self.mmap_count = 0;
@@ -470,7 +473,20 @@ impl<T: VectorType> VecPool<T> {
         //   1. 基础层无 COW 脏页（没有 delete/update 触碰过 mmap 区域）
         //   2. 存在已映射的基础层（不是首次写入）
         //   3. 有新增数据需要追加（delta 非空）
-        if !self.has_dirty_base && self.mmap.is_some() {
+        let existing = if !self.has_dirty_base && self.backing.is_some() {
+            match same_file::Handle::from_path(vec_path) {
+                Ok(handle) => Some(handle),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+        if let Some(existing) = existing
+            .as_ref()
+            .filter(|handle| Some(*handle) == self.backing.as_ref())
+        {
+            Self::check_length(existing.as_file(), self.mmap_bytes())?;
             if self.delta.is_empty() {
                 // 既无脏页也无新增，无需任何 I/O
                 return Ok((self.mmap_count, 0));
@@ -493,20 +509,25 @@ impl<T: VectorType> VecPool<T> {
     ///   - 单独使用 VecPool 不提供跨文件恢复，调用方必须负责发布协议。
     fn flush_append(&mut self, vec_path: &Path) -> Result<usize> {
         // 文件可能已在上一次失败中部分追加；此后由基础检查点与 WAL 恢复。
-        self.recovery_required = true;
         let append_count = self.delta_count();
         let elem_size = std::mem::size_of::<T>();
 
         // 1. 追加 delta 字节到现有 .vec 文件末尾
-        {
-            let mut file = OpenOptions::new()
-                .append(true)
-                .open(vec_path)
-                .map_err(TriviumError::Io)?;
-            let delta_bytes = bytemuck::cast_slice(&self.delta);
-            file.write_all(delta_bytes).map_err(TriviumError::Io)?;
-            file.sync_all().map_err(TriviumError::Io)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(vec_path)
+            .map_err(TriviumError::Io)?;
+        if Some(&same_file::Handle::from_file(file.try_clone()?)?) != self.backing.as_ref() {
+            return Err(TriviumError::CorruptedFile(
+                "向量文件身份已改变 (Vector file identity changed)".into(),
+            ));
         }
+        Self::check_length(&file, self.mmap_bytes())?;
+        self.recovery_required = true;
+        let delta_bytes = bytemuck::cast_slice(&self.delta);
+        file.write_all(delta_bytes).map_err(TriviumError::Io)?;
+        file.sync_all().map_err(TriviumError::Io)?;
 
         // 2. 释放旧 mmap（映射窗口固定，感知不到文件扩大后的新区域；
         //    同时满足 Windows 强制锁定：解映射后才能被 OS 正确感知文件长度变化）
@@ -514,15 +535,9 @@ impl<T: VectorType> VecPool<T> {
         self.mmap = None;
 
         // 3. 重新映射扩大后的完整文件
-        let file = std::fs::File::open(vec_path).map_err(TriviumError::Io)?;
         let expected_bytes = new_total * self.dim * elem_size;
-        let new_mmap = unsafe {
-            memmap2::MmapOptions::new()
-                .len(expected_bytes)
-                .map_copy(&file)
-                .map_err(TriviumError::Io)?
-        };
-        Self::validate_mapping(&new_mmap)?;
+        Self::check_length(&file, expected_bytes)?;
+        let new_mmap = Self::map_file(&file, expected_bytes)?;
         self.mmap = Some(new_mmap);
         self.mmap_count = new_total;
 
@@ -536,7 +551,7 @@ impl<T: VectorType> VecPool<T> {
         self.delta.clear();
         self.delta.shrink_to_fit();
 
-        self.vec_path = Some(vec_path.to_path_buf());
+        self.backing = Some(same_file::Handle::from_file(file)?);
         self.has_dirty_base = false;
         self.recovery_required = false;
         self.invalidate_cache();
@@ -557,11 +572,15 @@ impl<T: VectorType> VecPool<T> {
     fn flush_rewrite(&mut self, vec_path: &Path) -> Result<usize> {
         let total = self.total_count();
         let elem_size = std::mem::size_of::<T>();
-        let tmp_path = vec_path.with_extension("vec.tmp");
+        let parent = vec_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
 
         // 1. 写入临时文件（基础层 COW 页 + 增量层）
         {
-            let mut file = std::fs::File::create(&tmp_path)?;
+            let file = stage.as_file_mut();
 
             if let Some(ref mmap) = self.mmap {
                 // 基础层：从 COW 私有页读取（包含所有 delete/update 修改后的值）
@@ -580,22 +599,19 @@ impl<T: VectorType> VecPool<T> {
         // 2. 释放旧 mmap（P0 fix：Windows 强制锁定，映射存活时 rename 必定失败）
         //    COW 脏页数据已在步骤 1 写入 .tmp，释放安全。
         self.mmap = None;
+        self.backing = None;
 
         self.recovery_required = true;
 
         // 3. 原子替换
-        robust_rename_and_sync(&tmp_path, vec_path)?;
+        let staging = stage.into_temp_path();
+        robust_rename_and_sync(&staging, vec_path)?;
 
         // 4. 重新映射新文件
         let file = std::fs::File::open(vec_path)?;
         let expected_bytes = total * self.dim * elem_size;
-        let new_mmap = unsafe {
-            memmap2::MmapOptions::new()
-                .len(expected_bytes)
-                .map_copy(&file)
-                .map_err(TriviumError::Io)?
-        };
-        Self::validate_mapping(&new_mmap)?;
+        Self::check_length(&file, expected_bytes)?;
+        let new_mmap = Self::map_file(&file, expected_bytes)?;
         self.mmap = Some(new_mmap);
         self.mmap_count = total;
 
@@ -609,7 +625,7 @@ impl<T: VectorType> VecPool<T> {
         self.delta.clear();
         self.delta.shrink_to_fit();
 
-        self.vec_path = Some(vec_path.to_path_buf());
+        self.backing = Some(same_file::Handle::from_file(file)?);
         self.has_dirty_base = false;
         self.recovery_required = false;
         self.invalidate_cache();

@@ -1716,6 +1716,19 @@ async fn 导入按媒体类型对象形态和单份事实深度准入() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    for (id, depth, status) in [(9, 127, StatusCode::OK), (10, 128, StatusCode::BAD_REQUEST)] {
+        let operation = row(id, depth).replacen('{', r#"{"op":"insert","#, 1);
+        let body = format!(r#"{{"operations":[{operation}]}}"#);
+        let res = raw_request(
+            app.clone(),
+            "POST",
+            "/v1/transactions",
+            body.into_bytes(),
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(res.status(), status);
+    }
     let response = raw_request(app.clone(), "POST", path, row(1, 127).into_bytes(), &media).await;
     assert_eq!(response.status(), StatusCode::OK);
     let response = request(app, "GET", "/v1/nodes/1", None, &[]).await;
@@ -2237,7 +2250,7 @@ async fn ndjson导入失败保持事务原子性() {
 }
 
 #[tokio::test]
-async fn 向量和批量节点响应按编码后字节数拒绝超限结果() {
+async fn 节点图与检索响应按编码后字节数拒绝超限结果() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("response-limit.tdb");
     let config = Config {
@@ -2253,6 +2266,11 @@ async fn 向量和批量节点响应按编码后字节数拒绝超限结果() {
         for id in 1..=3 {
             db.insert_with_id(id, &[1., 0.], payload.clone()).unwrap();
         }
+        // 单节点和图分页也使用相同的编码上限，边元数据须计入实际输出。
+        for (target, label) in [(2, "a"), (2, "b"), (3, "c")] {
+            db.upsert_edge(1, target, label, 1., payload.clone())
+                .unwrap();
+        }
         db.close().unwrap();
     }
     let (app, shutdown) = triviumdb_server::build_app_with_shutdown(ServerConfig {
@@ -2264,6 +2282,9 @@ async fn 向量和批量节点响应按编码后字节数拒绝超限结果() {
     .unwrap();
     let vector = [1.0f32.to_le_bytes(), 0.0f32.to_le_bytes()].concat();
     for response in [
+        request(app.clone(), "GET", "/v1/nodes/1", None, &[]).await,
+        request(app.clone(), "GET", "/v1/nodes/1/neighbors", None, &[]).await,
+        request(app.clone(), "GET", "/v1/nodes/1/edges", None, &[]).await,
         raw_request(
             app.clone(),
             "POST",

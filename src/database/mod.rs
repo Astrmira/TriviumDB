@@ -448,15 +448,18 @@ impl<T: VectorType> PreparedQuiverBuild<T> {
             let pool = self
                 .resource_runtime
                 .pool(self.resource_runtime.parallelism())?;
-            let index = pool.install_task(Some(self._operation_guard.resource_task.id()), || {
-                MemTable::<T>::build_quiver_snapshot(self.snapshot, &self.config)
-            });
+            let control = crate::request::control().unwrap_or_default();
+            let index = pool
+                .install_task(Some(self._operation_guard.resource_task.id()), || {
+                    MemTable::<T>::build_quiver_snapshot(self.snapshot, &self.config, &control)
+                })?;
             #[cfg(feature = "test-hooks")]
             crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeQuiverPublish);
             let mut mt = write_or_recover(&self.memtable);
             mt.ensure_readable()?;
             let wal = lock_or_recover(&self.wal);
             wal.ensure_writable()?;
+            control.check()?;
             let published = mt.publish_quiver_if_current(source_generation, index);
             self.build_guard
                 .flight
@@ -525,7 +528,7 @@ impl<T: VectorType> QuiverBuildHandle<T> {
                 };
                 let workspace =
                     mt.reserve_instance_workspace(mt.quiver_build_peak_bytes(&config))?;
-                (mt.quiver_build_snapshot(), workspace, build_guard)
+                (mt.quiver_build_snapshot()?, workspace, build_guard)
             };
             let Some(snapshot) = snapshot else {
                 return Ok(None);
@@ -1620,20 +1623,22 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                     }
                 };
                 let workspace = mt.reserve_instance_workspace(mt.quiver_build_peak_bytes(&cfg))?;
-                (build_guard, workspace, mt.quiver_build_snapshot())
+                (build_guard, workspace, mt.quiver_build_snapshot()?)
             };
             if let Some(snapshot) = snapshot {
                 let source_generation = snapshot.generation;
+                let control = crate::request::control().unwrap_or_default();
                 let index = self
                     .resource_runtime
                     .pool(self.resource_runtime.parallelism())?
-                    .install(|| MemTable::<T>::build_quiver_snapshot(snapshot, &cfg));
+                    .install(|| MemTable::<T>::build_quiver_snapshot(snapshot, &cfg, &control))?;
                 #[cfg(feature = "test-hooks")]
                 crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeQuiverPublish);
                 let mut mt = write_or_recover(&self.memtable);
                 mt.ensure_readable()?;
                 let wal = lock_or_recover(&self.wal);
                 wal.ensure_writable()?;
+                control.check()?;
                 let published = mt.publish_quiver_if_current(source_generation, index);
                 build_guard
                     .flight
@@ -2484,15 +2489,16 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 let bytes = mt
                     .named_graphs
                     .projection_bytes()
-                    .saturating_add(mt.document_publications.deletion_workspace(id));
-                mt.ensure_additional_memory(self.memory_limit, bytes)?;
-                let _workspace = self.resource_runtime.reserve_workspace(bytes)?;
+                    .saturating_add(mt.document_publications.deletion_workspace(id))
+                    .saturating_add(mt.delete_decode_bytes(id)?);
+                let _workspace = mt.reserve_request_workspace(self.memory_limit, bytes)?;
+                let payload = mt.deletion_payload(id)?;
                 let mut named = mt.named_graphs.clone();
                 named.delete_node(id)?;
                 let mut documents = mt.document_publications.clone();
                 documents.delete_node(id);
                 self.apply_wal_entry(&mut mt, WalEntry::Delete::<T> { id }, write, |mt| {
-                    mt.delete(id)?;
+                    mt.delete_with_payload(id, payload)?;
                     mt.named_graphs = named;
                     mt.document_publications = documents;
                     Ok(())
@@ -3424,31 +3430,70 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             ).at_field("max_results"));
         }
         let mt = read_or_recover(&self.memtable);
-        let filter = if equalities.len() == 1 {
-            crate::filter::Filter::Eq(equalities[0].0.clone(), equalities[0].1.clone())
-        } else {
-            crate::filter::Filter::And(
-                equalities
-                    .iter()
-                    .map(|(field, value)| crate::filter::Filter::Eq(field.clone(), value.clone()))
-                    .collect(),
-            )
-        };
-        let plan =
-            crate::query::planner::plan_filter_with_limit(&filter, Some(max_results + 1), &mt);
-        if matches!(
-            plan.access_path,
-            crate::query::planner::AccessPath::FullNodeScan
-                | crate::query::planner::AccessPath::ColdPayloadScan
-        ) {
-            return Err(TriviumError::InvalidInput(
-                "等值查询没有可用属性索引，已拒绝全扫描 (No usable property index; full scan rejected)"
-                    .into(),
-            ));
+        mt.ensure_readable()?;
+        use crate::index::property::PropertyPosting;
+        let indexes = mt.property_indexes();
+        let mut bytes = equalities
+            .len()
+            .saturating_mul(size_of::<PropertyPosting>());
+        let mut workspace = mt.reserve_instance_workspace(bytes)?;
+        let mut postings = Vec::with_capacity(equalities.len());
+        for (field, value) in equalities {
+            crate::request::check_current()?;
+            if let Some(posting) = mt.property_posting(field, value) {
+                postings.push(posting);
+            } else if let Some(bitmap) = indexes.bitmap_posting(field, value) {
+                let Some(bitmap) = bitmap else {
+                    return Ok(Vec::new());
+                };
+                postings.push(PropertyPosting::Bitmap(bitmap));
+            }
         }
-        verified_property_matches(&mt, plan.candidates, max_results, |payload| {
-            filter.matches(payload)
-        })
+        postings.sort_unstable_by_key(PropertyPosting::len);
+        let mut result = Vec::new();
+        let mut verify = |id| -> Result<()> {
+            crate::request::check_current()?;
+            if mt.payload_matches(id, |payload| {
+                equalities.iter().all(|(k, v)| payload.get(k) == Some(v))
+            })? {
+                if result.len() == max_results {
+                    return Err(TriviumError::QueryRowBudgetExceeded {
+                        budget: max_results,
+                    });
+                }
+                if result.len() == result.capacity() {
+                    let grow = (result.capacity().max(4)).min(max_results - result.len());
+                    bytes = bytes.saturating_add(grow.saturating_mul(size_of::<NodeId>()));
+                    mt.resize_instance_workspace(&mut workspace, bytes)?;
+                    result.try_reserve_exact(grow).map_err(|e| {
+                        TriviumError::CapacityAllocationFailed {
+                            reason: e.to_string(),
+                        }
+                    })?;
+                }
+                result.push(id);
+            }
+            Ok(())
+        };
+        if let Some((first, rest)) = postings.split_first() {
+            'candidates: for id in first.ids() {
+                crate::request::check_current()?;
+                for posting in rest {
+                    crate::request::check_current()?;
+                    if !posting.contains(id) {
+                        continue 'candidates;
+                    }
+                }
+                verify(id)?;
+            }
+        } else if indexes
+            .visit_composite_ids(equalities, &mut verify)?
+            .is_none()
+        {
+            return Err(TriviumError::InvalidInput("等值查询没有可用属性索引，已拒绝全扫描 (No usable property index; full scan rejected)".into()));
+        }
+        result.sort_unstable();
+        Ok(result)
     }
 
     pub fn create_ngram_index(&mut self, field: &str) -> Result<()> {

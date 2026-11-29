@@ -932,7 +932,7 @@ impl<T: VectorType> MemTable<T> {
                 .saturating_sub(self.indices_to_ids.len()),
         );
         let slot_bytes = checked(
-            missing_slots.checked_mul(std::mem::size_of::<NodeId>() + std::mem::size_of::<u64>()),
+            missing_slots.checked_mul(size_of::<NodeId>() + size_of::<u64>() + size_of::<usize>()),
             "槽位数组",
         )?;
         let stats = self
@@ -1979,54 +1979,64 @@ impl<T: VectorType> MemTable<T> {
         self.build_quiver_impl(config);
     }
 
-    pub(crate) fn quiver_build_snapshot(&self) -> Option<QuiverBuildSnapshot> {
+    pub(crate) fn quiver_build_snapshot(&self) -> Result<Option<QuiverBuildSnapshot>> {
+        let control = crate::request::control().unwrap_or_default();
+        control.check()?;
         if crate::vector::is_binary_vector::<T>()
             || self.dim > crate::index::bq::MAX_BQ_DIM
             || self.vec_pool.total_count() == 0
             || self.payloads.is_empty()
         {
-            return None;
+            return Ok(None);
         }
         let mut signatures = Bq2Store::new(self.dim);
         signatures.reserve(self.payloads.len());
         let mut ids = Vec::with_capacity(self.payloads.len());
         let mut slots = Vec::with_capacity(self.payloads.len());
-        let mut sm = crate::index::quiver::sm::SmIndex::empty_routing(self.dim).ok()?;
+        let mut sm = crate::index::quiver::sm::SmIndex::empty_routing(self.dim)?;
         sm.reserve_routing(self.payloads.len());
         let mut buffer = Vec::with_capacity(self.dim);
         for (slot, &node_id) in self.indices_to_ids.iter().enumerate() {
+            control.check()?;
             if node_id == 0 || !self.payloads.contains_key(&node_id) {
                 continue;
             }
             if let Some(vector) = self.vec_pool.get(slot) {
                 buffer.clear();
                 buffer.extend(vector.iter().map(|v| v.to_f32()));
-                sm.push_routing_vector(&buffer, node_id).ok()?;
+                sm.push_routing_vector(&buffer, node_id)?;
                 signatures.push_from_vector(vector);
                 ids.push(node_id);
                 slots.push(slot);
             }
         }
-        (!ids.is_empty()).then_some(QuiverBuildSnapshot {
+        Ok((!ids.is_empty()).then_some(QuiverBuildSnapshot {
             generation: self.vector_generation,
             dim: self.dim,
             signatures,
             ids,
             slots,
             sm,
-        })
+        }))
     }
 
     pub(crate) fn build_quiver_snapshot(
         snapshot: QuiverBuildSnapshot,
         config: &QuIVerConfig,
-    ) -> QuIVer {
+        control: &crate::query::tql_executor::QueryControl,
+    ) -> Result<QuIVer> {
         #[cfg(feature = "test-hooks")]
         crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::QuiverBuildStarted);
+        control.check()?;
         let mut index = QuIVer::new(snapshot.dim, config);
-        index.batch_build_from_store(&snapshot.ids, &snapshot.slots, snapshot.signatures);
+        index.batch_build_from_store(
+            &snapshot.ids,
+            &snapshot.slots,
+            snapshot.signatures,
+            control,
+        )?;
         index.set_default_sm(snapshot.sm);
-        index
+        Ok(index)
     }
 
     pub(crate) fn publish_quiver_if_current(
@@ -2225,6 +2235,13 @@ impl<T: VectorType> MemTable<T> {
 
     pub(crate) fn get_payload_raw(&self, id: NodeId) -> Option<&[u8]> {
         self.payloads.raw(id)
+    }
+
+    pub(crate) fn delete_decode_bytes(&self, id: NodeId) -> Result<usize> {
+        if self.property_indexes.is_empty() || !self.contains(id) {
+            return Ok(0);
+        }
+        self.payload_query_peak(id)
     }
 
     pub(crate) fn payload_query_peak(&self, id: NodeId) -> Result<usize> {
@@ -2891,22 +2908,31 @@ impl<T: VectorType> MemTable<T> {
         value: &serde_json::Value,
     ) -> Option<CrossModalStats> {
         const MAX_SAMPLES: usize = 1024;
-        let encoded_value = serde_json::to_vec(value).ok()?;
-        let cache_key = (field.to_owned(), encoded_value);
-        if let Some((_, _, _, stats)) = self
-            .cross_modal_stats_cache
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&cache_key)
-            .filter(|(property, graph, vector, _)| {
-                *property == self.property_generation
-                    && *graph == self.graph_generation
-                    && *vector == self.vector_generation
+        let cache_key = (field
+            .len()
+            .saturating_add(super::payload_store::json_encoded_len(value).ok()?)
+            <= 4096)
+            .then(|| {
+                serde_json::to_vec(value)
+                    .ok()
+                    .map(|v| (field.to_owned(), v))
             })
+            .flatten();
+        if let Some(key) = &cache_key
+            && let Some((_, _, _, stats)) = self
+                .cross_modal_stats_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(key)
+                .filter(|(property, graph, vector, _)| {
+                    *property == self.property_generation
+                        && *graph == self.graph_generation
+                        && *vector == self.vector_generation
+                })
         {
             return Some(stats.clone());
         }
-        let ids = self.find_by_property_index(field, value)?;
+        let ids = self.find_by_property_index_limit(field, value, Some(MAX_SAMPLES))?;
         let sampled = ids.len().min(MAX_SAMPLES);
         if sampled == 0 {
             return None;
@@ -2960,11 +2986,16 @@ impl<T: VectorType> MemTable<T> {
                 generation: self.generation,
             }
         };
-        self.cross_modal_stats_cache
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                cache_key,
+        if let Some(key) = cache_key {
+            let mut cache = self
+                .cross_modal_stats_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if cache.len() >= 256 {
+                cache.pop_first();
+            }
+            cache.insert(
+                key,
                 (
                     self.property_generation,
                     self.graph_generation,
@@ -2972,6 +3003,7 @@ impl<T: VectorType> MemTable<T> {
                     stats.clone(),
                 ),
             );
+        }
         Some(stats)
     }
 
@@ -3052,9 +3084,34 @@ impl<T: VectorType> MemTable<T> {
 
     /// 删除节点：三层原子联删（向量标记为死区 + Payload移除 + 所有关联边清理）
     pub fn delete(&mut self, id: NodeId) -> Result<()> {
+        let _decode = self.reserve_instance_workspace(self.delete_decode_bytes(id)?)?;
+        self.delete_reserved(id)
+    }
+
+    pub(crate) fn deletion_payload(
+        &self,
+        id: NodeId,
+    ) -> Result<Option<std::sync::Arc<serde_json::Value>>> {
         if !self.payloads.contains_key(&id) {
             return Err(TriviumError::NodeNotFound(id));
         }
+        if self.property_indexes.is_empty() {
+            Ok(None)
+        } else {
+            self.try_get_payload(id)
+        }
+    }
+
+    pub(crate) fn delete_reserved(&mut self, id: NodeId) -> Result<()> {
+        let payload = self.deletion_payload(id)?;
+        self.delete_with_payload(id, payload)
+    }
+
+    pub(crate) fn delete_with_payload(
+        &mut self,
+        id: NodeId,
+        indexed_payload: Option<std::sync::Arc<serde_json::Value>>,
+    ) -> Result<()> {
         let document_bytes = if self.document_updates_paused {
             0
         } else {
@@ -3087,7 +3144,7 @@ impl<T: VectorType> MemTable<T> {
         }
 
         // 2. 属性索引清理（必须在 payload 移除之前）
-        if let Some(payload) = self.get_payload(id).map(|payload| (*payload).clone()) {
+        if let Some(payload) = indexed_payload {
             self.remove_from_property_index(id, &payload);
         }
 
@@ -3669,8 +3726,16 @@ impl<T: VectorType> MemTable<T> {
                 .mapped_graph
                 .as_ref()
                 .map_or(0, |graph| graph.heap_memory_bytes());
-        let index_bytes = self.indices_to_ids.len() * std::mem::size_of::<NodeId>()
-            + self.ids_to_indices.len()
+        // 每个槽位预留一个回收下标额度，删除无需从已耗尽的实例余额中再次申请。
+        // 空闲栈实际容量可能超过槽位预留，两者只计一次。
+        let free_capacity = self
+            .free_slots
+            .capacity()
+            .max(self.indices_to_ids.capacity());
+        let index_bytes = free_capacity * size_of::<usize>()
+            + self.fast_tags.capacity() * size_of::<u64>()
+            + self.indices_to_ids.capacity() * std::mem::size_of::<NodeId>()
+            + self.ids_to_indices.capacity()
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<usize>());
         let quiver_bytes = self
             .quiver_index

@@ -780,3 +780,41 @@ fn 构建属性索引中取消保留目录且同一实例可重试() {
         [("key", 1)]
     );
 }
+
+#[test]
+fn 自动建图在发布前取消后释放工作区并可重试() {
+    let _serial = test_serial_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("auto.tdb");
+    let mut db = isolated_graph(db_path);
+    let mut tx = db.begin_tx();
+    for id in 1..=triviumdb::storage::memtable::auto_quiver_node_threshold(1) as u64 {
+        tx.insert_with_id(id, &[1.], json!(null));
+    }
+    tx.commit().unwrap();
+    let request =
+        triviumdb::sdk::RequestContext::new("auto-build-cancel", Default::default(), false)
+            .unwrap();
+    let gate = triviumdb::test_hooks::pause_at_request(
+        ConcurrencyPoint::BeforeQuiverPublish,
+        request.request_id(),
+    );
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| request.run(|| db.search_ids(&[1.], &SearchConfig::default())));
+        gate.wait_until_arrived();
+        request.cancel();
+        drop(gate);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().code(),
+            "TDB_QUERY_CANCELLED"
+        );
+    });
+    assert_eq!(db.resource_stats().reserved_workspace_bytes, 0);
+    assert!(
+        db.prepare_auto_quiver_build()
+            .unwrap()
+            .unwrap()
+            .execute()
+            .unwrap()
+    );
+}

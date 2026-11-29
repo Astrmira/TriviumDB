@@ -561,12 +561,43 @@ impl<V> ArtMap<V> {
         output
     }
 
-    pub(crate) fn prefix_values(&self, prefix: &[u8]) -> Vec<&V> {
-        let mut output = Vec::new();
-        if let Some(root) = self.root.as_deref() {
-            collect_prefix_values(root, prefix, 0, &mut output);
+    pub(crate) fn visit_prefix<E>(
+        &self,
+        mut prefix: &[u8],
+        mut visit: impl FnMut(&V) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(mut node) = self.root.as_deref() else {
+            return Ok(());
+        };
+        loop {
+            let common = common_prefix(&node.prefix, prefix);
+            if common == prefix.len() {
+                break;
+            }
+            if common != node.prefix.len() {
+                return Ok(());
+            }
+            let Some(child) = node.children.get(prefix[common]) else {
+                return Ok(());
+            };
+            node = child;
+            prefix = &prefix[common + 1..];
         }
-        output
+        if let Some(entry) = &node.terminal {
+            visit(&entry.value)?;
+        }
+        let mut stack = vec![node.children.iter(false)];
+        while let Some(children) = stack.last_mut() {
+            if let Some((_, child)) = children.next() {
+                if let Some(entry) = &child.terminal {
+                    visit(&entry.value)?;
+                }
+                stack.push(child.children.iter(false));
+            } else {
+                stack.pop();
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
@@ -791,30 +822,6 @@ fn collect_prefix_entries<'a, V>(
     let edge = prefix[next_offset];
     if let Some(child) = node.children.get(edge) {
         collect_prefix_entries(child, prefix, next_offset + 1, output);
-    }
-}
-
-fn collect_prefix_values<'a, V>(
-    node: &'a ArtNode<V>,
-    prefix: &[u8],
-    offset: usize,
-    output: &mut Vec<&'a V>,
-) {
-    let Some(remaining) = prefix.get(offset..) else {
-        return;
-    };
-    let shared = common_prefix(&node.prefix, remaining);
-    if shared == remaining.len() {
-        collect_all_values(node, false, output, usize::MAX);
-        return;
-    }
-    if shared != node.prefix.len() {
-        return;
-    }
-    let next_offset = offset + shared;
-    let edge = prefix[next_offset];
-    if let Some(child) = node.children.get(edge) {
-        collect_prefix_values(child, prefix, next_offset + 1, output);
     }
 }
 
@@ -1059,11 +1066,12 @@ mod tests {
             reference.insert(key, value);
         }
         for prefix in [b"".as_slice(), b"a", b"ab", b"abc", b"abe", b"b"] {
-            let actual = art
-                .prefix_values(prefix)
-                .into_iter()
-                .copied()
-                .collect::<Vec<_>>();
+            let mut actual = Vec::new();
+            art.visit_prefix(prefix, |v| {
+                actual.push(*v);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
             let expected = reference
                 .iter()
                 .filter(|(key, _)| key.starts_with(prefix))

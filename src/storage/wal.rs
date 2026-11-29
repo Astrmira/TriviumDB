@@ -898,7 +898,7 @@ impl Wal {
                 crate::test_hooks::ConcurrencyPoint::BeforeWalReplace,
                 &path.to_string_lossy(),
             );
-            super::fs::robust_rename_and_sync(&stage, path)?;
+            super::fs::publish_marker_and_sync(&stage, path)?;
         } else {
             super::fs::rename_new(&stage, path)?;
             super::fs::sync_parent_directory(path)?;
@@ -912,8 +912,12 @@ impl Wal {
     /// BufWriter 的析构链（Arc<Mutex<Wal>>）而静默丢失。
     pub fn flush_writer(&mut self) {
         if let Some(ref mut writer) = self.writer {
-            let _ = writer.flush();
-            let _ = writer.get_ref().sync_all();
+            if let Err(error) = writer.flush() {
+                tracing::error!(operation = "wal_flush", %error, "WAL 缓冲写出失败 (WAL buffer flush failed)");
+            }
+            if let Err(error) = writer.get_ref().sync_all() {
+                tracing::error!(operation = "wal_sync", %error, "WAL 持久化失败 (WAL sync failed)");
+            }
         }
     }
 

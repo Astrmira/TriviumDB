@@ -6,6 +6,38 @@ use triviumdb::database::{Config, SearchConfig, StorageMode};
 use triviumdb::index::quiver::{BqNavigationScorer, QuIVer, QuIVerConfig, QuIVerSearchConfig};
 use triviumdb::{Database, VectorType};
 
+#[test]
+fn 混合搜索的零文本权重保留稠密分数与集合() {
+    let root = support::TestDir::new("zero-text-weight");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(1, &[1., 0.], json!(null)).unwrap();
+    db.insert_with_id(2, &[-1., 0.], json!(null)).unwrap();
+    db.index_text(2, "alpha").unwrap();
+    let cfg = SearchConfig {
+        top_k: 2,
+        expand_depth: 0,
+        min_score: 0.,
+        text_boost: 0.,
+        enable_text_hybrid_search: true,
+        ..Default::default()
+    };
+    for text in ["alpha", "unregistered"] {
+        for hits in [
+            db.search_hybrid(Some(text), Some(&[1., 0.]), &cfg).unwrap(),
+            db.search_hybrid_with_context(Some(text), Some(&[1., 0.]), &cfg)
+                .unwrap()
+                .0,
+        ] {
+            assert_eq!(
+                hits.into_iter()
+                    .map(|hit| (hit.id, hit.score))
+                    .collect::<Vec<_>>(),
+                [(1, 1.)]
+            );
+        }
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn 固定混合召回在词项倒排记录中取消并可重试() {

@@ -796,7 +796,7 @@ const hits = db.searchGraphFirst(
 
 TriviumDB 核心杀手锏：引入稀疏文本表示（BM25/AC自动机）与稠密向量（Dense Vector）构成双路融合召回锚定，再在第二阶段进行图谱激活扩散。这极大弥补了纯向量检索容易导致的专有名词幻觉（Hallucination）。
 
-AC 统计所有登记关键词在查询中的出现次数，包括重叠出现的词。例如，查询 `New York` 同时召回登记 `York` 和 `New York` 的节点。固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
+AC 统计所有登记关键词在查询中的出现次数，包括重叠出现的词。例如，查询 `New York` 同时召回登记 `York` 和 `New York` 的节点。固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。设为零时跳过文本召回，保留稠密候选和原始向量分数。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
 
 **Python：**
 ```python
@@ -1072,7 +1072,7 @@ let results = db.search_advanced(&query_vec, &config)?;
 | `enable_dpp` | `bool` | `false` | 启用 DPP 多样性采样 |
 | `dpp_quality_weight` | `f32` | `1.0` | DPP 质量权重幂次 |
 | `enable_text_hybrid_search`| `bool`| `false`| 是否开启 BM25/AC 双路混合搜索 |
-| `text_boost` | `f32` | `1.5` | 加权 RRF 中的稀疏排名权重；不再与余弦分数直接相加 |
+| `text_boost` | `f32` | `1.5` | 加权 RRF 中的稀疏排名权重，零表示关闭文本召回 |
 | `hybrid_alpha` | `number` | `0.7` | 混合检索中向量权重 (0~1)，(1-alpha) 为稀疏文本权重 |
 | `custom_query_text` | `str`| `None` | (可选) 手动传入用于文本匹配的原始文本 |
 | `force_brute_force` | `bool` | `false`| 强制使用暴力搜索，禁用 QuIVer 图索引（用于基准测试和需要精确结果的场景） |

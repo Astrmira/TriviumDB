@@ -352,7 +352,31 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
             if spread_budget <= 0.0 {
                 continue;
             }
-            let mut edges = Vec::new();
+            let mut edges: Vec<ExpansionEdge> = Vec::new();
+            let order = |left: &ExpansionEdge, right: &ExpansionEdge| {
+                right
+                    .weight
+                    .abs()
+                    .total_cmp(&left.weight.abs())
+                    .then_with(|| left.target_id.cmp(&right.target_id))
+                    .then_with(|| left.label.cmp(right.label))
+            };
+            let mut keep = |edge| {
+                let edge: ExpansionEdge = edge;
+                if edge.weight.is_finite()
+                    && edge.weight != 0.0
+                    && edge.weight.abs() >= min_edge_weight
+                    && expand_labels
+                        .is_none_or(|labels| labels.iter().any(|label| label == edge.label))
+                {
+                    edges.push(edge);
+                    if max_edges_per_node > 0 && edges.len() >= max_edges_per_node.saturating_mul(2)
+                    {
+                        edges.sort_by(order);
+                        edges.truncate(max_edges_per_node);
+                    }
+                }
+            };
             if matches!(
                 edge_direction,
                 EdgeDirection::Outgoing | EdgeDirection::Both
@@ -360,7 +384,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
                 for edge in db.get_edges(curr_id).unwrap_or_default() {
                     metrics.examined_edges = metrics.examined_edges.saturating_add(1);
                     admit(metrics)?;
-                    edges.push(ExpansionEdge {
+                    keep(ExpansionEdge {
                         target_id: edge.target_id,
                         label: &edge.label,
                         weight: edge.weight,
@@ -376,7 +400,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
                         metrics.examined_edges = metrics.examined_edges.saturating_add(1);
                         admit(metrics)?;
                         if !(matches!(edge_direction, EdgeDirection::Both) && *source == curr_id) {
-                            edges.push(ExpansionEdge {
+                            keep(ExpansionEdge {
                                 target_id: *source,
                                 label: &edge.label,
                                 weight: edge.weight,
@@ -385,21 +409,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
                     }
                 }
             }
-            edges.retain(|edge| {
-                edge.weight.is_finite()
-                    && edge.weight != 0.0
-                    && edge.weight.abs() >= min_edge_weight
-                    && expand_labels
-                        .is_none_or(|labels| labels.iter().any(|label| label == edge.label))
-            });
-            edges.sort_by(|left, right| {
-                right
-                    .weight
-                    .abs()
-                    .total_cmp(&left.weight.abs())
-                    .then_with(|| left.target_id.cmp(&right.target_id))
-                    .then_with(|| left.label.cmp(right.label))
-            });
+            edges.sort_by(order);
             if max_edges_per_node > 0 {
                 edges.truncate(max_edges_per_node);
             }

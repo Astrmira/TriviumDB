@@ -197,7 +197,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
                 memory_limit,
                 mt.quiver_build_peak_bytes(&quiver_config),
             )?;
-            mt.quiver_build_snapshot()
+            mt.quiver_build_snapshot()?
                 .map(|snapshot| (snapshot, guard, workspace))
         } else {
             None
@@ -205,13 +205,16 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     };
     if let Some((snapshot, _guard, _workspace)) = prepared {
         let source_generation = snapshot.generation;
+        let control = crate::request::control().unwrap_or_default();
         let index = runtime
             .pool(runtime.parallelism())?
-            .install(|| MemTable::<T>::build_quiver_snapshot(snapshot, &quiver_config));
+            .install(|| MemTable::<T>::build_quiver_snapshot(snapshot, &quiver_config, &control))?;
         #[cfg(feature = "test-hooks")]
         crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeQuiverPublish);
-        let published =
-            write_or_recover(memtable).publish_quiver_if_current(source_generation, index);
+        let mut mt = write_or_recover(memtable);
+        mt.ensure_readable()?;
+        control.check()?;
+        let published = mt.publish_quiver_if_current(source_generation, index);
         _guard
             .flight
             .published
@@ -231,9 +234,10 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         }
     };
     let noop_hook = (hook.as_ref() as &dyn std::any::Any).is::<NoopHook>();
+    let text_enabled = alpha.map_or(config.text_boost > 0.0, |weight| weight < 1.0);
     let pure_vector = noop_hook
         && config.expand_depth == 0
-        && !(config.enable_text_hybrid_search && query_text.is_some())
+        && !(text_enabled && config.enable_text_hybrid_search && query_text.is_some())
         && !(config.enable_advanced_pipeline
             && (config.enable_sparse_residual || config.enable_dpp));
     if pure_vector
@@ -395,7 +399,9 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         }
     } else {
         // QuIVer 构建已完成；精确回退直接读取基础层和增量层。
-        recall_text_ranked(&mt, config, query_text, &mut sparse_ranking)?;
+        if text_enabled {
+            recall_text_ranked(&mt, config, query_text, &mut sparse_ranking)?;
+        }
         let vector_recall_started = std::time::Instant::now();
         let vector_limit = if pure_vector {
             config.top_k
@@ -756,7 +762,7 @@ pub(super) fn fuse_rankings_rrf(
     sparse_weight: f32,
 ) {
     output.clear();
-    if sparse.is_empty() {
+    if sparse.is_empty() || sparse_weight <= 0.0 {
         output.extend(dense.iter().copied());
         return;
     }
@@ -1279,9 +1285,10 @@ mod tests {
     fn test_rrf单路保持稠密原始分数() {
         let dense = vec![(1, 0.91), (2, 0.42)];
         let mut fused = std::collections::HashMap::new();
-        fuse_rankings_rrf(&mut fused, &dense, &[], 1.0);
-        assert_eq!(fused[&1], 0.91);
-        assert_eq!(fused[&2], 0.42);
+        for (text, weight) in [(vec![], 1.0), (vec![(3, 100.0)], 0.0)] {
+            fuse_rankings_rrf(&mut fused, &dense, &text, weight);
+            assert_eq!(fused, dense.iter().copied().collect());
+        }
     }
 
     #[test]

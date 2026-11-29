@@ -77,10 +77,27 @@ pub struct PropertyKey(Vec<u8>);
 pub(crate) enum PropertyPosting<'a> {
     Heap(&'a [NodeId]),
     Mapped(&'a [[u8; 8]]),
+    Bitmap(&'a roaring::RoaringTreemap),
 }
 impl PropertyPosting<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Heap(ids) => ids.len(),
+            Self::Mapped(ids) => ids.len(),
+            Self::Bitmap(ids) => usize::try_from(ids.len()).unwrap_or(usize::MAX),
+        }
+    }
+    pub(crate) fn ids(&self) -> Box<dyn Iterator<Item = NodeId> + '_> {
+        match self {
+            Self::Heap(ids) => Box::new(ids.iter().copied()),
+            Self::Mapped(ids) => Box::new(ids.iter().map(|b| u64::from_le_bytes(*b))),
+            Self::Bitmap(ids) => Box::new(ids.iter()),
+        }
+    }
+
     pub(crate) fn contains(&self, id: NodeId) -> bool {
         match self {
+            Self::Bitmap(ids) => ids.contains(id),
             Self::Heap(ids) => ids.binary_search(&id).is_ok(),
             Self::Mapped(ids) => ids
                 .binary_search_by_key(&id, |bytes| u64::from_le_bytes(*bytes))
@@ -547,14 +564,11 @@ fn unique_key(payload: &Value, fields: &[String]) -> Result<Option<Vec<u8>>> {
     })
 }
 
-fn composite_prefix(
-    values: &HashMap<String, Value>,
-    fields: &[String],
-) -> Option<(Vec<u8>, usize)> {
+fn composite_prefix(values: &HashMap<&str, &Value>, fields: &[String]) -> Option<(Vec<u8>, usize)> {
     let mut bytes = Vec::new();
     let mut matched = 0usize;
     for field in fields {
-        let Some(value) = values.get(field) else {
+        let Some(value) = values.get(field.as_str()) else {
             break;
         };
         append_composite_part(&mut bytes, value)?;
@@ -1152,8 +1166,28 @@ impl PropertyIndexRegistry {
         &self,
         equalities: &[(String, Value)],
     ) -> Option<(Vec<String>, Vec<NodeId>)> {
-        let values = equalities.iter().cloned().collect::<HashMap<_, _>>();
-        let (definition, index, prefix, matched) = self
+        let mut ids = Vec::new();
+        let fields = self
+            .visit_composite_ids(equalities, |id| {
+                ids.push(id);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap_or_else(|e| match e {})?;
+        ids.sort_unstable();
+        ids.dedup();
+        Some((fields, ids))
+    }
+
+    pub(crate) fn visit_composite_ids<E>(
+        &self,
+        equalities: &[(String, Value)],
+        mut visit: impl FnMut(NodeId) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<Vec<String>>, E> {
+        let values = equalities
+            .iter()
+            .map(|(field, value)| (field.as_str(), value))
+            .collect::<HashMap<_, _>>();
+        let selected = self
             .composite_indexes
             .iter()
             .filter_map(|(definition, index)| {
@@ -1168,20 +1202,24 @@ impl PropertyIndexRegistry {
                     .cmp(&right.3)
                     .then_with(|| left.0.0.len().cmp(&right.0.0.len()))
                     .then_with(|| right.0.cmp(left.0))
-            })?;
-        let mut ids = if matched == definition.0.len() {
-            index.entries.get(&prefix).cloned().unwrap_or_default()
-        } else {
-            index
-                .entries
-                .prefix_values(&prefix)
-                .into_iter()
-                .flat_map(|posting| posting.iter().copied())
-                .collect()
+            });
+        let Some((definition, index, prefix, matched)) = selected else {
+            return Ok(None);
         };
-        ids.sort_unstable();
-        ids.dedup();
-        Some((definition.0[..matched].to_vec(), ids))
+        let mut posting = |ids: &Vec<NodeId>| {
+            for &id in ids {
+                visit(id)?;
+            }
+            Ok(())
+        };
+        if matched == definition.0.len() {
+            if let Some(ids) = index.entries.get(&prefix) {
+                posting(ids)?;
+            }
+        } else {
+            index.entries.visit_prefix(&prefix, &mut posting)?;
+        }
+        Ok(Some(definition.0[..matched].to_vec()))
     }
 
     pub fn composite_range_lookup(
@@ -1201,7 +1239,10 @@ impl PropertyIndexRegistry {
         {
             return None;
         }
-        let values = equalities.iter().cloned().collect::<HashMap<_, _>>();
+        let values = equalities
+            .iter()
+            .map(|(field, value)| (field.as_str(), value))
+            .collect::<HashMap<_, _>>();
         let (definition, index, prefix) = self
             .composite_indexes
             .iter()
@@ -1535,14 +1576,7 @@ impl PropertyIndexRegistry {
         limit: Option<usize>,
     ) -> Option<Vec<NodeId>> {
         let limit = limit.unwrap_or(usize::MAX);
-        Some(match self.posting(field, value)? {
-            PropertyPosting::Heap(ids) => ids[..ids.len().min(limit)].to_vec(),
-            PropertyPosting::Mapped(ids) => ids
-                .iter()
-                .take(limit)
-                .map(|id| u64::from_le_bytes(*id))
-                .collect(),
-        })
+        Some(self.posting(field, value)?.ids().take(limit).collect())
     }
 
     pub fn lookup(&self, field: &str, value: &Value) -> Option<Vec<NodeId>> {

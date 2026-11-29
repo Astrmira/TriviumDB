@@ -781,7 +781,7 @@ fn betweenness<T: VectorType>(
             }
         }
         targets.sort_unstable();
-        targets.dedup();
+        // Brandes 按边区分最短路径；平行边各贡献一条路径。
         adjacency.insert(id, targets);
     }
     let ids = nodes.iter().copied().collect::<Vec<_>>();
@@ -852,11 +852,11 @@ pub(crate) fn deterministic_label_propagation_view<T: VectorType>(
                 .into(),
         ));
     }
-    let mut adjacency = BTreeMap::<NodeId, Vec<(NodeId, f64)>>::new();
+    let mut adjacency = BTreeMap::<NodeId, BTreeMap<NodeId, f64>>::new();
     let mut examined = 0usize;
     for &source in nodes {
         crate::graph::budget::check_control(&control)?;
-        let mut targets = BTreeMap::<NodeId, f64>::new();
+        adjacency.entry(source).or_default();
         for edge in mt.get_edges(source).unwrap_or_default() {
             crate::graph::budget::check_control(&control)?;
             examined = examined.saturating_add(1);
@@ -871,30 +871,18 @@ pub(crate) fn deterministic_label_propagation_view<T: VectorType>(
                 && edge.weight > 0.0
                 && label_filter.is_none_or(|label| edge.label == label)
             {
-                *targets.entry(edge.target_id).or_insert(0.0) += edge.weight as f64;
+                *adjacency
+                    .entry(source)
+                    .or_default()
+                    .entry(edge.target_id)
+                    .or_default() += f64::from(edge.weight);
+                *adjacency
+                    .entry(edge.target_id)
+                    .or_default()
+                    .entry(source)
+                    .or_default() += f64::from(edge.weight);
             }
         }
-        adjacency.insert(source, targets.into_iter().collect());
-    }
-    // 社区检测使用无向投影；有向边的两个端点互为邻居，相反方向的平行边权会累加。
-    let directed = adjacency.clone();
-    for (&source, targets) in &directed {
-        crate::graph::budget::check_control(&control)?;
-        for &(target, weight) in targets {
-            crate::graph::budget::check_control(&control)?;
-            let reverse = adjacency.entry(target).or_default();
-            if let Some((_, existing)) =
-                reverse.iter_mut().find(|(neighbor, _)| *neighbor == source)
-            {
-                *existing += weight;
-            } else {
-                reverse.push((source, weight));
-            }
-        }
-    }
-    for targets in adjacency.values_mut() {
-        crate::graph::budget::check_control(&control)?;
-        targets.sort_by_key(|(target, _)| *target);
     }
     let mut labels = BTreeMap::from_iter(nodes.iter().map(|&id| (id, id)));
     let mut iterations = 0usize;
@@ -908,7 +896,7 @@ pub(crate) fn deterministic_label_propagation_view<T: VectorType>(
         for &node in nodes {
             crate::graph::budget::check_control(&control)?;
             let mut votes = BTreeMap::<NodeId, f64>::new();
-            for &(neighbor, weight) in &adjacency[&node] {
+            for (&neighbor, &weight) in &adjacency[&node] {
                 crate::graph::budget::check_control(&control)?;
                 *votes.entry(labels[&neighbor]).or_insert(0.0) += weight;
             }
