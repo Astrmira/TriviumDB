@@ -31,7 +31,7 @@ fn 点积保留大乘积抵消后的有限结果() {
 fn 等质量相同方向的精排在旋转后保留相同的四个候选() {
     for direction in [[1., 0.], [1., 3.], [-3., 1.]] {
         assert_eq!(
-            dpp_greedy(&vec![direction.to_vec(); 8], &[1.; 8], 4, 0.),
+            dpp_greedy(&vec![direction.to_vec(); 8], &[1.; 8], 4, 0.).unwrap(),
             [0, 1, 2, 3]
         );
     }
@@ -153,7 +153,7 @@ fn dpp_多样性选择() {
     ];
     let scores = vec![1.0, 0.9, 0.8];
 
-    let selected = dpp_greedy(&vecs, &scores, 2, 1.0);
+    let selected = dpp_greedy(&vecs, &scores, 2, 1.0).unwrap();
     assert_eq!(selected.len(), 2);
     assert_eq!(selected[0], 0, "最高分应被选中");
     assert_eq!(selected[1], 2, "DPP 应选多样化的而非高相似的");
@@ -163,7 +163,7 @@ fn dpp_多样性选择() {
 fn dpp_k等于n() {
     let vecs = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
     let scores = vec![1.0, 0.8];
-    let selected = dpp_greedy(&vecs, &scores, 2, 1.0);
+    let selected = dpp_greedy(&vecs, &scores, 2, 1.0).unwrap();
     assert_eq!(selected.len(), 2, "k=n 应选全部");
 }
 
@@ -171,7 +171,7 @@ fn dpp_k等于n() {
 fn dpp_k大于n() {
     let vecs = vec![vec![1.0, 0.0]];
     let scores = vec![1.0];
-    let selected = dpp_greedy(&vecs, &scores, 5, 1.0);
+    let selected = dpp_greedy(&vecs, &scores, 5, 1.0).unwrap();
     assert_eq!(selected.len(), 1, "k>n 时应返回全部 n 个");
 }
 
@@ -180,7 +180,7 @@ fn dpp_quality_weight为零_纯多样性() {
     let vecs = vec![vec![1.0, 0.0], vec![0.99, 0.1], vec![0.0, 1.0]];
     let scores = vec![1.0, 0.9, 0.1]; // 0.1 分很低但方向独特
 
-    let selected = dpp_greedy(&vecs, &scores, 2, 0.0);
+    let selected = dpp_greedy(&vecs, &scores, 2, 0.0).unwrap();
     assert_eq!(selected.len(), 2);
 }
 
@@ -194,7 +194,7 @@ fn dpp_大质量因子和大向量保持独立方向与稳定选择() {
         ];
         for score in [100.0, f32::MAX] {
             // 同分时先取编号 0，再取与其夹角更大的编号 2。
-            assert_eq!(dpp_greedy(&vectors, &[score; 3], 2, 10.0), [0, 2]);
+            assert_eq!(dpp_greedy(&vectors, &[score; 3], 2, 10.0).unwrap(), [0, 2]);
         }
     }
 }

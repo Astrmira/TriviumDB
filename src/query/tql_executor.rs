@@ -1236,6 +1236,7 @@ fn execute_pipeline_set<T: VectorType>(
         binding_scope.advance(stage, &query.pipeline[stage_index + 1..]);
         let stage_plan = (|| {
             if matches!(query.entry, QueryEntry::OptionalMatch { .. })
+                && !matches!(stage, PipelineStage::Rank(_))
                 && let Some(input) = stage.node_input()
             {
                 operators.push(Box::new(TqlBoundNodes {
@@ -1389,16 +1390,24 @@ fn execute_pipeline_set<T: VectorType>(
                                 label_filter: graph.label_filter.clone(),
                             },
                         )),
-                        GraphAlgorithmKind::Leiden => {
-                            operators.push(Box::new(crate::query::pipeline::LeidenOperator {
+                        GraphAlgorithmKind::Betweenness => {
+                            operators.push(Box::new(crate::query::pipeline::BetweennessOperator {
+                                mode,
+                                label_filter: graph.label_filter.clone(),
+                                sample_size: None,
+                            }))
+                        }
+                        GraphAlgorithmKind::Leiden => operators.push(Box::new(
+                            crate::query::pipeline::LeidenOperator {
                                 mode,
                                 config: crate::graph::leiden::LeidenConfig {
                                     min_community_size: 1,
                                     max_iterations: 32,
                                     compute_centroids: false,
                                 },
-                            }))
-                        }
+                            }
+                            .with_label(graph.label_filter.clone()),
+                        )),
                         GraphAlgorithmKind::Scc
                         | GraphAlgorithmKind::KCore
                         | GraphAlgorithmKind::ArticulationPoints
@@ -1441,12 +1450,15 @@ fn execute_pipeline_set<T: VectorType>(
                             ));
                         }
                         GraphAlgorithmKind::SaPpr => {
-                            operators.push(Box::new(crate::query::pipeline::SaPprOperator {
-                                max_depth: 4,
-                                restart_alpha: 0.15,
-                                labels: None,
-                                max_edges_per_node: 64,
-                                min_edge_weight: 0.0,
+                            operators.push(Box::new(crate::query::pipeline::ScopedSaPpr {
+                                mode,
+                                diffusion: crate::query::pipeline::SaPprOperator {
+                                    max_depth: 4,
+                                    restart_alpha: 0.15,
+                                    labels: graph.label_filter.clone().map(|label| vec![label]),
+                                    max_edges_per_node: 64,
+                                    min_edge_weight: 0.0,
+                                },
                             }))
                         }
                     }
@@ -1667,23 +1679,20 @@ fn execute_pipeline_set<T: VectorType>(
                 }
                 PipelineStage::Rank(rank) => {
                     // 与前一个 EXPAND 相邻时，已由 ExpandExactRerank 安全融合并执行，避免重复重排。
-                    let already_ranked = matches!(
-                        physical_stage(stage_index),
-                        Some(crate::query::cascades::PhysicalOperator::RankAlreadyOrdered)
-                    ) || matches!(
-                        stage_index.checked_sub(1).and_then(physical_stage),
-                        Some(crate::query::cascades::PhysicalOperator::ExpandExactRerank)
-                    );
-                    // 强制拆分时执行原始 RANK，融合计划的消除标记只用于实际融合路径。
-                    if disable_fusion || !already_ranked {
-                        operators.push(Box::new(crate::query::pipeline::ExactRerank {
-                            query: rank
-                                .vector
-                                .iter()
-                                .map(T::from_json_number)
-                                .collect::<Result<Vec<_>, _>>()?,
-                            top_k: Some(rank.top_k),
-                        }))
+                    let fused = stage_index.checked_sub(1).and_then(physical_stage)
+                        == Some(&crate::query::cascades::PhysicalOperator::ExpandExactRerank);
+                    if disable_fusion || !fused {
+                        operators.push(Box::new(TqlBoundRank {
+                            name: rank.var.clone(),
+                            rank: crate::query::pipeline::ExactRerank {
+                                query: rank
+                                    .vector
+                                    .iter()
+                                    .map(T::from_json_number)
+                                    .collect::<Result<_, _>>()?,
+                                top_k: Some(rank.top_k),
+                            },
+                        }));
                     }
                 }
             }
@@ -2885,10 +2894,10 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlScopeProj
             {
                 values.insert(MATCH_ROW.into(), RuntimeValue::Bool(true));
             }
-            if let Some(primary) = &self.primary
-                && let Some(RuntimeValue::Node(id)) = values.get(primary)
-            {
-                row.id = *id;
+            if let Some(primary) = &self.primary {
+                if let Some(RuntimeValue::Node(id)) = values.get(primary) {
+                    row.id = *id;
+                }
                 activate_projected_metrics(&mut row, primary, &values);
                 BoundMetric::clear_snapshot(primary, &mut values);
                 values.insert(CURRENT_BINDING.into(), RuntimeValue::Str(primary.clone()));
@@ -2903,6 +2912,68 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlScopeProj
             ));
         }
         Ok(output)
+    }
+}
+
+struct TqlBoundRank<T: VectorType> {
+    name: String,
+    rank: crate::query::pipeline::ExactRerank<T>,
+}
+
+impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlBoundRank<T> {
+    fn name(&self) -> &'static str {
+        "exact_rerank"
+    }
+
+    fn apply(
+        &self,
+        input: crate::query::pipeline::NodeSet,
+        context: &mut crate::query::pipeline::PipelineContext<'_, T>,
+    ) -> crate::Result<crate::query::pipeline::NodeSet> {
+        use crate::query::pipeline::NodeRow;
+        let name = self.name.as_str();
+        let target = |row: &NodeRow| match row.bindings.as_deref() {
+            Some(values) => match values.get(name) {
+                Some(RuntimeValue::Node(id)) => Some(*id),
+                _ => None,
+            },
+            None => (name == "_").then_some(row.id),
+        };
+        let key = BoundMetric::Similarity.key(name);
+        let quality = format!("{key}:approx");
+        let score = |row: &NodeRow| {
+            if current_binding(row) == name {
+                row.similarity.map(|s| s.value)
+            } else {
+                row.bindings.as_deref().and_then(|v| match v.get(&key) {
+                    Some(RuntimeValue::Float(score)) => Some(*score),
+                    _ => None,
+                })
+            }
+        };
+        self.rank.apply_by(
+            input,
+            context,
+            target,
+            |row, value| {
+                if current_binding(row) == name {
+                    row.document_score = None;
+                    row.similarity = Some(value);
+                } else if let Some(values) = row.bindings.as_mut() {
+                    let values = Arc::make_mut(values);
+                    values.remove(&quality);
+                    values.insert(key.clone(), RuntimeValue::Float(value.value));
+                }
+            },
+            |left, right| {
+                score(right)
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&score(left).unwrap_or(f64::NEG_INFINITY))
+                    .then_with(|| target(left).cmp(&target(right)))
+                    .then_with(|| left.id.cmp(&right.id))
+                    .then_with(|| crate::query::pipeline::compare_bindings(left, right))
+            },
+        )
     }
 }
 
@@ -3277,15 +3348,19 @@ fn eval_pipeline_row_predicate<T: VectorType>(
             &eval_pipeline_row_expr(right, row, mt),
         ),
         Predicate::DocFilter { var, filter } => {
-            let bound = var.as_ref().map_or(RuntimeValue::Node(row.id), |var| {
-                eval_pipeline_row_expr(&TqlExpr::Variable(var.clone()), row, mt)
-            });
+            let name = var.as_deref().unwrap_or_else(|| current_binding(row));
+            let implicit = RuntimeValue::Node(row.id);
+            let bound = match row.bindings.as_deref() {
+                Some(values) => values.get(name),
+                None if name == "_" => Some(&implicit),
+                None => None,
+            };
             match bound {
-                RuntimeValue::Node(id) => mt
-                    .get_payload(id)
+                Some(RuntimeValue::Node(id)) => mt
+                    .get_payload(*id)
                     .is_some_and(|payload| filter.matches(&payload)),
-                RuntimeValue::Edge(edge) => filter.matches(&edge_json(&edge)),
-                RuntimeValue::Json(value) => filter.matches(&value),
+                Some(RuntimeValue::Edge(edge)) => filter.matches(&edge_json(edge)),
+                Some(RuntimeValue::Json(value)) => filter.matches(value),
                 _ => false,
             }
         }

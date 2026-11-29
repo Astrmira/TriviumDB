@@ -738,6 +738,8 @@ ORDER BY sim DESC LIMIT 10
 
 可组合阶段包括 `EXPAND`、`FILTER/WHERE`、`RANK`、PageRank、WCC、SCC、K-Core、Articulation Points、Triangle Count、Local Clustering Coefficient、HITS、Harmonic Centrality、Node Similarity、Degree/Betweenness、Leiden、Label Propagation、SA-PPR、`TEXT BM25/AC/HYBRID`、`RESIDUAL`、`DIVERSIFY`、`TOPICS`、`SA_PPR_CONFIG`、`WEIGHTED_PATHS`、`YEN_PATHS`、`ALL_PATHS`、`SHORTEST_PATHS`、`UNION/INTERSECT/EXCEPT` 与 `ITERATE`。每阶段接受预算切片，并在 EXPLAIN 中暴露成本、预计行数、临时字节和物理实现。
 
+每个 `RANK a BY VECTOR ... TOP k` 对变量 `a` 独立计分并取前 `k` 行。扩展后仍可按起点排名，通过 `similarity(a)` 取回起点分数。`SA_PPR` 按指定的子图模式与标签扩散；`LEIDEN ... LABEL` 只用该标签的边计算社区。`BETWEENNESS ... AS z` 的分数通过 `graph_score(z)` 读取。
+
 WITH 在执行位置对每行求值并保存带类型的投影快照。同一 WITH 的所有右值读取进入该阶段时的作用域，再同时安装别名；后续 WITH 仅保留显式投影的列。表达式递归检查全部变量，标量重命名保留标量类型。
 
 普通投影和过滤保留匹配行的重数。例如两个节点之间有两条不同标签的边，`MATCH (a)-[]->(b) WITH a,b RETURN COUNT(*)` 计为两行。非聚合的 `RETURN DISTINCT a.id, b.id` 按完整的有序数对去重，同一来源指向不同目标时各保留一行。集合运算按节点与绑定身份合并。

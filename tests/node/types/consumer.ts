@@ -30,6 +30,8 @@ export function inspectRequestContext(database: TriviumDB): void {
   database.searchAdvanced([1, 0], { exact: 'true' });
   // @ts-expect-error 批量精确开关使用布尔值。
   database.searchBatch([[1, 0]], 5, 1, undefined, 1);
+  let calls = 0;
+  database.setHook({ onPreSearch() { calls++; }, onPostSearch() { calls++; } });
   database.setHook({ onRerank: () => null });
   database.setHook({ onRerank: hits => hits });
   // @ts-expect-error 同步 Hook 拒绝 Promise 返回值。

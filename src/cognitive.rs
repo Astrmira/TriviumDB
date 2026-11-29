@@ -171,10 +171,11 @@ fn fista_wide<E>(
 
     // 先扩宽分量再相乘，使极大和极小的有限输入共用同一个求解过程。
     let wide_dot = |left: &[f32], right: &[f32]| -> f64 {
-        left.iter()
-            .zip(right)
-            .map(|(&x, &y)| f64::from(x) * f64::from(y))
-            .sum()
+        crate::vector::sum_products(
+            left.iter()
+                .zip(right)
+                .map(|(&x, &y)| f64::from(x) * f64::from(y)),
+        )
     };
     let mut gram = vec![0.0; m * m];
     for i in 0..m {
@@ -204,7 +205,8 @@ fn fista_wide<E>(
     for _ in 0..max_iter {
         check()?;
         for (i, row) in gram.chunks_exact(m).enumerate() {
-            let projected: f64 = row.iter().zip(&y).map(|(g, v)| g * v).sum();
+            let projected: f64 =
+                crate::vector::sum_products(row.iter().zip(&y).map(|(g, v)| g * v));
             let step = y[i] + (target[i] - projected) / lip;
             next[i] = (step.abs() - threshold).max(0.0).copysign(step);
         }
@@ -238,15 +240,18 @@ pub fn dpp_greedy(
     scores: &[f32],    // (N,)
     k: usize,
     quality_weight: f32,
-) -> Vec<usize> {
+) -> crate::Result<Vec<usize>> {
+    check_dimension(vecs.len(), scores.len())?;
+    if let Some(first) = vecs.first() {
+        for row in vecs {
+            check_dimension(first.len(), row.len())?;
+        }
+    }
     let scores = scores
         .iter()
         .map(|&score| f64::from(score))
         .collect::<Vec<_>>();
-    dpp_greedy_wide(vecs, &scores, k, quality_weight, || {
-        Ok::<(), std::convert::Infallible>(())
-    })
-    .unwrap_or_else(|never| match never {})
+    dpp_greedy_wide(vecs, &scores, k, quality_weight, || Ok(()))
 }
 
 pub(crate) fn dpp_greedy_wide<E>(
@@ -565,7 +570,17 @@ pub fn nmf_analyze_query(
     h_flat: &[f32], // (k, d)
     k: usize,
     d: usize,
-) -> (f32, usize, f32, Vec<f32>) {
+) -> crate::Result<(f32, usize, f32, Vec<f32>)> {
+    check_dimension(d, query.len())?;
+    let cells = k.checked_mul(d).ok_or_else(|| {
+        crate::TriviumError::InvalidInput("矩阵尺寸溢出 (Matrix dimensions overflow)".into())
+    })?;
+    check_dimension(cells, h_flat.len())?;
+    if d == 0 || k == 0 {
+        return Err(crate::TriviumError::InvalidInput(
+            "主题数与维度必须为正 (Topic count and dimension must be positive)".into(),
+        ));
+    }
     let q_abs: Vec<f64> = query.iter().map(|&x| f64::from(x).abs()).collect();
     let mut raw_scores = vec![0.0f64; k];
     for (ki, score) in raw_scores.iter_mut().enumerate() {
@@ -617,5 +632,5 @@ pub fn nmf_analyze_query(
         f32::from(diff > 0.0)
     };
 
-    (semantic_depth, topic_coverage, novelty, q_topics)
+    Ok((semantic_depth, topic_coverage, novelty, q_topics))
 }

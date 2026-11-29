@@ -831,3 +831,37 @@ fn 缺失图的空值响应遵守四字节编码额度() {
     );
     db.close().unwrap();
 }
+
+#[test]
+fn 命名图协议外壳不占用元数据深度额度() {
+    use serde_json::{Value, json};
+    use triviumdb::named_graph::NamedGraphLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deep.tdb");
+    let path = path.to_str().unwrap();
+    let mut db = triviumdb::Database::<f32>::open(path, 2).unwrap();
+    let nested = |n: usize| (0..n).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    for depth in [126, 127, 128] {
+        let request=json!({"operation":"put","graph":{"graph_id":format!("g{depth}"),"metadata":nested(depth),"members":[],"edges":[]}}).to_string();
+        let result = triviumdb::sdk::named_graphs::request(&mut db, &request);
+        if depth == 128 {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+        }
+    }
+    db.close().unwrap();
+    let db = triviumdb::Database::<f32>::open(path, 2).unwrap();
+    for depth in [126, 127] {
+        let graph = db
+            .get_named_graph(&format!("g{depth}"), &NamedGraphLimits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(graph.graph.metadata, nested(depth));
+    }
+    assert!(
+        db.get_named_graph("g128", &NamedGraphLimits::default())
+            .unwrap()
+            .is_none()
+    );
+}

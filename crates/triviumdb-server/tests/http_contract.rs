@@ -2332,7 +2332,7 @@ async fn 二进制f32向量检索与边界校验() {
         "POST",
         "/v1/search/vector?top_k=2&min_score=0.9&force_brute_force=true",
         bytes,
-        &[("content-type", "application/vnd.triviumdb.vector+f32")],
+        &[("content-type", "Application/Vnd.Triviumdb.Vector+F32")],
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);

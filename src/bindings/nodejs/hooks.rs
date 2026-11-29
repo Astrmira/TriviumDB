@@ -75,7 +75,7 @@ impl JsNativeHook {
                 return None;
             }
         };
-        match function.call(value.into()) {
+        match function.apply(object, value.into()) {
             Ok(result) => result.0,
             Err(error) => {
                 ctx.error = Some(format!(

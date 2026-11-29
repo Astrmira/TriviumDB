@@ -164,6 +164,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     memtable: &Arc<RwLock<MemTable<T>>>,
     quiver_builds: &super::QuiverBuilds,
     memory_limit: usize,
+    prepare_ann: impl FnOnce() -> Result<()>,
     hook: &Arc<dyn SearchHook>,
     query_text: Option<&str>,
     query_vector: Option<&[T]>,
@@ -175,19 +176,78 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     crate::request::check_current()?;
     #[cfg(feature = "test-hooks")]
     crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeSearchReadLock);
-    let runtime = read_or_recover(memtable).resource_runtime().clone();
-    let quiver_config = crate::index::quiver::QuIVerConfig::default();
+    let (runtime, dim) = {
+        let mt = read_or_recover(memtable);
+        mt.ensure_readable()?;
+        (mt.resource_runtime().clone(), mt.dim())
+    };
     let mut safe_cfg = config.clone();
+    sanitize_config::<T>(&mut safe_cfg, dim)?;
+    if let Some(query) = query_vector {
+        crate::vector::validate_query_vector(query, dim)?;
+    }
+    let noop_hook = (hook.as_ref() as &dyn std::any::Any).is::<NoopHook>();
+    let has_context = context.is_some();
+    let collect_observations = has_context || !noop_hook;
+    let mut local_context = HookContext::new();
+    let ctx = context.unwrap_or(&mut local_context);
+    let mut query_vec_f32 = Vec::new();
+    let mut hooked_query = None;
+    if collect_observations {
+        query_vec_f32 = query_vector
+            .into_iter()
+            .flatten()
+            .map(|x| x.to_f32())
+            .collect();
+        let t0 = std::time::Instant::now();
+        call_hook(memtable, || {
+            hook.on_pre_search(&mut query_vec_f32, &mut safe_cfg, ctx)
+        })?;
+        ctx.record_timing("hook_pre_search", t0.elapsed());
+        check_hook_error(ctx)?;
+        crate::request::check_current()?;
+    }
+    if ctx.abort {
+        return Ok(PipelineOutput::empty());
+    }
+    if !noop_hook {
+        if safe_cfg.enable_refractory_fatigue && !config.enable_refractory_fatigue {
+            return Err(crate::TriviumError::InvalidInput(
+                "Hook 启用疲劳需要调用方显式授权 (Enabling fatigue in a hook requires caller opt-in)".into(),
+            ).at_field("enable_refractory_fatigue"));
+        }
+        sanitize_config::<T>(&mut safe_cfg, dim)?;
+        if let Some(original) = query_vector {
+            validate_hooked_query(&query_vec_f32, dim)?;
+            if crate::vector::is_binary_vector::<T>() {
+                if original
+                    .iter()
+                    .map(|x| x.to_f32())
+                    .ne(query_vec_f32.iter().copied())
+                {
+                    return Err(crate::TriviumError::InvalidInput("u64 查询保持原始位模式，浮点 Hook 查询改写不适用于二进制指纹 (u64 queries preserve their original bits; floating-point hook query rewriting is unavailable for binary fingerprints)".into()));
+                }
+            } else {
+                let converted: Vec<T> = query_vec_f32.iter().map(|&v| T::from_f32(v)).collect();
+                crate::vector::validate_query_vector(&converted, dim)?;
+                hooked_query = Some(converted);
+            }
+        }
+    }
+    let config = &safe_cfg;
+    let query_vector = hooked_query
+        .as_deref()
+        .or(query_vector)
+        .filter(|_| alpha != Some(0.0));
+    if query_vector.is_some() && !config.force_brute_force {
+        prepare_ann()?;
+    }
+    let quiver_config = crate::index::quiver::QuIVerConfig::default();
     let prepared = {
         let mt = read_or_recover(memtable);
         mt.ensure_readable()?;
-        sanitize_config::<T>(&mut safe_cfg, mt.dim())?;
-        if let Some(query) = query_vector {
-            crate::vector::validate_query_vector(query, mt.dim())?;
-        }
         // 精确请求直接扫描存储向量，自动建图仅服务当前需要 ANN 的向量请求。
-        if alpha != Some(0.0)
-            && query_vector.is_some()
+        if query_vector.is_some()
             && !config.force_brute_force
             && mt.auto_quiver_build_needed()
             && let Ok(guard) =
@@ -233,7 +293,6 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
             mt.resident_memory_bytes()
         }
     };
-    let noop_hook = (hook.as_ref() as &dyn std::any::Any).is::<NoopHook>();
     let text_enabled = alpha.map_or(config.text_boost > 0.0, |weight| weight < 1.0);
     let pure_vector = noop_hook
         && config.expand_depth == 0
@@ -241,8 +300,8 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         && !(config.enable_advanced_pipeline
             && (config.enable_sparse_residual || config.enable_dpp));
     if pure_vector
-        && context.is_none()
-        && let Some(query) = query_vector.filter(|_| alpha != Some(0.0))
+        && !has_context
+        && let Some(query) = query_vector
     {
         let mut combined_hits =
             vector_recall_hits(&mt, &safe_cfg, query, safe_cfg.top_k, true, None)?;
@@ -281,75 +340,9 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         });
     }
 
-    let collect_observations = context.is_some() || !noop_hook;
-    let mut local_context = HookContext::new();
-    let ctx = context.unwrap_or(&mut local_context);
-
-    // ═══════════════════════════════════════════════════════
-    //  L0: 容错与防御式编程 (Sanity Checks)
-    // ═══════════════════════════════════════════════════════
-    let dim = mt.dim();
-
-    // ═══════════════════════════════════════════════════════
-    // 🔌 Hook #1: on_pre_search — 查询预处理
-    // ═══════════════════════════════════════════════════════
-    let mut query_vec_f32: Vec<f32> = query_vector
-        .map(|qv| qv.iter().map(|x| x.to_f32()).collect())
-        .unwrap_or_default();
-    let original_hook_query = crate::vector::is_binary_vector::<T>().then(|| query_vec_f32.clone());
-    {
-        let t0 = std::time::Instant::now();
-        call_hook(memtable, || {
-            hook.on_pre_search(&mut query_vec_f32, &mut safe_cfg, ctx)
-        })?;
-        ctx.record_timing("hook_pre_search", t0.elapsed());
-        check_hook_error(ctx)?;
-    }
-
-    crate::request::check_current()?;
-
-    // 如果 Hook 请求提前终止管线，直接返回空结果
-    if ctx.abort {
-        return Ok(PipelineOutput::empty());
-    }
-
-    if safe_cfg.enable_refractory_fatigue && !config.enable_refractory_fatigue {
-        return Err(crate::TriviumError::InvalidInput(
-            "Hook 启用疲劳需要调用方显式授权 (Enabling fatigue in a hook requires caller opt-in)"
-                .into(),
-        )
-        .at_field("enable_refractory_fatigue"));
-    }
-    sanitize_config::<T>(&mut safe_cfg, dim)?;
     let _query_workspace = (!pure_vector)
         .then(|| reserve_candidate_workspace(&mt, mt.node_count(), None))
         .transpose()?;
-    if query_vector.is_some() {
-        validate_hooked_query(&query_vec_f32, dim)?;
-    }
-
-    // 如果 Hook 修改了查询向量，需要转回泛型 T
-    if original_hook_query
-        .as_ref()
-        .is_some_and(|original| original != &query_vec_f32)
-    {
-        return Err(crate::TriviumError::InvalidInput("u64 查询保持原始位模式，浮点 Hook 查询改写不适用于二进制指纹 (u64 queries preserve their original bits; floating-point hook query rewriting is unavailable for binary fingerprints)".into()));
-    }
-    let hooked_query: Vec<T> =
-        if let Some(original) = query_vector.filter(|_| crate::vector::is_binary_vector::<T>()) {
-            original.to_vec()
-        } else {
-            query_vec_f32.iter().map(|&x| T::from_f32(x)).collect()
-        };
-    let query_vector: Option<&[T]> = if query_vector.is_some() {
-        crate::vector::validate_query_vector(&hooked_query, dim)?;
-        Some(&hooked_query)
-    } else {
-        None
-    };
-
-    let query_vector = query_vector.filter(|_| alpha != Some(0.0));
-    let config = &safe_cfg;
     if collect_observations {
         ctx.record_observation("estimated_heap_bytes", mt.estimated_memory_bytes() as u64);
         ctx.record_observation("mmap_vector_bytes", mt.mmap_vector_bytes() as u64);
@@ -483,6 +476,10 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     // ═══════════════════════════════════════════════════════
     // 🔌 Hook #3: on_post_recall — 召回后处理
     // ═══════════════════════════════════════════════════════
+    if !noop_hook {
+        seed_map.clear();
+        seed_map.extend(anchor_hits.iter().map(|hit| (hit.id, hit.score)));
+    }
     {
         let t0 = std::time::Instant::now();
         call_hook(memtable, || hook.on_post_recall(&mut anchor_hits, ctx))?;
@@ -497,14 +494,21 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     // 补充 Payload 并构建种子集
     let mut seeds = anchor_hits;
     if !noop_hook {
-        // Hook 可以替换节点；先释放旧副本，再按实际节点准入并读取。
-        seeds.retain_mut(|hit| {
-            hit.payload = serde_json::Value::Null;
-            mt.contains(hit.id)
-        });
-        let bytes = hit_payload_bytes(&mt, seeds.iter().map(|hit| hit.id), seeds.capacity())?;
+        seeds.retain(|hit| mt.contains(hit.id));
+        // 原种子保留 Hook 修改的内容；新加入的节点按实际身份装载。
+        let bytes = cloned_hit_bytes(seeds.iter()).saturating_add(hit_payload_bytes(
+            &mt,
+            seeds
+                .iter()
+                .map(|h| h.id)
+                .filter(|id| !seed_map.contains_key(id)),
+            0,
+        )?);
         result_workspace.resize_result(bytes, resident(), memory_limit)?;
-        for hit in &mut seeds {
+        for hit in seeds
+            .iter_mut()
+            .filter(|hit| !seed_map.contains_key(&hit.id))
+        {
             crate::request::check_current()?;
             hit.payload = (*mt
                 .try_get_payload(hit.id)?
@@ -523,7 +527,10 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         check_hook_error(ctx)?;
     }
 
-    let semantic = seeds.iter().take(config.top_k);
+    let semantic = seeds
+        .iter()
+        .filter(|hit| hit.score >= config.min_score)
+        .take(config.top_k);
     let _semantic_workspace =
         mt.reserve_request_workspace(memory_limit, cloned_hit_bytes(semantic.clone()))?;
     let semantic_hits = semantic.cloned().collect();
@@ -534,6 +541,24 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     // ═══════════════════════════════════════════════════════
     let t_graph = std::time::Instant::now();
     let mut fatigue = crate::graph::traversal::FatigueDelta::default();
+    let _seed_payload_workspace = if !noop_hook && config.expand_depth > 0 {
+        Some(mt.reserve_request_workspace(
+            memory_limit,
+            cloned_hit_bytes(seeds.iter()).saturating_add(seeds.len().saturating_mul(64)),
+        )?)
+    } else {
+        None
+    };
+    let seed_payloads = if !noop_hook && config.expand_depth > 0 {
+        Some(
+            seeds
+                .iter_mut()
+                .map(|hit| (hit.id, Arc::new(std::mem::take(&mut hit.payload))))
+                .collect::<std::collections::HashMap<_, _>>(),
+        )
+    } else {
+        None
+    };
     let mut expanded = crate::graph::traversal::expand_graph_with_labels_checked(
         &*mt,
         seeds,
@@ -551,17 +576,25 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         crate::graph::traversal::finite_diffusion_score,
         crate::request::check_current,
         |scores| {
-            let bytes = hit_payload_bytes(
-                &mt,
-                scores
-                    .iter()
-                    .map(|&(id, _)| id)
-                    .filter(|&id| mt.contains(id)),
-                scores.len(),
-            )?;
+            let mut bytes = scores.len().saturating_mul(size_of::<SearchHit>());
+            for &(id, _) in scores {
+                crate::request::check_current()?;
+                if let Some(payload) = seed_payloads.as_ref().and_then(|values| values.get(&id)) {
+                    bytes = bytes
+                        .saturating_add(crate::storage::payload_store::query_clone_peak(payload));
+                } else if mt.contains(id) {
+                    bytes = bytes.saturating_add(mt.payload_query_peak(id)?);
+                }
+            }
             result_workspace.resize_result(bytes, resident(), memory_limit)
         },
-        |id| mt.try_get_payload(id),
+        |id| match seed_payloads
+            .as_ref()
+            .and_then(|payloads| payloads.get(&id))
+        {
+            Some(payload) => Ok(Some(Arc::clone(payload))),
+            None => mt.try_get_payload(id),
+        },
     )?;
     ctx.record_timing("graph_expand", t_graph.elapsed());
 
@@ -587,6 +620,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         })?;
     }
 
+    expanded.retain(|hit| hit.score >= config.min_score);
     let graph = expanded
         .iter()
         .filter(|hit| !semantic_ids.contains(&hit.id))
@@ -631,6 +665,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         check_hook_error(ctx)?;
     }
 
+    expanded.retain(|hit| hit.score >= config.min_score);
     let retained = if include_payload {
         cloned_hit_bytes(expanded.iter()).saturating_add(
             (expanded.capacity() - expanded.len()).saturating_mul(size_of::<SearchHit>()),
@@ -1218,6 +1253,7 @@ fn execute_pipeline<T: VectorType>(
         memtable,
         quiver_builds,
         0,
+        || Ok(()),
         hook,
         query_text,
         query_vector,
@@ -1967,6 +2003,67 @@ mod tests {
         let results =
             execute_pipeline(&mt, &builds(), &hook, None, Some(&query), &cfg, &mut ctx).unwrap();
         assert!(results.is_empty(), "abort=true 时应返回空结果");
+    }
+
+    #[test]
+    fn 预处理可跳过索引准备并保留召回后编辑() {
+        struct Edit(bool);
+        impl SearchHook for Edit {
+            fn on_pre_search(
+                &self,
+                _: &mut Vec<f32>,
+                cfg: &mut SearchConfig,
+                ctx: &mut HookContext,
+            ) {
+                ctx.abort = self.0;
+                cfg.force_brute_force = true;
+            }
+            fn on_post_recall(&self, hits: &mut Vec<SearchHit>, _: &mut HookContext) {
+                for hit in hits {
+                    hit.payload["adjusted"] = true.into();
+                }
+            }
+            fn on_pre_graph_expand(&self, hits: &mut Vec<SearchHit>, _: &mut HookContext) {
+                assert!(hits.iter().all(|hit| hit.payload["adjusted"] == true));
+            }
+        }
+        let mt = wrap(make_memtable(
+            2,
+            &[(1, vec![1., 0.], serde_json::json!({"original":1}))],
+        ));
+        for abort in [true, false] {
+            for depth in [0, 1] {
+                let hook: Arc<dyn SearchHook> = Arc::new(Edit(abort));
+                let config = SearchConfig {
+                    expand_depth: depth,
+                    ..default_config()
+                };
+                let hits = execute_pipeline_with_limit(
+                    &mt,
+                    &builds(),
+                    0,
+                    || panic!("意外准备索引"),
+                    &hook,
+                    None,
+                    Some(&[1., 0.]),
+                    &config,
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap()
+                .combined_hits;
+                if abort {
+                    assert!(hits.is_empty());
+                } else {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(
+                        hits[0].payload,
+                        serde_json::json!({"original":1,"adjusted":true})
+                    );
+                }
+            }
+        }
     }
 
     #[test]

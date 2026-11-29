@@ -185,6 +185,7 @@ pub(crate) fn expand_graph_with_labels_checked<T: crate::VectorType, E>(
         max_edges_per_node,
         min_edge_weight,
         edge_direction,
+        None,
         fatigue,
         narrow,
         |_| check(),
@@ -269,6 +270,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
     max_edges_per_node: usize,
     min_edge_weight: f32,
     edge_direction: EdgeDirection,
+    allowed: Option<&std::collections::BTreeSet<crate::NodeId>>,
     fatigue: &mut FatigueDelta,
     narrow: impl Fn(f64) -> Result<f32, E>,
     mut admit: impl FnMut(TraversalMetrics) -> Result<(), E>,
@@ -363,7 +365,8 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
             };
             let mut keep = |edge| {
                 let edge: ExpansionEdge = edge;
-                if edge.weight.is_finite()
+                if allowed.is_none_or(|ids| ids.contains(&edge.target_id))
+                    && edge.weight.is_finite()
                     && edge.weight != 0.0
                     && edge.weight.abs() >= min_edge_weight
                     && expand_labels
@@ -453,11 +456,11 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
                     db.facts()
                         .get_vector(edge.target_id)
                         .map(|target_vec| {
-                            let dot: f64 = bias
-                                .iter()
-                                .zip(target_vec.iter())
-                                .map(|(b, v)| f64::from(*b) * f64::from(v.to_f32()))
-                                .sum();
+                            let dot = crate::vector::sum_products(
+                                bias.iter()
+                                    .zip(target_vec.iter())
+                                    .map(|(b, v)| f64::from(*b) * f64::from(v.to_f32())),
+                            );
                             1.0 / (1.0 + (-dot * scale).exp())
                         })
                         .unwrap_or(1.0)

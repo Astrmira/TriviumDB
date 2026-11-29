@@ -518,7 +518,8 @@ fn 失败的有状态查询保留下一次扩散分数() {
     let search = SearchConfig {
         top_k: 2,
         expand_depth: 1,
-        min_score: 0.8,
+        // 排除零相似度种子，同时保留再次扩散后两个正分数。
+        min_score: 0.01,
         force_brute_force: true,
         enable_refractory_fatigue: true,
         ..Default::default()
@@ -1285,4 +1286,30 @@ fn 实例预算在检索解码和解析身份复制前生效() {
             .len(),
         65536
     );
+}
+
+#[test]
+fn 预处理的配置决定本次文本召回() {
+    use triviumdb::{HookContext, SearchConfig, SearchHook};
+    struct EnableText;
+    impl SearchHook for EnableText {
+        fn on_pre_search(&self, _: &mut Vec<f32>, cfg: &mut SearchConfig, _: &mut HookContext) {
+            cfg.text_boost = 1.;
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        triviumdb::Database::<f32>::open(dir.path().join("text.tdb").to_str().unwrap(), 2).unwrap();
+    db.insert_with_id(1, &[1., 0.], serde_json::json!({}))
+        .unwrap();
+    db.index_text(1, "needle").unwrap();
+    db.set_hook(EnableText).unwrap();
+    let config = SearchConfig {
+        text_boost: 0.,
+        expand_depth: 0,
+        enable_text_hybrid_search: true,
+        ..Default::default()
+    };
+    let hits = db.search_hybrid(Some("needle"), None, &config).unwrap();
+    assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1]);
 }

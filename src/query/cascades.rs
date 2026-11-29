@@ -714,11 +714,8 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
                 }],
             ),
         };
-        if matches!(stage, PipelineStage::Expand(_))
-            && matches!(
-                query.pipeline.get(stage_index + 1),
-                Some(PipelineStage::Rank(_))
-            )
+        if let PipelineStage::Expand(expand) = stage
+            && matches!(query.pipeline.get(stage_index + 1), Some(PipelineStage::Rank(rank)) if rank.var == expand.output)
         {
             let mut fused = alternatives[0].clone();
             fused.operator = PhysicalOperator::ExpandExactRerank;
@@ -732,22 +729,18 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
             alternatives.push(fused);
         }
         if matches!(stage, PipelineStage::Rank(_))
-            && stages.last().is_some_and(|previous| {
-                previous.properties.ordering == OrderingProperty::SimilarityDesc
-                    && previous.properties.exactness == ExactnessProperty::Exact
+            && stages.last().is_some_and(|prev| {
+                prev.operator == PhysicalOperator::ExpandExactRerank
+                    && prev.stage_index == stage_index.checked_sub(1)
             })
         {
-            alternatives.push(PhysicalAlternative {
-                operator: PhysicalOperator::RankAlreadyOrdered,
-                estimated_cost: 0.0,
-                estimated_rows: input_rows,
-                temp_bytes: 0,
-                vector_page_reads: 0,
-                payload_page_reads: 0,
-                graph_page_reads: 0,
-                exact: true,
-                materialized: false,
-            });
+            let mut fused_rank = alternatives[0].clone();
+            fused_rank.operator = PhysicalOperator::RankAlreadyOrdered;
+            fused_rank.estimated_cost = 0.;
+            fused_rank.vector_page_reads = 0;
+            fused_rank.temp_bytes = 0;
+            fused_rank.materialized = false;
+            alternatives.insert(0, fused_rank);
         }
         let best = alternatives
             .iter()
@@ -1063,7 +1056,7 @@ fn planned(
     PlannedStage {
         stage_index,
         operator: alternative.operator.clone(),
-        properties: properties_for(&alternative.operator),
+        properties: properties_for(alternative),
         estimated_rows: alternative.estimated_rows,
         estimated_cost: alternative.estimated_cost,
         temp_bytes: alternative.temp_bytes,
@@ -1153,35 +1146,43 @@ fn pages(bytes: usize) -> usize {
 }
 
 fn downstream_requires_similarity(query: &TqlQuery, start: usize) -> bool {
-    query.pipeline[start..].iter().any(|stage| match stage {
-        PipelineStage::With(with) => with
-            .items
-            .iter()
-            .any(|item| expr_has_similarity(&item.expr)),
-        PipelineStage::Filter(predicate) => predicate_has_similarity(predicate),
-        PipelineStage::Rank(_) => true,
-        PipelineStage::Expand(_)
-        | PipelineStage::GraphAlgorithm(_)
-        | PipelineStage::Diversify(_)
-        | PipelineStage::Residual(_)
-        | PipelineStage::Topics(_)
-        | PipelineStage::SaPpr(_)
-        | PipelineStage::AllPaths(_)
-        | PipelineStage::ShortestPaths(_)
-        | PipelineStage::WeightedPaths(_)
-        | PipelineStage::YenPaths(_)
-        | PipelineStage::NodeSimilarity(_)
-        | PipelineStage::SetCombine(_)
-        | PipelineStage::Iterate(_) => false,
-    }) || query
-        .order_by
+    let stages = &query.pipeline[start..];
+    let stop = stages
         .iter()
-        .any(|order| expr_has_similarity(&order.expr))
-        || matches!(&query.returns, ReturnClause::Expressions(items) if items.iter().any(|item| match &item.kind {
-            ReturnExprKind::Scalar(expr) => expr_has_similarity(expr),
-            ReturnExprKind::Aggregate(_, inner) => return_kind_has_similarity(inner),
-            _ => false,
-        }))
+        .position(|stage| matches!(stage, PipelineStage::Rank(_) | PipelineStage::Expand(_)));
+    stages[..stop.unwrap_or(stages.len())]
+        .iter()
+        .any(|stage| match stage {
+            PipelineStage::With(with) => with
+                .items
+                .iter()
+                .any(|item| expr_has_similarity(&item.expr)),
+            PipelineStage::Filter(predicate) => predicate_has_similarity(predicate),
+            PipelineStage::Rank(_) => false,
+            PipelineStage::Expand(_)
+            | PipelineStage::GraphAlgorithm(_)
+            | PipelineStage::Diversify(_)
+            | PipelineStage::Residual(_)
+            | PipelineStage::Topics(_)
+            | PipelineStage::SaPpr(_)
+            | PipelineStage::AllPaths(_)
+            | PipelineStage::ShortestPaths(_)
+            | PipelineStage::WeightedPaths(_)
+            | PipelineStage::YenPaths(_)
+            | PipelineStage::NodeSimilarity(_)
+            | PipelineStage::SetCombine(_)
+            | PipelineStage::Iterate(_) => false,
+        })
+        || stop.is_none()
+            && (query
+                .order_by
+                .iter()
+                .any(|order| expr_has_similarity(&order.expr))
+                || matches!(&query.returns, ReturnClause::Expressions(items) if items.iter().any(|item| match &item.kind {
+                    ReturnExprKind::Scalar(expr) => expr_has_similarity(expr),
+                    ReturnExprKind::Aggregate(_, inner) => return_kind_has_similarity(inner),
+                    _ => false,
+                })))
 }
 
 fn return_kind_has_similarity(kind: &ReturnExprKind) -> bool {
@@ -1597,18 +1598,13 @@ fn collect_predicate_fields(predicate: &Predicate, output: &mut Vec<String>) {
     }
 }
 
-fn properties_for(operator: &PhysicalOperator) -> PhysicalProperties {
-    let (ordering, exactness, materialization, score, path) = match operator {
+fn properties_for(alternative: &PhysicalAlternative) -> PhysicalProperties {
+    let operator = &alternative.operator;
+    let (ordering, score, path) = match operator {
         PhysicalOperator::DocumentTextSearch
         | PhysicalOperator::DocumentExactSearch
         | PhysicalOperator::DocumentAnnSearch => (
             OrderingProperty::Unordered,
-            if *operator == PhysicalOperator::DocumentAnnSearch {
-                ExactnessProperty::Approximate
-            } else {
-                ExactnessProperty::Exact
-            },
-            MaterializationProperty::Materialized,
             ScoreProperty::Document,
             PathProperty::Unavailable,
         ),
@@ -1616,8 +1612,6 @@ fn properties_for(operator: &PhysicalOperator) -> PhysicalProperties {
         | PhysicalOperator::PelorusExactSearch
         | PhysicalOperator::ExactRerankHeap => (
             OrderingProperty::SimilarityDesc,
-            ExactnessProperty::Exact,
-            MaterializationProperty::Materialized,
             ScoreProperty::ExactSimilarity,
             PathProperty::Unavailable,
         ),
@@ -1625,8 +1619,6 @@ fn properties_for(operator: &PhysicalOperator) -> PhysicalProperties {
         | PhysicalOperator::PelorusVectorSearch
         | PhysicalOperator::AnnExactRerank => (
             OrderingProperty::SimilarityDesc,
-            ExactnessProperty::Approximate,
-            MaterializationProperty::Materialized,
             ScoreProperty::ApproximateSimilarity,
             PathProperty::Unavailable,
         ),
@@ -1637,8 +1629,6 @@ fn properties_for(operator: &PhysicalOperator) -> PhysicalProperties {
         | PhysicalOperator::GraphExpandLabelDirectory
         | PhysicalOperator::GraphFirstSource => (
             OrderingProperty::NodeId,
-            ExactnessProperty::Exact,
-            MaterializationProperty::Materialized,
             ScoreProperty::Graph,
             PathProperty::Unavailable,
         ),
@@ -1647,37 +1637,37 @@ fn properties_for(operator: &PhysicalOperator) -> PhysicalProperties {
         | PhysicalOperator::YenKShortestPaths
         | PhysicalOperator::NodeSimilarity => (
             OrderingProperty::NodeId,
-            ExactnessProperty::Exact,
-            MaterializationProperty::Materialized,
             ScoreProperty::Graph,
             PathProperty::Available,
         ),
         PhysicalOperator::ExpandExactRerank => (
             OrderingProperty::SimilarityDesc,
-            ExactnessProperty::Exact,
-            MaterializationProperty::Materialized,
             ScoreProperty::ExactSimilarity,
             PathProperty::Unavailable,
         ),
         PhysicalOperator::RankAlreadyOrdered => (
             OrderingProperty::SimilarityDesc,
-            ExactnessProperty::Exact,
-            MaterializationProperty::Streaming,
             ScoreProperty::ExactSimilarity,
             PathProperty::Unavailable,
         ),
         _ => (
             OrderingProperty::NodeId,
-            ExactnessProperty::Exact,
-            MaterializationProperty::Streaming,
             ScoreProperty::None,
             PathProperty::Unavailable,
         ),
     };
     PhysicalProperties {
         ordering,
-        exactness,
-        materialization,
+        exactness: if alternative.exact {
+            ExactnessProperty::Exact
+        } else {
+            ExactnessProperty::Approximate
+        },
+        materialization: if alternative.materialized {
+            MaterializationProperty::Materialized
+        } else {
+            MaterializationProperty::Streaming
+        },
         available_columns: BTreeSet::from(["node_id".to_owned(), "payload".to_owned()]),
         score,
         path,

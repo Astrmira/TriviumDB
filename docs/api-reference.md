@@ -847,7 +847,7 @@ for hit in &results {
 | `min_score` | `float` | `0.0` | 相似度下限，包含边界值；需要负余弦结果时显式设置负值 |
 | `exact` | `bool` | `False` | Python 关键字参数，选择基于数据库存储向量的全量精确召回 |
 
-Rust `SearchConfig` 与 Python／Node 的普通、批量、分组、上下文、高级及混合搜索默认阈值统一为 `0.0`。显式设置的阈值按调用参数执行。Rust 普通 `search` 的 `min_score` 为必填参数。
+Rust `SearchConfig` 与 Python／Node 的普通、批量、分组、上下文、高级及混合搜索默认阈值统一为 `0.0`。固定检索管线同时用该下限筛选召回种子和返回命中，图扩散与重排后的分数也需达到下限。Rust 普通 `search` 的 `min_score` 为必填参数。
 
 精确召回复用现有检索管线，继续执行 Payload 过滤、稳定排序、Top-K 和配置中的图扩散、文本融合及 Hook。纯向量精确 Top-K 使用 `expand_depth=0` 并关闭高级处理。精确召回从原始向量事实读取，已有压缩重排配置下也使用数据库存储的向量精度。
 

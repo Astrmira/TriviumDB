@@ -375,10 +375,13 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
         let old:DocumentWrite<f32>=serde_json::from_value(json!({"source_id":"note.txt","source_revision":"file-1","parser_id":"manual","content":"old","root":{"id":"10","vector":[0,1]},"blocks":[]})).unwrap();
         let old = db.put_document(old, None).unwrap();
         let id = "3dc0b6d9-0543-42e8-a292-5e466d67d1ab";
-        let start = begin(id, "10", "new 猫", json!(old.revision));
+        let start = begin(&id.to_uppercase(), "10", "new 猫", json!(old.revision));
         let first = request(&mut db, start.clone());
         assert_eq!(first["next_sequence"], 0);
-        assert_eq!(request(&mut db, start), first);
+        assert_eq!(
+            request(&mut db, begin(id, "10", "new 猫", json!(old.revision))),
+            first
+        );
         let batch = json!({"operation":"append_upload","upload_id":id,"batch":{"sequence":0,"content":"new ","blocks":[{"key":"p","kind":"paragraph","start_byte":0,"end_byte":7,"node":{"id":"20","vector":[1,1],"payload":{"chunk":1}}}]}});
         let ack = request(&mut db, batch.clone());
         assert_eq!(ack["next_sequence"], 1);
@@ -392,7 +395,12 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
         db.flush().unwrap();
         db.close().unwrap();
         let mut db = Database::<f32>::open_with_config(&path, config(mode)).unwrap();
-        assert_eq!(db.document_upload_status(id).unwrap().next_sequence, 1);
+        assert_eq!(
+            db.document_upload_status(&id.to_uppercase())
+                .unwrap()
+                .next_sequence,
+            1
+        );
         assert_eq!(db.get_document(10).unwrap().unwrap(), old);
         request(
             &mut db,
@@ -400,7 +408,7 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
         );
         let published = request(
             &mut db,
-            json!({"operation":"publish_upload","upload_id":id}),
+            json!({"operation":"publish_upload","upload_id":id.to_uppercase()}),
         );
         assert_eq!(published["content"], "new 猫");
         assert_eq!(db.all_node_ids().unwrap(), [10, 20]);
@@ -420,7 +428,11 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
             serde_json::to_value(db.get_document(10).unwrap()).unwrap(),
             published
         );
-        assert!(db.document_upload_status(id).unwrap().visible);
+        assert!(
+            db.document_upload_status(&id.to_uppercase())
+                .unwrap()
+                .visible
+        );
         db.delete(10).unwrap();
         assert!(db.list_document_uploads(None).unwrap().is_empty());
         db.flush().unwrap();

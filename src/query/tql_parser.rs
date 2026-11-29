@@ -903,6 +903,7 @@ impl TqlParser {
                         | "degree"
                         | "label_propagation"
                         | "leiden"
+                        | "betweenness"
                         | "sa_ppr"
                         | "scc"
                         | "k_core"
@@ -986,6 +987,7 @@ impl TqlParser {
                     "degree" => GraphAlgorithmKind::Degree,
                     "label_propagation" => GraphAlgorithmKind::LabelPropagation,
                     "leiden" => GraphAlgorithmKind::Leiden,
+                    "betweenness" => GraphAlgorithmKind::Betweenness,
                     "sa_ppr" => GraphAlgorithmKind::SaPpr,
                     "scc" => GraphAlgorithmKind::Scc,
                     "k_core" => GraphAlgorithmKind::KCore,
@@ -1339,18 +1341,17 @@ impl TqlParser {
                     }),
                 );
             }
-            if self.at(&TqlToken::Where) {
-                self.advance();
-                let predicate = self.parse_predicate()?;
-                self.push_stage(
-                    &mut stages,
-                    &mut stage_mark,
-                    PipelineStage::Filter(predicate),
-                );
-            }
-            if self.at(&TqlToken::Rank) {
-                let rank = self.parse_rank_clause()?;
-                self.push_stage(&mut stages, &mut stage_mark, PipelineStage::Rank(rank));
+            // 连续过滤和排名都属于当前管线，每一级独立记录范围、绑定和 TOP。
+            loop {
+                let stage = match self.peek() {
+                    TqlToken::Where => {
+                        self.advance();
+                        PipelineStage::Filter(self.parse_predicate()?)
+                    }
+                    TqlToken::Rank => PipelineStage::Rank(self.parse_rank_clause()?),
+                    _ => break,
+                };
+                self.push_stage(&mut stages, &mut stage_mark, stage);
             }
         }
         Ok(stages)
@@ -2950,8 +2951,7 @@ fn validate_pipeline_scope_origin(
                             "WITH 引用了未定义变量 {var} (WITH references undefined variable {var})"
                         ));
                     }
-                    let is_node =
-                        matches!(&item.expr, TqlExpr::Variable(var) if scope.contains(var));
+                    let is_node = is_node_projection(&item.expr, &|var| scope.contains(var));
                     let inserted = if is_node {
                         next.insert(item.alias.clone())
                     } else {

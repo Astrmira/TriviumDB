@@ -755,10 +755,10 @@ async fn search_vector(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    if headers
+    if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        != Some("application/vnd.triviumdb.vector+f32")
+        .is_some_and(|media| media.eq_ignore_ascii_case("application/vnd.triviumdb.vector+f32"))
     {
         return Err(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,

@@ -574,7 +574,7 @@ fn COV4_22_nmf_analyze_query() {
 
     // 聚焦查询
     let (depth, coverage, novelty, topics) =
-        nmf_analyze_query(&[1.0, 0.0, 0.0, 0.0], &h_flat, k, d);
+        nmf_analyze_query(&[1.0, 0.0, 0.0, 0.0], &h_flat, k, d).unwrap();
     assert!(depth > 0.0, "聚焦应有正深度: {}", depth);
     assert!(coverage >= 1);
     eprintln!(
@@ -583,16 +583,16 @@ fn COV4_22_nmf_analyze_query() {
     );
 
     // 均匀查询
-    let (d2, c2, _, _) = nmf_analyze_query(&[1.0, 1.0, 1.0, 0.0], &h_flat, k, d);
+    let (d2, c2, _, _) = nmf_analyze_query(&[1.0, 1.0, 1.0, 0.0], &h_flat, k, d).unwrap();
     assert!(d2 < depth);
     assert!(c2 >= coverage);
 
     // 新颖查询
-    let (_, _, n3, _) = nmf_analyze_query(&[0.0, 0.0, 0.0, 1.0], &h_flat, k, d);
+    let (_, _, n3, _) = nmf_analyze_query(&[0.0, 0.0, 0.0, 1.0], &h_flat, k, d).unwrap();
     assert!(n3 > 0.0, "新颖查询应有正新颖度: {}", n3);
 
     // 零向量
-    let _ = nmf_analyze_query(&[0.0, 0.0, 0.0, 0.0], &h_flat, k, d);
+    let _ = nmf_analyze_query(&[0.0, 0.0, 0.0, 0.0], &h_flat, k, d).unwrap();
 }
 
 // ════════════════════════════════════════════════════════════════

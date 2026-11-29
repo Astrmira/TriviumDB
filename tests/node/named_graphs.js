@@ -53,6 +53,11 @@ function runNamedGraphs(root, { TriviumDB } = require('../..')) {
       return true
     })
     assert.deepEqual(request({ operation: 'get', graph_id: '事件图' }), remaining)
+    let metadata = null
+    for (let level = 0; level < 127; level++) metadata = [metadata]
+    assert.deepEqual(request({ operation: 'put', graph: { graph_id: 'deep', metadata } }).metadata, metadata)
+    assert.throws(() => request({ operation: 'put', graph: { graph_id: 'too-deep', metadata: [metadata] } }),
+      error => error.code === 'TDB_INVALID_INPUT')
     db.close()
   }
 }

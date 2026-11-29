@@ -801,18 +801,6 @@ impl<T: VectorType> SearchHandle<T> {
             return Ok((Vec::new(), response));
         }
         let response = Mutex::new(response);
-        if !search_config.force_brute_force {
-            quiver_runtime::prepare_configured_rerank(
-                &self.memtable,
-                &self.wal,
-                &self.db_path,
-                self.storage_mode,
-                self.access_mode,
-                memory_limit,
-                false,
-            )?;
-        }
-
         let request = crate::request::current();
         let search_one = |query: &Vec<T>| -> Result<Vec<R>> {
             let _context = request
@@ -824,6 +812,17 @@ impl<T: VectorType> SearchHandle<T> {
                 &self.memtable,
                 &self.quiver_builds,
                 memory_limit,
+                || {
+                    quiver_runtime::prepare_configured_rerank(
+                        &self.memtable,
+                        &self.wal,
+                        &self.db_path,
+                        self.storage_mode,
+                        self.access_mode,
+                        memory_limit,
+                        false,
+                    )
+                },
                 &self.hook(),
                 None,
                 Some(query),
@@ -3044,23 +3043,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             .map(|hits| hits.into_iter().map(|hit| hit.id).collect())
     }
 
-    fn prepare_hybrid_search(
-        &self,
-        config: &SearchConfig,
-        query: Option<&[T]>,
-        alpha: Option<f64>,
-    ) -> Result<()> {
-        let dim = read_or_recover(&self.memtable).dim();
-        pipeline::validate_config::<T>(config, dim)?;
-        if let Some(query) = query {
-            crate::vector::validate_query_vector(query, dim)?;
-            if alpha != Some(0.0) && !config.force_brute_force {
-                self.prepare_quiver_rerank(false)?;
-            }
-        }
-        Ok(())
-    }
-
     /// 带 Hook 上下文的混合检索（完整版）
     ///
     /// 与 `search_hybrid` 相同，但额外返回 `HookContext`，
@@ -3073,7 +3055,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<(Vec<SearchHit>, HookContext)> {
         self.require_reader_determinism(config)?;
         let _operation = self.enter_operation()?;
-        self.prepare_hybrid_search(config, query_vector, None)?;
         #[cfg(feature = "test-hooks")]
         if config.enable_refractory_fatigue {
             crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeStatefulSearchLock);
@@ -3090,6 +3071,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             &self.memtable,
             &self.quiver_builds,
             self.memory_limit,
+            || self.prepare_quiver_rerank(false),
             &self.hook(),
             query_text,
             query_vector,
@@ -3149,7 +3131,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<Vec<SearchHit>> {
         self.require_reader_determinism(config)?;
         let _operation = self.enter_operation()?;
-        self.prepare_hybrid_search(config, query_vector, alpha)?;
         #[cfg(feature = "test-hooks")]
         if config.enable_refractory_fatigue {
             crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeStatefulSearchLock);
@@ -3165,6 +3146,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             &self.memtable,
             &self.quiver_builds,
             self.memory_limit,
+            || self.prepare_quiver_rerank(false),
             &self.hook(),
             query_text,
             query_vector,
@@ -3184,7 +3166,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<crate::node::GroupedSearchResult> {
         self.require_reader_determinism(config)?;
         let _operation = self.enter_operation()?;
-        self.prepare_hybrid_search(config, query_vector, None)?;
         let _stateful_guard = config
             .enable_refractory_fatigue
             .then(|| lock_or_recover(&self.stateful_search));
@@ -3192,6 +3173,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             &self.memtable,
             &self.quiver_builds,
             self.memory_limit,
+            || self.prepare_quiver_rerank(false),
             &self.hook(),
             query_text,
             query_vector,

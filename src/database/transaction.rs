@@ -247,8 +247,10 @@ pub(crate) fn replay_entry<T: VectorType>(
         } => {
             let snapshot = snapshot
                 .map(|raw| {
-                    serde_json::from_str::<crate::named_graph::NamedGraphSnapshot>(&raw)
-                        .map_err(crate::storage::named_graphs::corrupt)
+                    crate::named_graph::decode_record::<crate::named_graph::NamedGraphSnapshot>(
+                        raw.as_bytes(),
+                    )
+                    .map_err(crate::storage::named_graphs::corrupt)
                 })
                 .transpose()?;
             mt.named_graphs
@@ -1192,7 +1194,11 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                         .transpose()
                         .map_err(|error| TriviumError::InvalidInput(error.to_string()))?;
                     if let Some(raw) = &snapshot {
-                        validate_transaction_json(raw)?;
+                        crate::named_graph::decode_record::<crate::named_graph::NamedGraphSnapshot>(
+                            raw.as_bytes(),
+                        ).map_err(|error| TriviumError::InvalidInput(format!(
+                            "命名图日志无法解码 (Named graph WAL record cannot be decoded): {error}"
+                        )))?;
                     }
                     wal_entries.push(WalEntry::NamedGraph {
                         graph_id: graph_id.clone(),

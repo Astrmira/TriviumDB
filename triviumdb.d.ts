@@ -637,12 +637,12 @@ export class TriviumDB {
 
   /** 注册同步 JavaScript 六阶段 Hook。null 使用该阶段默认处理，空命中数组清空结果，Promise 和格式错误返回 TDB_HOOK_EXECUTION。 */
   setHook(hook: {
-    onPreSearch?: (query: number[]) => number[] | null;
-    onCustomRecall?: (query: number[]) => Array<{ id: string; score: number; payload?: unknown }> | null;
-    onPostRecall?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null;
-    onPreGraphExpand?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null;
-    onRerank?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null;
-    onPostSearch?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null;
+    onPreSearch?: (query: number[]) => number[] | null | void;
+    onCustomRecall?: (query: number[]) => Array<{ id: string; score: number; payload?: unknown }> | null | void;
+    onPostRecall?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null | void;
+    onPreGraphExpand?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null | void;
+    onRerank?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null | void;
+    onPostSearch?: (hits: Array<{ id: string; score: number; payload?: unknown }>) => Array<{ id: string; score: number; payload?: unknown }> | null | void;
   }): void;
 
   /**
