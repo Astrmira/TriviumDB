@@ -7,7 +7,7 @@
 
 use super::tql_ast::{
     GraphAlgorithmKind, PipelineStage, Predicate, QueryEntry, ReturnClause, ReturnExprKind,
-    TqlCompOp, TqlExpr, TqlLiteral, TqlQuery,
+    TqlCompOp, TqlExpr, TqlQuery,
 };
 use crate::VectorType;
 use crate::storage::memtable::MemTable;
@@ -362,6 +362,7 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
     let stats_ns = stats_started.map_or(0, |started| elapsed_ns(started.elapsed()));
     let memo_started = profile.then(Instant::now);
     let mut input_origin = query_entry_property_origin(query);
+    let mut scope = super::tql_ast::PipelineNodeScope::new(&query.entry);
     let mut groups = Vec::new();
     let mut stages = Vec::new();
     let mut status = OptimizationStatus::Complete;
@@ -502,8 +503,8 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
                     exact: true,
                     materialized: false,
                 }];
-                if property_only {
-                    for operator in indexed_filter_operators(predicate, mt) {
+                if property_only && let Some(binding) = scope.current {
+                    for operator in indexed_filter_operators(predicate, mt, binding) {
                         alternatives.push(PhysicalAlternative {
                             operator,
                             estimated_cost: estimated as f64 * 0.2 + 8.0,
@@ -769,6 +770,7 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
             PipelineStage::With(_) => {}
             _ => input_origin = None,
         }
+        scope.advance(stage, &query.pipeline[stage_index + 1..]);
         let child = parent.into_iter().collect();
         let group_id = groups.len();
         groups.push(MemoGroup {
@@ -1351,18 +1353,6 @@ fn predicate_property_field(predicate: &Predicate) -> Option<&str> {
     }
 }
 
-fn literal_value(literal: &TqlLiteral) -> serde_json::Value {
-    match literal {
-        TqlLiteral::Int(value) => (*value).into(),
-        TqlLiteral::UInt(value) => (*value).into(),
-        TqlLiteral::Float(value) => serde_json::Number::from_f64(*value)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        TqlLiteral::Str(value) => value.clone().into(),
-        TqlLiteral::Bool(value) => (*value).into(),
-        TqlLiteral::Null => serde_json::Value::Null,
-    }
-}
-
 fn predicate_property_origin(predicate: &Predicate) -> Option<(String, serde_json::Value)> {
     match predicate {
         Predicate::Compare {
@@ -1374,7 +1364,7 @@ fn predicate_property_origin(predicate: &Predicate) -> Option<(String, serde_jso
             left: TqlExpr::Literal(value),
             op: TqlCompOp::Eq,
             right: TqlExpr::Property { field, .. },
-        } => Some((field.clone(), literal_value(value))),
+        } => Some((field.clone(), value.to_json())),
         _ => None,
     }
 }
@@ -1530,12 +1520,41 @@ fn expand_operator(
     }
 }
 
+pub(super) fn collect_predicate_equalities(
+    predicate: &Predicate,
+    current_name: &str,
+    output: &mut Vec<(String, serde_json::Value)>,
+) {
+    match predicate {
+        Predicate::Compare {
+            left: TqlExpr::Property { var, field },
+            op: TqlCompOp::Eq,
+            right: TqlExpr::Literal(value),
+        }
+        | Predicate::Compare {
+            left: TqlExpr::Literal(value),
+            op: TqlCompOp::Eq,
+            right: TqlExpr::Property { var, field },
+        } if field != "id" && var == current_name => output.push((field.clone(), value.to_json())),
+        Predicate::And(left, right) => {
+            collect_predicate_equalities(left, current_name, output);
+            collect_predicate_equalities(right, current_name, output);
+        }
+        _ => {}
+    }
+}
+
 fn indexed_filter_operators<T: VectorType>(
     predicate: &Predicate,
     mt: &MemTable<T>,
+    binding: &str,
 ) -> Vec<PhysicalOperator> {
-    let mut fields = Vec::new();
-    collect_predicate_fields(predicate, &mut fields);
+    let mut equalities = Vec::new();
+    collect_predicate_equalities(predicate, binding, &mut equalities);
+    let mut fields = equalities
+        .into_iter()
+        .map(|(field, _)| field)
+        .collect::<Vec<_>>();
     fields.sort();
     fields.dedup();
     let mut output = Vec::new();

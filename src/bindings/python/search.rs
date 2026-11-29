@@ -4,7 +4,7 @@ use super::arguments::{
     boolean_argument, extract_argument, float_argument, integer_argument, read_double, read_float,
     read_id, read_sequence, read_string, string_argument,
 };
-use super::database::{DbBackend, PyTriviumDB, database_read};
+use super::database::{PyTriviumDB, database_read};
 use super::errors::to_py_error;
 use super::json::json_to_pyobject;
 use super::options::{mapping_to_filter, parse_edge_direction};
@@ -63,7 +63,7 @@ impl PyTriviumDB {
             exact,
             ann_rerank_limit,
         )?;
-        dispatch!(db, inner => super::vectors::with_query(py, &query_vector, |query| inner.search_ids(query, &config)))
+        dispatch!(db, inner => super::vectors::with_query(py, &query_vector, inner.dim(), |query| inner.search_ids(query, &config)))
     }
 
     /// 批量向量检索按输入顺序返回每条查询的命中 ID。
@@ -151,22 +151,9 @@ impl PyTriviumDB {
         }
         .with_exact(exact);
 
-        let (results, hook_ctx) = match &this.inner {
-            DbBackend::F32(db) => {
-                let vec: Vec<f32> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_with_context(None, Some(&vec), &config))
-            }
-            DbBackend::F16(db) => {
-                let vec16: Vec<half::f16> =
-                    super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_with_context(None, Some(&vec16), &config))
-            }
-            DbBackend::U64(db) => {
-                let vec: Vec<u64> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_with_context(None, Some(&vec), &config))
-            }
-        }
-        .map_err(to_py_error)?;
+        let (results, hook_ctx) = dispatch!(this, db =>
+            super::vectors::with_query(py, &query_vector, db.dim(), |query| db.search_hybrid_with_context(None, Some(query), &config))
+        )?;
 
         // 转换搜索结果
         let hits: Vec<PySearchHit> = results
@@ -261,7 +248,7 @@ impl PyTriviumDB {
         .with_exact(exact);
 
         let results = dispatch!(this, db =>
-            super::vectors::with_query(py, &query_vector, |query| {
+            super::vectors::with_query(py, &query_vector, db.dim(), |query| {
                 db.search_hybrid(None, Some(query), &config)
             })
         )?;
@@ -326,22 +313,9 @@ impl PyTriviumDB {
             ..Default::default()
         }
         .with_exact(exact);
-        let result = match &this.inner {
-            DbBackend::F32(db) => {
-                let vector: Vec<f32> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_grouped(None, Some(&vector), &config))
-            }
-            DbBackend::F16(db) => {
-                let vector: Vec<half::f16> =
-                    super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_grouped(None, Some(&vector), &config))
-            }
-            DbBackend::U64(db) => {
-                let vector: Vec<u64> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_grouped(None, Some(&vector), &config))
-            }
-        }
-        .map_err(to_py_error)?;
+        let result = dispatch!(this, db =>
+            super::vectors::with_query(py, &query_vector, db.dim(), |query| db.search_hybrid_grouped(None, Some(query), &config))
+        )?;
         Ok(PyGroupedSearchResult {
             semantic_hits: result
                 .semantic_hits
@@ -567,7 +541,7 @@ impl PyTriviumDB {
         let q_text = custom_query_text.as_deref();
 
         let results = dispatch!(this, db =>
-            super::vectors::with_query(py, &query_vector, |query| {
+            super::vectors::with_query(py, &query_vector, db.dim(), |query| {
                 db.search_hybrid(q_text, Some(query), &config)
             })
         )?;
@@ -623,22 +597,9 @@ impl PyTriviumDB {
         }
         .with_exact(exact);
         let query_text = query_text.to_owned();
-        let results = match &this.inner {
-            DbBackend::F32(db) => {
-                let vec: Vec<f32> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_weighted(&query_text, &vec, &config, hybrid_alpha))
-            }
-            DbBackend::F16(db) => {
-                let vec16: Vec<half::f16> =
-                    super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_weighted(&query_text, &vec16, &config, hybrid_alpha))
-            }
-            DbBackend::U64(db) => {
-                let vec: Vec<u64> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                py.detach(|| db.search_hybrid_weighted(&query_text, &vec, &config, hybrid_alpha))
-            }
-        }
-        .map_err(to_py_error)?;
+        let results = dispatch!(this, db =>
+            super::vectors::with_query(py, &query_vector, db.dim(), |query| db.search_hybrid_weighted(&query_text, query, &config, hybrid_alpha))
+        )?;
         results
             .into_iter()
             .map(|h| {
@@ -667,22 +628,9 @@ impl PyTriviumDB {
         let top_k = extract_argument(py, &top_k, "top_k", None)?;
         let max_anchor_nodes =
             extract_argument(py, max_anchor_nodes.bind(py), "max_anchor_nodes", None)?;
-        let hits = match &this.inner {
-            DbBackend::F32(db) => {
-                let query: Vec<f32> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                db.search_graph_first(&query, &anchor_ids, top_k, max_anchor_nodes)
-            }
-            DbBackend::F16(db) => {
-                let query: Vec<half::f16> =
-                    super::vectors::vector(&query_vector, "query_vector", None)?;
-                db.search_graph_first(&query, &anchor_ids, top_k, max_anchor_nodes)
-            }
-            DbBackend::U64(db) => {
-                let query: Vec<u64> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                db.search_graph_first(&query, &anchor_ids, top_k, max_anchor_nodes)
-            }
-        }
-        .map_err(to_py_error)?;
+        let hits = dispatch!(this, db =>
+            super::vectors::with_query(py, &query_vector, db.dim(), |query| db.search_graph_first(query, &anchor_ids, top_k, max_anchor_nodes))
+        )?;
         hits.into_iter()
             .map(|hit| {
                 Ok(PySearchHit {
@@ -705,22 +653,9 @@ impl PyTriviumDB {
         let this = &*borrowed;
 
         let top_k = extract_argument(py, &top_k, "top_k", None)?;
-        let hits = match &this.inner {
-            DbBackend::F32(db) => {
-                let query: Vec<f32> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                db.search_exact(&query, top_k)
-            }
-            DbBackend::F16(db) => {
-                let query: Vec<half::f16> =
-                    super::vectors::vector(&query_vector, "query_vector", None)?;
-                db.search_exact(&query, top_k)
-            }
-            DbBackend::U64(db) => {
-                let query: Vec<u64> = super::vectors::vector(&query_vector, "query_vector", None)?;
-                db.search_exact(&query, top_k)
-            }
-        }
-        .map_err(to_py_error)?;
+        let hits = dispatch!(this, db =>
+            super::vectors::with_query(py, &query_vector, db.dim(), |query| db.search_exact(query, top_k))
+        )?;
         hits.into_iter()
             .map(|hit| {
                 Ok(PySearchHit {

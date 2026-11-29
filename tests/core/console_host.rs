@@ -509,10 +509,11 @@ fn 写计划准入在wal前拒绝且请求不能夹带宿主配置() {
     let error = db
         .console_request(
             &session,
-            &request(json!({"operation":"mutate","query":"MATCH (n) CREATE (m {kind: \"拒绝\"})"})),
+            &request(json!({"operation":"mutate","query":"MATCH (n {id:1}) CREATE (m), (z)"})),
         )
         .unwrap_err();
-    assert_eq!(error.details(), json!({"budget":1}));
+    assert_eq!(error.details()["resource"], "console_operations");
+    assert_eq!(error.details()["limit"], 1);
     let error=db.console_request(&session,&request(json!({"operation":"transaction","operations":[{"op":"insert","id":"3","vector":[1,0],"payload":{},"readOnly":false}]}))).unwrap_err();
     assert_eq!(error.code(), "TDB_INVALID_INPUT");
     assert_eq!(std::fs::read(format!("{path}.wal")).unwrap(), before);

@@ -5,6 +5,23 @@
 
 use std::path::Path;
 
+pub(crate) fn lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
+}
+
+pub(crate) fn database_lock_error(error: std::io::Error, path: &str) -> crate::TriviumError {
+    if lock_contended(&error) {
+        crate::TriviumError::DatabaseLocked(format!(
+            "数据库已有不兼容的访问租约 (Database has an incompatible access lease): {path}"
+        ))
+    } else {
+        error.into()
+    }
+}
+
 /// 原子移动已同步的暂存文件；目标已存在时必须拒绝，不能退回覆盖或复制。
 /// 调用方在记录目录项归属后同步源、目标目录，并最后发布提交标记。
 pub(crate) fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -144,6 +161,27 @@ pub(crate) fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 独立导出的暂存文件由本次调用排他持有，失败时只清理自身文件。
+pub(crate) fn write_atomic_file(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<&std::fs::File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = std::io::BufWriter::new(tmp.as_file());
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    let tmp = tmp.into_temp_path();
+    robust_rename_and_sync(&tmp, path)
+}
+
 /// 稳健重命名并同步父目录：rename 后对父目录执行 sync_all，
 /// 确保目录元数据（dentry）落盘，防止断电后出现新旧文件并存。
 ///
@@ -212,6 +250,22 @@ fn retry_rename(mut operation: impl FnMut() -> std::io::Result<()>) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 只有操作系统锁竞争映射为数据库占用() {
+        assert!(matches!(
+            database_lock_error(fs2::lock_contended_error(), "db"),
+            crate::TriviumError::DatabaseLocked(_)
+        ));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Unsupported,
+        ] {
+            assert!(
+                matches!(database_lock_error(kind.into(), "db"), crate::TriviumError::Io(error) if error.kind() == kind)
+            );
+        }
+    }
 
     #[test]
     fn 排他移动保留完整内容且不会覆盖已有目标() {

@@ -31,6 +31,48 @@ fn parse(db: &mut Database<f32>, name: &str, content: &str) -> Value {
 }
 
 #[test]
+fn 网页块边界在解析发布和全文查询中保留独立词() {
+    let root = TestDir::new("html_boundaries");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    let source = "<header>fruit</header><main><dl><dt>ap<i>ples</i></dt><dd>oranges</dd></dl></main><footer>pear</footer>";
+    let parsed = parse(&mut db, "fruit.html", source);
+    assert_eq!(
+        parsed["text"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["fruit", "apples", "oranges", "pear"]
+    );
+    request(
+        &mut db,
+        json!({"operation":"put_parsed","document":{"parsed":parsed,"root":{"id":"1","vector":[1,0],"payload":{}},"representations":[]}}),
+    );
+    for (word, expected) in [
+        ("fruit", vec!["1"]),
+        ("apples", vec!["1"]),
+        ("oranges", vec!["1"]),
+        ("pear", vec!["1"]),
+        ("applesoranges", vec![]),
+    ] {
+        let found = request(
+            &mut db,
+            json!({"operation":"search","query":{"level":"document","text":word}}),
+        );
+        assert_eq!(
+            found["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| g["document_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{word}"
+        );
+    }
+}
+
+#[test]
 fn 扩展名缺失时按纯文本解析并保留CR对应的段落与行证据() {
     let raw = "甲\r\r乙\r丙";
     for source in ["json", "pdf", "nested.json/text"] {
@@ -192,6 +234,39 @@ fn begin(id: &str, document_id: &str, content: &str, expected: Value) -> Value {
 }
 
 #[test]
+fn Markdown紧凑与松散嵌套块均保留词边界及原文映射() {
+    let dir = TestDir::new("markdown_nested_blocks");
+    let mut db =
+        Database::<f32>::open_with_config(&dir.file("data.tdb"), config(StorageMode::Rom)).unwrap();
+    for raw in [
+        "- Parent\n  - Child",
+        "- Parent\n\n  - Child",
+        "- Parent\n  > Child",
+        "- Parent\n  - **Child**",
+    ] {
+        let parsed: parsing::ParsedDocument =
+            serde_json::from_value(parse(&mut db, "list.md", raw)).unwrap();
+        assert_eq!(parsed.text, "Parent\nChild\n", "{raw}");
+        parsed.validate().unwrap();
+        for word in ["Parent", "Child"] {
+            let start = parsed.text.find(word).unwrap();
+            let mapping = parsed
+                .source
+                .mappings
+                .iter()
+                .find(|m| {
+                    m.kind == SourceMapKind::Exact
+                        && m.text_start <= start
+                        && start + word.len() <= m.text_end
+                })
+                .unwrap();
+            let offset = mapping.source_start + start - mapping.text_start;
+            assert_eq!(&raw[offset..offset + word.len()], word);
+        }
+    }
+}
+
+#[test]
 fn Markdown引用与列表HTML逐段回映射正文和实体() {
     let dir = TestDir::new("markdown-html-discontinuous-source");
     let mut db =
@@ -222,6 +297,26 @@ fn Markdown引用与列表HTML逐段回映射正文和实体() {
                 );
             }
         }
+    }
+    for (tag, expected) in [
+        ("textarea", "<b>one</b> & two"),
+        ("xmp", "<b>one</b> &amp; two"),
+    ] {
+        let raw = format!("> <div><{tag}>\n> <b>one</b> &amp; two\n> </{tag}></div>\n");
+        let parsed: parsing::ParsedDocument =
+            serde_json::from_value(parse(&mut db, "note.md", &raw)).unwrap();
+        assert_eq!(parsed.text.trim(), expected);
+        parsed.validate().unwrap();
+        let map = parsed
+            .source
+            .mappings
+            .iter()
+            .find(|m| parsed.text[m.text_start..m.text_end].contains(expected))
+            .unwrap();
+        assert_eq!(
+            raw[map.source_start..map.source_end].trim(),
+            "<b>one</b> &amp; two"
+        );
     }
     let compact = request(
         &mut db,

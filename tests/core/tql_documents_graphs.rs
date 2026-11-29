@@ -480,6 +480,10 @@ fn 组合查询在文档图读取与导航处取消均归还额度且允许完�
     use triviumdb::test_hooks::{ConcurrencyPoint, pause_at_request};
     for (point, query) in [
         (
+            ConcurrencyPoint::GraphFirstScore,
+            "GRAPH {graph_ids:['events']} MATCH (a)-[e:rel]->(b) RANK a BY VECTOR [1,0] TOP 2 RETURN a.id AS id",
+        ),
+        (
             ConcurrencyPoint::TextPosting,
             "TEXT BM25 'alpha' TOP 2 AS n WITH n RETURN n.id AS id ORDER BY id",
         ),
@@ -513,6 +517,9 @@ fn 组合查询在文档图读取与导航处取消均归还额度且允许完�
             }
         }
         let expected = json_rows(db.tql(query).unwrap());
+        if point == ConcurrencyPoint::GraphFirstScore {
+            assert_eq!(expected, [json!({"id":"11"}), json!({"id":"21"})]);
+        }
         let workspace = super::workspace::Workspace::capture(&db);
         let context =
             triviumdb::sdk::RequestContext::new("tql-document-cancel", Default::default(), false)

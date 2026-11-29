@@ -30,7 +30,7 @@
 
 [**中文文档**](README.md) | **English**
 
-The **0.9.4-beta.2** prerelease adds single and batch ID-only search and a separate QuIVer rerank budget, and improves graph queries, WAL recovery, and memory admission. Installation and upgrade instructions are in the [bilingual release notes](docs/changes/0.9.4-beta.2.md).
+The **0.9.4** stable release adds single and batch ID-only search, an independent QuIVer rerank budget, and overlapping keyword matches. It also improves TQL bindings, snapshot publication, and WAL recovery. See the [bilingual release notes](docs/changes/0.9.4.md) for installation and upgrade instructions.
 
 The [SDK contract inventory](docs/sdk-contract.md) describes supported interfaces. The [external migration tool](docs/migration.md) upgrades historical disk formats.
 
@@ -232,13 +232,13 @@ maturin develop --features python
 Recommended: use the blazing-fast [uv](https://github.com/astral-sh/uv) (millisecond install):
 
 ```bash
-uv pip install "triviumdb==0.9.4b2"
+uv pip install "triviumdb==0.9.4"
 ```
 
 Or traditional pip:
 
 ```bash
-pip install "triviumdb==0.9.4b2"
+pip install "triviumdb==0.9.4"
 ```
 
 ### 🌐 Node.js / Frontend Users
@@ -246,9 +246,9 @@ pip install "triviumdb==0.9.4b2"
 Cross-platform package includes pre-compiled `*.node` native extensions with full TypeScript completions:
 
 ```bash
-npm install triviumdb@0.9.4-beta.2
+npm install triviumdb@0.9.4
 # or
-pnpm add triviumdb@0.9.4-beta.2
+pnpm add triviumdb@0.9.4
 ```
 
 ### 🦀 Rust Native Users
@@ -256,10 +256,10 @@ pnpm add triviumdb@0.9.4-beta.2
 Use as a library dependency:
 
 ```bash
-cargo add triviumdb@0.9.4-beta.2
+cargo add triviumdb@0.9.4
 ```
 
-The examples use `0.9.4-beta.2` (PyPI version `0.9.4b2`, npm channel `beta`). Current-format 0.9.3 databases open directly. If opening returns `TDB_MIGRATION_REQUIRED`, follow the [external migration guide](docs/migration.md) to create and verify a destination database.
+Current-format databases from 0.9.3 and both 0.9.4 betas open directly. If opening returns `TDB_MIGRATION_REQUIRED`, follow the [external migration guide](docs/migration.md) to create and verify a destination database.
 
 To add a management frontend to an embedded application, follow [Console host integration](docs/embedded-console.md) to reuse the same instance and file lock. The existing HTML still needs frontend-owned transport adaptation; the resource bundle declares that requirement and its CDN dependencies.
 
@@ -294,7 +294,7 @@ batch_results = db.search_batch(
 const batchResults = await db.searchBatch(queryVectors, 10, 0, 0.0)
 ```
 
-This prerelease supports GIL-enabled CPython 3.9–3.15 and Node.js 22, 24, and 26. Batch inserts and searches accept two-dimensional Python `memoryview` inputs and Node.js `Float32Array` or `BigUint64Array` inputs.
+This release supports GIL-enabled CPython 3.9–3.15 and Node.js 22, 24, and 26. Batch inserts and searches accept two-dimensional Python `memoryview` inputs and Node.js `Float32Array` or `BigUint64Array` inputs.
 
 `parallelism=0` selects concurrency automatically, with a maximum accepted value of 64. Outer result order always matches input query order. The batch API supports stateless queries only and rejects fatigue semantics.
 

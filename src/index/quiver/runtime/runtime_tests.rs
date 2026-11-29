@@ -182,7 +182,7 @@ fn batched_reranking_merges_reads_and_preserves_independent_scores() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn scores_ready_rows_before_unrelated_read_completion() {
-    use crate::test_hooks::{ConcurrencyPoint, pause_at};
+    use crate::test_hooks::{ConcurrencyPoint, pause_at_request};
     let directory = TestDir::new("ssd_batch_ready");
     let path = directory.0.join("index.qssd");
     let runtime = runtime();
@@ -199,10 +199,16 @@ fn scores_ready_rows_before_unrelated_read_completion() {
         .unwrap();
     drop(reader.load_records(&[0]).unwrap());
     let query = Int8Query::new(&vectors[1]).unwrap();
-    let completed = pause_at(ConcurrencyPoint::QuiverColdIoCompleted);
+    let context =
+        crate::sdk::RequestContext::new("ssd-batch-ready", Default::default(), false).unwrap();
+    let completed = pause_at_request(
+        ConcurrencyPoint::QuiverColdIoCompleted,
+        context.request_id(),
+    );
     let (send, ready) = std::sync::mpsc::sync_channel(1);
     std::thread::scope(|scope| {
         let request = scope.spawn(move || {
+            let _scope = context.enter().unwrap();
             let rows = reader
                 .load_records_routed_during(
                     &[0, 1],
@@ -317,7 +323,7 @@ fn hot_residency_releases_io_workers_and_failed_ssd_switch_keeps_hot_queries_ava
 #[cfg(all(feature = "test-hooks", any(windows, target_os = "linux")))]
 #[test]
 fn cancelled_multi_range_batch_drains_every_submission_and_releases_pending_rows() {
-    use crate::test_hooks::{ConcurrencyPoint, pause_at};
+    use crate::test_hooks::{ConcurrencyPoint, pause_at_request};
     let directory = TestDir::new("ssd_batch_cancel");
     let path = directory.0.join("index.qssd");
     let runtime = runtime();
@@ -353,14 +359,20 @@ fn cancelled_multi_range_batch_drains_every_submission_and_releases_pending_rows
         .unwrap();
     let baseline = reader.stats().reserved_bytes;
     let reader = Arc::new(reader);
-    let completed = pause_at(ConcurrencyPoint::QuiverColdIoCompleted);
-    let submitted = pause_at(ConcurrencyPoint::QuiverColdBatchSubmitted);
     let context = crate::sdk::RequestContext::with_timeout(
         "ssd-batch-cancel",
         std::time::Duration::ZERO,
         false,
     )
     .unwrap();
+    let completed = pause_at_request(
+        ConcurrencyPoint::QuiverColdIoCompleted,
+        context.request_id(),
+    );
+    let submitted = pause_at_request(
+        ConcurrencyPoint::QuiverColdBatchSubmitted,
+        context.request_id(),
+    );
     let worker_context = context.clone();
     let worker_reader = reader.clone();
     let worker = std::thread::spawn(move || {
@@ -626,7 +638,7 @@ fn temporary_collection_skips_active_publishers_and_foreign_files() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn zero_cache_coalesces_pending_reads() {
-    use crate::test_hooks::{ConcurrencyPoint, pause_at, pause_at_path};
+    use crate::test_hooks::{ConcurrencyPoint, pause_at_path, pause_at_request};
     let directory = TestDir::new("ssd_pending");
     let path = directory.0.join("index.qssd");
     let runtime = runtime();
@@ -648,10 +660,14 @@ fn zero_cache_coalesces_pending_reads() {
     let owner_reader = reader.clone();
     let owner = std::thread::spawn(move || crate::sdk::quiver::measure_io(|| owner_reader.row(9)));
     owner_gate.wait_until_arrived();
-    let waiter_gate = pause_at(ConcurrencyPoint::QuiverColdCoalesced);
+    let context =
+        crate::sdk::RequestContext::new("zero-cache-waiter", Default::default(), false).unwrap();
+    let waiter_gate = pause_at_request(ConcurrencyPoint::QuiverColdCoalesced, context.request_id());
     let waiter_reader = reader.clone();
-    let waiter =
-        std::thread::spawn(move || crate::sdk::quiver::measure_io(|| waiter_reader.row(9)));
+    let waiter = std::thread::spawn(move || {
+        let _scope = context.enter().unwrap();
+        crate::sdk::quiver::measure_io(|| waiter_reader.row(9))
+    });
     waiter_gate.wait_until_arrived();
     drop(owner_gate);
     let (owned, owner_io) = owner.join().unwrap();
@@ -793,7 +809,7 @@ fn multiple_readers_preserve_shared_cpu_capacity_at_the_io_thread_limit() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn cancelled_waiter_leaves_the_shared_read_available_to_its_owner() {
-    use crate::test_hooks::{ConcurrencyPoint, pause_at, pause_at_path};
+    use crate::test_hooks::{ConcurrencyPoint, pause_at_path, pause_at_request};
     let directory = TestDir::new("ssd_pending_cancel");
     let path = directory.0.join("index.qssd");
     let runtime = runtime();
@@ -815,10 +831,10 @@ fn cancelled_waiter_leaves_the_shared_read_available_to_its_owner() {
     let owner_reader = reader.clone();
     let owner = std::thread::spawn(move || owner_reader.row(9));
     owner_gate.wait_until_arrived();
-    let waiter_gate = pause_at(ConcurrencyPoint::QuiverColdCoalesced);
     let context =
         crate::sdk::RequestContext::with_timeout("ssd-waiter", std::time::Duration::ZERO, false)
             .unwrap();
+    let waiter_gate = pause_at_request(ConcurrencyPoint::QuiverColdCoalesced, context.request_id());
     let waiter_context = context.clone();
     let waiter_reader = reader.clone();
     let waiter = std::thread::spawn(move || waiter_context.run(|| waiter_reader.row(9)));

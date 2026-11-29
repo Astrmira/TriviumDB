@@ -6,7 +6,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 
 use colored::Colorize;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Number, Value, value::RawValue};
 
 use crate::CliResult;
 use crate::db_handle::DbHandle;
@@ -14,29 +15,89 @@ use triviumdb::database::TxBuilder;
 use triviumdb::node::Edge;
 use triviumdb::{Database, TriviumError, VectorType};
 
-struct Record<T> {
+#[derive(Deserialize)]
+struct Record<'a> {
+    #[serde(default, deserialize_with = "present")]
     id: Option<u64>,
-    vector: Vec<T>,
-    payload: Value,
-    edges: Vec<Edge>,
+    #[serde(default, deserialize_with = "present")]
+    vector: Option<Vec<Number>>,
+    #[serde(borrow)]
+    payload: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    edges: Vec<&'a RawValue>,
 }
 
-pub fn run(handle: &mut DbHandle, input: &str, max_bytes: usize, max_ops: usize) -> CliResult {
+// 缺失字段留给调用方定位，显式 null 仍须通过字段自身的类型校验。
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RecordEdge<'a> {
+    target: u64,
+    #[serde(default)]
+    label: String,
+    #[serde(default = "unit_weight")]
+    weight: f64,
+    #[serde(borrow)]
+    metadata: Option<&'a RawValue>,
+}
+
+fn unit_weight() -> f64 {
+    1.0
+}
+
+fn parse_object<'a, T: Deserialize<'a>>(
+    text: &'a str,
+    lineno: usize,
+) -> Result<T, Box<dyn std::error::Error>> {
+    // JSONL 的节点与边使用具名字段，serde 结构体默认也接受的定长数组不属于该协议。
+    if !text.starts_with('{') {
+        return Err(format!(
+            "第 {lineno} 行的节点和边必须为对象 (Nodes and edges on line {lineno} must be objects)"
+        )
+        .into());
+    }
+    serde_json::from_str(text).map_err(|e| {
+        format!("第 {lineno} 行 JSON 解析失败 (Invalid JSON on line {lineno}): {e}").into()
+    })
+}
+
+fn fact(value: Option<&RawValue>, lineno: usize) -> Result<Value, Box<dyn std::error::Error>> {
+    // 每份持久化事实独立解码，传输记录的包装层不占用其嵌套深度。
+    Ok(value
+        .map(|raw| serde_json::from_str(raw.get()))
+        .transpose()
+        .map_err(|e| {
+            format!("第 {lineno} 行 JSON 事实无效 (Invalid JSON fact on line {lineno}): {e}")
+        })?
+        .unwrap_or(Value::Null))
+}
+
+pub fn run(
+    handle: &mut DbHandle,
+    file: File,
+    input: &str,
+    max_bytes: usize,
+    max_ops: usize,
+) -> CliResult {
     match handle {
-        DbHandle::F32(database) => run_typed(database, input, false, max_bytes, max_ops),
-        DbHandle::F16(database) => run_typed(database, input, false, max_bytes, max_ops),
-        DbHandle::U64(database) => run_typed(database, input, true, max_bytes, max_ops),
+        DbHandle::F32(database) => run_typed(database, file, input, false, max_bytes, max_ops),
+        DbHandle::F16(database) => run_typed(database, file, input, false, max_bytes, max_ops),
+        DbHandle::U64(database) => run_typed(database, file, input, true, max_bytes, max_ops),
     }
 }
 
 fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     database: &mut Database<T>,
+    file: File,
     input: &str,
     integer_literals: bool,
     max_bytes: usize,
     max_ops: usize,
 ) -> CliResult {
-    let file = File::open(input)?;
     let size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
     let admit = |resource, used: usize, requested: usize, limit: usize| {
         if requested > limit.saturating_sub(used) {
@@ -72,32 +133,51 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
         if trimmed.is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(trimmed).map_err(|e| {
-            format!(
-                "第 {} 行 JSON 解析失败 / Failed to parse JSON at line {}: {e}",
-                lineno, lineno
-            )
-        })?;
-        let added =
-            1usize.saturating_add(v.get("edges").and_then(Value::as_array).map_or(0, Vec::len));
+        let record: Record<'_> = parse_object(trimmed, lineno)?;
+        let added = 1usize.saturating_add(record.edges.len());
         admit("import_operations", operations, added, max_ops)?;
         operations += added;
-        let record = parse_record::<T>(&v, lineno, integer_literals)?;
+        let numbers = record.vector.as_deref().ok_or_else(|| {
+            TriviumError::InvalidInput(format!(
+                "第 {lineno} 行缺少 vector 字段 (Missing vector field on line {lineno})"
+            ))
+            .at_field("vector")
+        })?;
+        let vector = parse_vector::<T>(numbers, lineno, integer_literals)?;
+        let payload = fact(record.payload, lineno)?;
+        triviumdb::document::validate_node_import_payload(&payload, lineno)?;
         if let Some(id) = record.id {
-            builder.insert_with_id(id, &record.vector, record.payload);
+            builder.insert_with_id(id, &vector, payload);
         } else {
-            builder.insert(&record.vector, record.payload);
+            builder.insert(&vector, payload);
         }
-        outgoing_edges.push(record.edges);
+        let mut edges = Vec::with_capacity(record.edges.len());
+        for (idx, raw) in record.edges.into_iter().enumerate() {
+            let edge: RecordEdge<'_> = parse_object(raw.get(), lineno)?;
+            let weight = edge.weight as f32;
+            if !weight.is_finite() {
+                return Err(format!("第 {lineno} 行 edges[{idx}].weight 超出有限 f32 范围 (Non-finite f32 edge weight on line {lineno}, edge {idx})").into());
+            }
+            edges.push(Edge {
+                target_id: edge.target,
+                label: edge.label,
+                weight,
+                metadata: fact(edge.metadata, lineno)?,
+            });
+        }
+        outgoing_edges.push(edges);
     }
 
     let inserted = outgoing_edges.len();
-    let linked = outgoing_edges
-        .iter()
-        .try_fold(0usize, |total, edges| total.checked_add(edges.len()))
-        .ok_or("导入边计数溢出 (Import edge count overflow)")?;
+    let edge_records = operations - inserted;
+    let mut linked = 0usize;
     // 原生向量直接缓冲到事务；完整解析后按插入序号连接本批节点。
     for (insert_index, edges) in outgoing_edges.into_iter().enumerate() {
+        linked += edges
+            .iter()
+            .map(|edge| (edge.target_id, edge.label.as_str()))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         for edge in edges {
             builder.upsert_edge_from_insert(
                 insert_index,
@@ -111,34 +191,17 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     database.commit_tx(builder)?;
     super::checkpoint_after_commit(|| database.flush())?;
     println!(
-        "{} 已导入 {inserted} 个节点、{linked} 条边 / Imported {inserted} nodes and {linked} edges <- {input}",
+        "{} 已导入 {inserted} 个节点、{linked} 条边（处理 {edge_records} 条边记录）/ Imported {inserted} nodes and {linked} edges ({edge_records} edge records processed) <- {input}",
         "✓".green().bold()
     );
     Ok(())
 }
 
-fn parse_record<T: VectorType>(
-    v: &Value,
+fn parse_vector<T: VectorType>(
+    vector_array: &[Number],
     lineno: usize,
     integer_literals: bool,
-) -> Result<Record<T>, Box<dyn std::error::Error>> {
-    let obj = v.as_object().ok_or_else(|| {
-        format!("第 {lineno} 行必须是 JSON 对象 (Line {lineno} must be a JSON object)")
-    })?;
-    let id = match obj.get("id") {
-        Some(x) => Some(x.as_u64().ok_or_else(|| {
-            format!(
-                "第 {lineno} 行 id 必须是非负整数 (Line {lineno}: id must be an unsigned integer)"
-            )
-        })?),
-        None => None,
-    };
-    let vector_value = obj.get("vector").ok_or_else(|| {
-        format!("第 {lineno} 行缺少 vector 字段 (Line {lineno}: vector is required)")
-    })?;
-    let vector_array = vector_value.as_array().ok_or_else(|| {
-        format!("第 {lineno} 行 vector 必须是数组 (Line {lineno}: vector must be an array)")
-    })?;
+) -> Result<Vec<T>, Box<dyn std::error::Error>> {
     if vector_array.is_empty() {
         return Err(format!(
             "第 {lineno} 行 vector 不能为空 (Line {lineno}: vector must be nonempty)"
@@ -146,9 +209,7 @@ fn parse_record<T: VectorType>(
         .into());
     }
     let mut vector = Vec::with_capacity(vector_array.len());
-    for (idx, item) in vector_array.iter().enumerate() {
-        let value = item.as_number()
-            .ok_or_else(|| format!("第 {lineno} 行 vector[{idx}] 必须是数字 (Line {lineno}: vector[{idx}] must be numeric)"))?;
+    for (idx, value) in vector_array.iter().enumerate() {
         if integer_literals && !value.is_u64() {
             return Err(TriviumError::InvalidVector {
                 reason: "u64 JSONL 分量须使用无符号整数字面量 (u64 JSONL components require unsigned integer literals)".into(),
@@ -159,60 +220,5 @@ fn parse_record<T: VectorType>(
                 .map_err(|error| error.at_field(&format!("vector[{idx}]")))?,
         );
     }
-    let payload = obj.get("payload").cloned().unwrap_or(Value::Null);
-    triviumdb::document::validate_node_import_payload(&payload, lineno)?;
-    let edges = match obj.get("edges") {
-        Some(value) => {
-            let arr = value.as_array().ok_or_else(|| {
-                format!("第 {lineno} 行 edges 必须是数组 (Line {lineno}: edges must be an array)")
-            })?;
-            let mut edges = Vec::with_capacity(arr.len());
-            for (idx, edge) in arr.iter().enumerate() {
-                let edge_obj = edge
-                    .as_object()
-                    .ok_or_else(|| format!("第 {lineno} 行 edges[{idx}] 必须是对象 (Line {lineno}: edges[{idx}] must be an object)"))?;
-                let target = edge_obj
-                    .get("target")
-                    .and_then(|t| t.as_u64())
-                    .ok_or_else(|| format!("第 {lineno} 行 edges[{idx}].target 必须是非负整数 (Line {lineno}: edges[{idx}].target must be an unsigned integer)"))?;
-                let label = match edge_obj.get("label") {
-                    Some(label) => label
-                        .as_str()
-                        .ok_or_else(|| format!("第 {lineno} 行 edges[{idx}].label 必须是字符串 (Line {lineno}: edges[{idx}].label must be a string)"))?
-                        .to_string(),
-                    None => String::new(),
-                };
-                let weight = match edge_obj.get("weight") {
-                    Some(weight) => {
-                        let value = weight.as_f64().ok_or_else(|| {
-                            format!("第 {lineno} 行 edges[{idx}].weight 必须是数字 (Line {lineno}: edges[{idx}].weight must be numeric)")
-                        })? as f32;
-                        if !value.is_finite() {
-                            return Err(format!(
-                                "第 {lineno} 行 edges[{idx}].weight 超出有限 f32 范围 (Line {lineno}: edges[{idx}].weight exceeds the finite f32 range)"
-                            ).into());
-                        }
-                        value
-                    }
-                    None => 1.0,
-                };
-                let metadata = edge_obj.get("metadata").cloned().unwrap_or(Value::Null);
-                edges.push(Edge {
-                    target_id: target,
-                    label,
-                    weight,
-                    metadata,
-                });
-            }
-            edges
-        }
-        None => Vec::new(),
-    };
-
-    Ok(Record {
-        id,
-        vector,
-        payload,
-        edges,
-    })
+    Ok(vector)
 }

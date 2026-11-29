@@ -296,6 +296,22 @@ fn traverse_leased<T: VectorType>(
                 )?;
                 break 'walk;
             }
+            if target.is_none()
+                && next_depth >= config.min_depth
+                && results.len() >= config.max_results
+            {
+                truncated = exhausted(
+                    &budget,
+                    BudgetDimension::Results,
+                    TraversalMetrics {
+                        visited_nodes: best_depth.len(),
+                        examined_edges: traversed_edges,
+                        peak_frontier_size,
+                        depth_reached,
+                    },
+                )?;
+                break 'walk;
+            }
             db.facts().resize_instance_workspace(
                 &mut base,
                 state_bytes(best_depth.len().saturating_add(1), true, 0, 1)?,
@@ -338,10 +354,6 @@ fn traverse_leased<T: VectorType>(
                 break 'walk;
             }
             if next_depth >= config.min_depth && target.is_none() {
-                if results.len().saturating_add(1) > config.max_results {
-                    truncated = true;
-                    break 'walk;
-                }
                 result_leases.push(db.facts().reserve_instance_workspace(heap_bytes)?);
                 results.push(ReachabilityResult {
                     source_id,
@@ -888,7 +900,11 @@ fn collect_steps<'a, T: VectorType>(
         Ok(())
     };
     let mut scan = |source, incoming: bool| -> Result<bool> {
-        let edges = db.get_edges(source).unwrap_or_default();
+        let edges = if incoming {
+            db.edges_between(source, current)
+        } else {
+            db.get_edges(source).unwrap_or_default()
+        };
         if let Some(target) = target {
             // 目标路径只读取到第一条匹配边，按实际检查的原始边数扣费。
             for edge in edges {
@@ -908,9 +924,7 @@ fn collect_steps<'a, T: VectorType>(
         scanned += allowed_count;
         for edge in &edges[..allowed_count] {
             crate::graph::budget::check_control(&control)?;
-            if !incoming || edge.target_id == current {
-                add(source, edge)?;
-            }
+            add(source, edge)?;
         }
         Ok(allowed_count < edges.len())
     };

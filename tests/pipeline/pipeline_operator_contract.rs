@@ -15,6 +15,55 @@ use triviumdb::storage::memtable::MemTable;
 
 const DIM: usize = 4;
 
+#[test]
+fn 精确扫描在首次评分取消后停止() {
+    use std::cell::Cell;
+    use triviumdb::VectorType;
+    use triviumdb::query::tql_executor::QueryControl;
+    #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+    #[repr(transparent)]
+    struct Component(f32);
+    thread_local! {
+        static CONTROL: QueryControl = QueryControl::default();
+        static SCORED: Cell<usize> = const { Cell::new(0) };
+    }
+    impl VectorType for Component {
+        fn similarity(_: &[Self], _: &[Self]) -> f32 {
+            SCORED.set(SCORED.get() + 1);
+            CONTROL.with(QueryControl::cancel);
+            1.
+        }
+        fn zero() -> Self {
+            Self(0.)
+        }
+        fn to_f32(self) -> f32 {
+            self.0
+        }
+        fn from_f32(v: f32) -> Self {
+            Self(v)
+        }
+    }
+    let mut mt = MemTable::<Component>::new(1);
+    mt.set_auto_build_quiver(false);
+    for id in 1..=32 {
+        mt.insert_with_id(id, &[Component(1.)], Default::default())
+            .unwrap();
+    }
+    let mut ctx = PipelineContext::new(&mt, PipelineBudget::default());
+    ctx.query_control = Some(CONTROL.with(Clone::clone));
+    let op = ExactVectorSearch {
+        query: vec![Component(1.)],
+        top_k: 1,
+    };
+    assert_eq!(
+        execute_pipeline(&mut ctx, &[Box::new(op)])
+            .unwrap_err()
+            .code(),
+        "TDB_QUERY_CANCELLED"
+    );
+    assert_eq!(SCORED.get(), 1);
+}
+
 struct ReadPair;
 impl PipelineOperator<f32> for ReadPair {
     fn name(&self) -> &'static str {
@@ -1030,4 +1079,40 @@ fn 扩展阶段只报告本阶段实际遍历工作() {
             .collect::<Vec<_>>(),
         [(0, 0), (2, 1), (0, 0)]
     );
+}
+
+#[test]
+fn 三种集合运算共享绑定身份() {
+    use triviumdb::query::pipeline::BindingValue;
+    let set = |values: &[i64]| {
+        NodeSet::from_rows(
+            values
+                .iter()
+                .map(|&v| {
+                    let mut row = NodeRow::new(7);
+                    row.bindings = Some(std::sync::Arc::new(std::collections::BTreeMap::from([(
+                        "v".into(),
+                        BindingValue::Int(v),
+                    )])));
+                    row
+                })
+                .collect(),
+        )
+    };
+    for (op, expected) in [
+        (SetOperation::Union, vec![1, 2, 3]),
+        (SetOperation::Intersect, vec![2]),
+        (SetOperation::Difference, vec![1]),
+    ] {
+        let actual = combine_sets(set(&[1, 2, 2]), set(&[2, 3]), op);
+        let values = actual
+            .rows()
+            .iter()
+            .map(|row| match row.bindings.as_ref().unwrap()["v"] {
+                BindingValue::Int(v) => v,
+                ref other => panic!("意外绑定 {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected);
+    }
 }

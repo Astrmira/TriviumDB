@@ -1,12 +1,46 @@
 //! MATCH 的显式栈遍历：按物理边保留行重数，并在节点、路径和邻边扫描处检查预算。
 use super::{
-    EdgeDirection, QueryControl, TqlPattern, TqlResult, TriviumError, VectorType,
-    eval_predicate_env, matches_filter_with_id,
+    EdgeDirection, QueryControl, TqlPattern, TriviumError, VectorType, eval_predicate_env,
+    matches_filter_with_id,
 };
 use crate::graph::view::GraphRead;
 use crate::node::{Edge, NodeId};
 use crate::storage::memtable::MemTable;
 use std::collections::{HashMap, HashSet};
+
+/// 遍历和预算共用同一出口；纯计数只保留基数。
+pub(super) trait MatchSink<R> {
+    fn emit(&mut self, row: R) -> crate::Result<()>;
+    fn len(&self) -> usize;
+    fn truncate(&mut self, limit: usize);
+}
+
+impl<R> MatchSink<R> for Vec<R> {
+    fn emit(&mut self, row: R) -> crate::Result<()> {
+        self.push(row);
+        Ok(())
+    }
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn truncate(&mut self, limit: usize) {
+        Vec::truncate(self, limit);
+    }
+}
+
+pub(super) struct Count(pub usize);
+impl<R> MatchSink<R> for Count {
+    fn emit(&mut self, _: R) -> crate::Result<()> {
+        self.0 += 1;
+        Ok(())
+    }
+    fn len(&self) -> usize {
+        self.0
+    }
+    fn truncate(&mut self, limit: usize) {
+        self.0 = self.0.min(limit);
+    }
+}
 
 pub(super) struct WorkBudget<'a> {
     used: usize,
@@ -238,10 +272,11 @@ pub(super) fn walk<T: VectorType>(
     pattern: &TqlPattern,
     predicate: Option<&super::Predicate>,
     return_vars: &[String],
+    snapshot: &impl Fn(&str, NodeId) -> crate::Result<crate::node::Node<T>>,
     var_map: &HashMap<String, usize>,
     env: &mut [Option<NodeId>],
     start: NodeId,
-    results: &mut TqlResult<T>,
+    results: &mut impl MatchSink<HashMap<String, crate::node::Node<T>>>,
     budget: &mut WorkBudget<'_>,
     row_limit: usize,
     memory: &super::QueryMemory,
@@ -314,12 +349,12 @@ pub(super) fn walk<T: VectorType>(
                     for var in return_vars {
                         if let Some(&slot) = var_map.get(var)
                             && let Some(id) = env[slot]
-                            && let node = memory.snapshot(id, mt)?
+                            && let node = snapshot(var, id)?
                         {
                             row.insert(var.clone(), node);
                         }
                     }
-                    results.push(row);
+                    results.emit(row)?;
                     if results.len() >= row_limit {
                         return Ok(false);
                     }

@@ -180,7 +180,7 @@ impl TqlParser {
 
     fn expect(&mut self, expected: &TqlToken) -> Result<(), String> {
         let tok = self.advance();
-        if &tok == expected {
+        if Self::token_matches(&tok, expected) {
             Ok(())
         } else {
             Err(self.error_previous(format!("Expected {:?}, got {:?}", expected, tok)))
@@ -203,7 +203,15 @@ impl TqlParser {
     }
 
     fn at(&self, expected: &TqlToken) -> bool {
-        self.peek() == expected
+        Self::token_matches(self.peek(), expected)
+    }
+
+    fn token_matches(token: &TqlToken, expected: &TqlToken) -> bool {
+        match (token, expected) {
+            (TqlToken::Ident(s), TqlToken::Rank) => s.eq_ignore_ascii_case("rank"),
+            (TqlToken::Ident(s), TqlToken::Matches) => s.eq_ignore_ascii_case("matches"),
+            _ => token == expected,
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -635,15 +643,7 @@ impl TqlParser {
         self.expect(&TqlToken::LParen)?;
 
         // 变量名（可选）
-        let var = if let TqlToken::Ident(_) = self.peek() {
-            if let TqlToken::Ident(name) = self.advance() {
-                Some(name)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let var = self.optional_ident()?;
 
         // 内联文档过滤 {key: val, ...} (Q1: 支持 Mongo 操作符)
         // 空 {} 视为无条件（与旧 Cypher 兼容）
@@ -688,11 +688,7 @@ impl TqlParser {
 
         let mut labels = Vec::new();
         let mut hop_range = None;
-        let var = if matches!(self.peek(), TqlToken::Ident(_)) {
-            Some(self.parse_ident()?)
-        } else {
-            None
-        };
+        let var = self.optional_ident()?;
 
         // 标签部分（可选）
         if self.at(&TqlToken::Colon) {
@@ -1516,7 +1512,10 @@ impl TqlParser {
                     self.finish_source("filter", filter_mark);
                 }
 
-                TqlToken::Ident(_) | TqlToken::StringLit(_) | TqlToken::Rank => {
+                TqlToken::Ident(_)
+                | TqlToken::StringLit(_)
+                | TqlToken::Rank
+                | TqlToken::Matches => {
                     let field = self.parse_field_name()?;
                     self.expect(&TqlToken::Colon)?;
 
@@ -1751,9 +1750,11 @@ impl TqlParser {
                                     | TqlToken::Gt
                                     | TqlToken::Gte
                                     | TqlToken::Is
-                                    | TqlToken::Matches
                             )
-                        );
+                        ) || self
+                            .tokens
+                            .get(i + 1)
+                            .is_some_and(|t| Self::token_matches(t, &TqlToken::Matches));
                     }
                 }
                 _ => {}
@@ -2116,18 +2117,11 @@ impl TqlParser {
                 self.expect(&TqlToken::RParen)?;
                 Ok(TqlExpr::Coalesce(values))
             }
-            TqlToken::Ident(_) | TqlToken::Rank => {
+            TqlToken::Ident(_) | TqlToken::Rank | TqlToken::Matches => {
                 let ident = self.parse_ident()?;
                 if self.at(&TqlToken::Dot) {
                     self.advance();
-                    let field = if self.at(&TqlToken::Matches) {
-                        let mark = self.source_mark();
-                        self.advance();
-                        self.finish_source("identifier", mark);
-                        "matches".to_owned()
-                    } else {
-                        self.parse_ident()?
-                    };
+                    let field = self.parse_ident()?;
                     Ok(TqlExpr::Property { var: ident, field })
                 } else {
                     Ok(TqlExpr::Variable(ident))
@@ -2182,6 +2176,17 @@ impl TqlParser {
         }
     }
 
+    fn optional_ident(&mut self) -> Result<Option<String>, String> {
+        if matches!(
+            self.peek(),
+            TqlToken::Ident(_) | TqlToken::Rank | TqlToken::Matches
+        ) {
+            self.parse_ident().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn parse_ident(&mut self) -> Result<String, String> {
         self.sourced("identifier", Self::parse_ident_source_inner)
     }
@@ -2189,7 +2194,8 @@ impl TqlParser {
     fn parse_ident_source_inner(&mut self) -> Result<String, String> {
         match self.advance() {
             TqlToken::Ident(s) => Ok(s),
-            TqlToken::Rank => Ok("rank".into()),
+            TqlToken::Rank => Ok("RANK".into()),
+            TqlToken::Matches => Ok("MATCHES".into()),
             other => Err(self.error_previous(format!("Expected identifier, got {:?}", other))),
         }
     }
@@ -2218,7 +2224,8 @@ impl TqlParser {
         match self.advance() {
             TqlToken::Ident(s) => Ok(s),
             TqlToken::StringLit(s) => Ok(s),
-            TqlToken::Rank => Ok("rank".into()),
+            TqlToken::Rank => Ok("RANK".into()),
+            TqlToken::Matches => Ok("MATCHES".into()),
             other => Err(self.error_previous(format!("Expected field name, got {:?}", other))),
         }
     }
@@ -2406,13 +2413,14 @@ impl TqlParser {
     }
 
     fn parse_create_action_source_inner(&mut self) -> Result<CreateAction, String> {
+        let mut positions = std::collections::HashMap::new();
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
 
         loop {
             let node_mark = self.source_mark();
             self.expect(&TqlToken::LParen)?;
-            let mut current_var = self.parse_create_node_identity(nodes.len());
+            let mut current_var = self.parse_create_node_identity(nodes.len())?;
             let payload = if self.at(&TqlToken::LBrace) {
                 self.parse_create_payload()?
             } else {
@@ -2420,7 +2428,7 @@ impl TqlParser {
                 serde_json::json!({})
             };
             self.expect(&TqlToken::RParen)?;
-            merge_create_node(&mut nodes, current_var.clone(), payload)?;
+            merge_create_node(&mut nodes, &mut positions, current_var.clone(), payload)?;
             self.finish_source("create_node", node_mark);
 
             while self.at(&TqlToken::Dash) {
@@ -2448,7 +2456,7 @@ impl TqlParser {
                                 "未知 CREATE 边属性 (Unknown CREATE edge field): {key}"
                             )));
                         }
-                        weight = self.parse_json_number()? as f32;
+                        weight = self.parse_finite_f32()?;
                         self.expect_separator_or_end(&TqlToken::RBrace)?;
                     }
                     self.expect(&TqlToken::RBrace)?;
@@ -2457,7 +2465,7 @@ impl TqlParser {
                 self.expect(&TqlToken::Arrow)?;
                 let node_mark = self.source_mark();
                 self.expect(&TqlToken::LParen)?;
-                let dst_var = self.parse_create_node_identity(nodes.len());
+                let dst_var = self.parse_create_node_identity(nodes.len())?;
                 let dst_payload = if self.at(&TqlToken::LBrace) {
                     self.parse_create_payload()?
                 } else {
@@ -2465,7 +2473,7 @@ impl TqlParser {
                     serde_json::json!({})
                 };
                 self.expect(&TqlToken::RParen)?;
-                merge_create_node(&mut nodes, dst_var.clone(), dst_payload)?;
+                merge_create_node(&mut nodes, &mut positions, dst_var.clone(), dst_payload)?;
                 self.finish_source("create_node", node_mark);
                 edges.push(CreateEdge {
                     src_var: current_var,
@@ -2487,14 +2495,11 @@ impl TqlParser {
         Ok(CreateAction { nodes, edges })
     }
 
-    fn parse_create_node_identity(&mut self, index: usize) -> String {
-        if let TqlToken::Ident(name) = self.peek().clone() {
-            self.advance();
-            name
-        } else {
-            // $ 前缀由词法器识别为操作符，用户变量无法占用该命名空间。
-            format!("$anon_{index}")
-        }
+    fn parse_create_node_identity(&mut self, index: usize) -> Result<String, String> {
+        // $ 前缀属于内部匿名节点，用户标识符无法占用。
+        Ok(self
+            .optional_ident()?
+            .unwrap_or_else(|| format!("$anon_{index}")))
     }
 
     /// 解析 CREATE 节点的 payload: {key: val, ...} → serde_json::Value
@@ -2677,13 +2682,12 @@ impl TqlParser {
 
 fn merge_create_node(
     nodes: &mut Vec<CreateNode>,
+    positions: &mut std::collections::HashMap<String, usize>,
     var: String,
     payload: serde_json::Value,
 ) -> Result<(), String> {
-    if let Some(existing) = nodes
-        .iter_mut()
-        .find(|node| node.var.as_deref() == Some(var.as_str()))
-    {
+    if let Some(&index) = positions.get(&var) {
+        let existing = &mut nodes[index];
         let has_existing_payload = existing
             .payload
             .as_object()
@@ -2698,6 +2702,7 @@ fn merge_create_node(
         return Ok(());
     }
 
+    positions.insert(var.clone(), nodes.len());
     nodes.push(CreateNode {
         var: Some(var),
         payload,
@@ -2705,7 +2710,11 @@ fn merge_create_node(
     Ok(())
 }
 
-fn collect_return_kind_vars(kind: &ReturnExprKind, output: &mut Vec<String>, bare_fields: bool) {
+pub(super) fn collect_return_kind_vars(
+    kind: &ReturnExprKind,
+    output: &mut Vec<String>,
+    bare_fields: bool,
+) {
     match kind {
         ReturnExprKind::Var(var) if var != "*" && !bare_fields => output.push(var.clone()),
         ReturnExprKind::Property(var, _) => output.push(var.clone()),
@@ -2715,7 +2724,7 @@ fn collect_return_kind_vars(kind: &ReturnExprKind, output: &mut Vec<String>, bar
     }
 }
 
-fn collect_expr_vars(expr: &TqlExpr, output: &mut Vec<String>, bare_fields: bool) {
+pub(super) fn collect_expr_vars(expr: &TqlExpr, output: &mut Vec<String>, bare_fields: bool) {
     match expr {
         TqlExpr::Variable(_) if bare_fields => {}
         TqlExpr::Variable(var)

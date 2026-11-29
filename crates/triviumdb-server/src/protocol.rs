@@ -202,7 +202,16 @@ pub struct BulkNodeRecord {
     #[serde(default, deserialize_with = "deserialize_optional_id")]
     pub id: Option<u64>,
     pub vector: Vec<f32>,
+    #[serde(deserialize_with = "deserialize_import_payload")]
     pub payload: serde_json::Value,
+}
+
+// 传输对象的外壳不占用节点 Payload 的解码深度。
+fn deserialize_import_payload<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<serde_json::Value, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(de)?;
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

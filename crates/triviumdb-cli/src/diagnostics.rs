@@ -25,28 +25,22 @@ pub struct Diagnostic {
 impl Diagnostic {
     /// 从 `(input, ParseErrorAt)` 计算诊断；位置自动 clamp 到 input 范围内。
     pub fn from_parse_error(input: &str, err: &ParseErrorAt) -> Self {
-        let pos = err.byte_pos.min(input.len());
-        let mut line_start = 0usize;
-        let mut line_no = 0usize;
-        for (i, ch) in input.char_indices() {
-            if i >= pos {
-                break;
-            }
-            if ch == '\n' {
-                line_no += 1;
-                line_start = i + 1;
-            }
-        }
-        let line_end = input[line_start..]
-            .find('\n')
-            .map(|n| line_start + n)
-            .unwrap_or(input.len());
-        let line_text = input[line_start..line_end].to_string();
-        // 列号按 unicode scalar 数（与编辑器列号一致），跳过行起始字节
-        let col = input[line_start..pos].chars().count();
+        let pos = input.floor_char_boundary(err.byte_pos.min(input.len()));
+        let span = triviumdb::error::QuerySpan::at(input, pos).expect("位置已对齐字符边界");
+        let prefix = &input[..pos];
+        let start = if prefix.ends_with('\r') && input[pos..].starts_with('\n') {
+            pos + 1
+        } else {
+            prefix.rfind(['\r', '\n']).map_or(0, |offset| offset + 1)
+        };
+        let line_text = input[start..]
+            .split(['\r', '\n'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
         Diagnostic {
-            line: line_no,
-            col,
+            line: span.line - 1,
+            col: span.column - 1,
             line_text,
             msg: err.msg.clone(),
         }
@@ -90,5 +84,23 @@ impl Diagnostic {
             "^".red().bold()
         ));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 各类换行下的字节位置映射到相同的字符列() {
+        for separator in ["\r", "\r\n", "\n"] {
+            let source = format!("首行{separator}甲乙?{separator}末行");
+            let unknown = source.find('?').unwrap();
+            let diag = Diagnostic::from_parse_error(&source, &ParseErrorAt::new("?", unknown));
+            assert_eq!(
+                (diag.line, diag.col, diag.line_text.as_str()),
+                (1, 2, "甲乙?")
+            );
+        }
     }
 }

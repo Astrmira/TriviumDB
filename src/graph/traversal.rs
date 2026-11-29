@@ -25,6 +25,7 @@ struct ExpansionEdge<'a> {
 /// - 剩余能量按有效出边权重的绝对值归一化，保证单层传播能量不被出度放大；
 /// - `inhibition` 边携带负能量，但与普通边共享同一绝对能量预算；
 /// - CCSA、入度抑制和疲劳都在归一化前进入有效边权重。
+/// - 无错误返回的底层接口对有限输入的越界结果饱和到 f32 端点；数据库检索返回结构化错误。
 pub fn expand_graph<T: crate::VectorType>(
     db: &MemTable<T>,
     seeds: Vec<SearchHit>,
@@ -73,7 +74,7 @@ pub(crate) fn expand_graph_view<T: crate::VectorType>(
     )
 }
 
-/// 执行可按标签限制的有限深度 SA-PPR。
+/// 执行可按标签限制的有限深度 SA-PPR。无错误返回的底层接口对有限输入的越界结果饱和到 f32 端点。
 pub fn expand_graph_with_labels<T: crate::VectorType>(
     db: &MemTable<T>,
     seeds: Vec<SearchHit>,
@@ -133,6 +134,7 @@ pub(crate) fn expand_graph_with_labels_view<T: crate::VectorType>(
         min_edge_weight,
         edge_direction,
         &mut fatigue,
+        |score| Ok(score.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32),
         || Ok::<(), std::convert::Infallible>(()),
         |_| Ok(()),
         |id| Ok(db.facts().get_payload(id)),
@@ -159,11 +161,15 @@ pub(crate) fn expand_graph_with_labels_checked<T: crate::VectorType, E>(
     min_edge_weight: f32,
     edge_direction: EdgeDirection,
     fatigue: &mut FatigueDelta,
+    narrow: impl Fn(f64) -> Result<f32, E>,
     mut check: impl FnMut() -> Result<(), E>,
     admit_hits: impl FnOnce(&[(NodeId, f32)]) -> Result<(), E>,
     load_payload: impl Fn(NodeId) -> Result<Option<std::sync::Arc<serde_json::Value>>, E>,
 ) -> Result<Vec<SearchHit>, E> {
     if max_depth == 0 || seeds.is_empty() {
+        for hit in &seeds {
+            narrow(f64::from(hit.score))?;
+        }
         return Ok(seeds);
     }
     let scores = expand_graph_checked(
@@ -180,6 +186,7 @@ pub(crate) fn expand_graph_with_labels_checked<T: crate::VectorType, E>(
         min_edge_weight,
         edge_direction,
         fatigue,
+        narrow,
         |_| check(),
     )?;
     admit_hits(&scores)?;
@@ -199,9 +206,9 @@ pub(crate) fn expand_graph_with_labels_checked<T: crate::VectorType, E>(
 
 fn activate<E>(
     id: NodeId,
-    energy: f32,
-    total: &mut BTreeMap<NodeId, f32>,
-    tier: &mut BTreeMap<NodeId, f32>,
+    energy: f64,
+    total: &mut BTreeMap<NodeId, f64>,
+    tier: &mut BTreeMap<NodeId, f64>,
     metrics: &mut TraversalMetrics,
     admit: &mut impl FnMut(TraversalMetrics) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -237,6 +244,18 @@ impl FatigueDelta {
     }
 }
 
+pub(crate) fn finite_diffusion_score(score: f64) -> crate::Result<f32> {
+    let score = score as f32;
+    if score.is_finite() {
+        Ok(score)
+    } else {
+        Err(crate::TriviumError::QueryExecution(
+            "图扩散分数超出有限 f32 范围 (Graph diffusion score exceeds the finite f32 range)"
+                .into(),
+        ))
+    }
+}
+
 pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
     db: &impl GraphRead<T>,
     seeds: impl IntoIterator<Item = SearchHit>,
@@ -251,15 +270,16 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
     min_edge_weight: f32,
     edge_direction: EdgeDirection,
     fatigue: &mut FatigueDelta,
+    narrow: impl Fn(f64) -> Result<f32, E>,
     mut admit: impl FnMut(TraversalMetrics) -> Result<(), E>,
 ) -> Result<Vec<(NodeId, f32)>, E> {
     let mut metrics = TraversalMetrics::default();
     admit(metrics)?;
 
-    let alpha = restart_alpha.clamp(0.0, 1.0);
+    let alpha = f64::from(restart_alpha.clamp(0.0, 1.0));
     let mut seed_mass = 0.0f64;
-    let mut total_activation = BTreeMap::<NodeId, f32>::new();
-    let mut current_tier = BTreeMap::<NodeId, f32>::new();
+    let mut total_activation = BTreeMap::<NodeId, f64>::new();
+    let mut current_tier = BTreeMap::<NodeId, f64>::new();
     let mut seed_distribution = BTreeMap::<NodeId, f64>::new();
     let mut active_fatigue = Vec::new();
     for seed in seeds {
@@ -283,7 +303,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
         } else {
             1.0
         };
-        let energy = seed.score * fatigue_discount;
+        let energy = f64::from(seed.score) * fatigue_discount;
         *total_activation.entry(seed.id).or_insert(0.0) += energy;
         *current_tier.entry(seed.id).or_insert(0.0) += energy;
     }
@@ -306,7 +326,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
         }
         metrics.depth_reached = depth.saturating_add(1);
         admit(metrics)?;
-        let mut next_tier = BTreeMap::<NodeId, f32>::new();
+        let mut next_tier = BTreeMap::<NodeId, f64>::new();
 
         for (curr_id, curr_energy) in current_tier {
             admit(metrics)?;
@@ -317,7 +337,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
             let restart_energy = curr_energy * alpha;
             if restart_energy > 0.0 {
                 for (&seed_id, &share) in &seed_distribution {
-                    let injected = restart_energy * share as f32;
+                    let injected = restart_energy * share;
                     activate(
                         seed_id,
                         injected,
@@ -352,13 +372,10 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
                 EdgeDirection::Incoming | EdgeDirection::Both
             ) {
                 for source in db.get_incoming_sources(curr_id) {
-                    for edge in db.get_edges(*source).unwrap_or_default() {
+                    for edge in db.edges_between(*source, curr_id) {
                         metrics.examined_edges = metrics.examined_edges.saturating_add(1);
                         admit(metrics)?;
-                        if edge.target_id == curr_id
-                            && !(matches!(edge_direction, EdgeDirection::Both)
-                                && *source == curr_id)
-                        {
+                        if !(matches!(edge_direction, EdgeDirection::Both) && *source == curr_id) {
                             edges.push(ExpansionEdge {
                                 target_id: *source,
                                 label: &edge.label,
@@ -389,7 +406,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
             if edges.is_empty() {
                 // 悬挂节点没有出边，其传播预算回注到个性化种子，避免能量凭空消失。
                 for (&seed_id, &share) in &seed_distribution {
-                    let injected = spread_budget * share as f32;
+                    let injected = spread_budget * share;
                     activate(
                         seed_id,
                         injected,
@@ -455,8 +472,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
             }
 
             for (target_id, sign, magnitude) in weighted_edges {
-                let transmitted =
-                    (f64::from(spread_budget) * (magnitude / normalizer) * f64::from(sign)) as f32;
+                let transmitted = spread_budget * (magnitude / normalizer) * f64::from(sign);
                 activate(
                     target_id,
                     transmitted,
@@ -470,7 +486,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
 
         next_tier.retain(|_, energy| *energy > 0.0 && energy.is_finite());
         if lateral_inhibition_threshold > 0 && next_tier.len() > lateral_inhibition_threshold {
-            let mut sorted_tier: Vec<(NodeId, f32)> = next_tier.into_iter().collect();
+            let mut sorted_tier: Vec<(NodeId, f64)> = next_tier.into_iter().collect();
             sorted_tier.sort_by(|a, b| b.1.total_cmp(&a.1));
             sorted_tier.truncate(lateral_inhibition_threshold);
             next_tier = sorted_tier.into_iter().collect();
@@ -485,7 +501,7 @@ pub(crate) fn expand_graph_checked<T: crate::VectorType, E>(
     for (id, score) in total_activation {
         admit(metrics)?;
         if db.contains(id) {
-            expanded_results.push((id, score));
+            expanded_results.push((id, narrow(score)?));
         }
     }
     expanded_results.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));

@@ -171,6 +171,8 @@ fn 清单dtype与主文件不一致时快照不能校验或发布恢复目录() 
 
 #[test]
 fn 快照与不可变打开共用存活节点数并跳过墓碑() {
+    use triviumdb::storage::snapshot::{manifest_path, write_manifest};
+
     for mode in [StorageMode::Rom, StorageMode::Mmap] {
         let dir = super::support::TestDir::new("live_manifest");
         let path = dir.file("source.tdb");
@@ -189,12 +191,21 @@ fn 快照与不可变打开共用存活节点数并跳过墓碑() {
         db.delete(1).unwrap();
         db.create_snapshot(&dir.file("copy"), "gen").unwrap();
         assert_eq!(verify_snapshot(&dir.file("copy")).unwrap().node_count, 1);
-        db.publish_generation_manifest("gen").unwrap();
+        let mut manifest = db.publish_generation_manifest("gen").unwrap();
         db.close().unwrap();
         let mut reader = Database::<f32>::open_immutable(&path, 1).unwrap();
         assert_eq!(reader.all_node_ids().unwrap(), [2]);
         reader.close().unwrap();
-        triviumdb::storage::snapshot::write_manifest(&path, "gen", "f32", 1, 2).unwrap();
+        let published = manifest_path(&path);
+        let original = std::fs::read(&published).unwrap();
+        for count in [0, 2, 99] {
+            let error = write_manifest(&path, "replacement", "f32", 1, count).unwrap_err();
+            assert_eq!(error.code(), "TDB_IMMUTABLE_ARTIFACT");
+            assert_eq!(std::fs::read(&published).unwrap(), original);
+        }
+        // 单独构造节点数有误的外部清单，验证已有制品的读取准入。
+        manifest.node_count = 2;
+        std::fs::write(published, serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(
             Database::<f32>::open_immutable(&path, 1)
                 .err()

@@ -1,6 +1,6 @@
 # TriviumDB Server（HTTP 服务端版）
 
-> 本文说明 `0.9.4-beta.2` 源码中的 nightly Server，覆盖 HTTP 协议、并发调度、部署与关闭。服务端使用 Rust、Axum 和 Tokio，许可为 Apache-2.0。版本记录见[变更说明](changes/0.9.4-beta.2.md)。
+> 本文说明 `0.9.4` 源码中的 nightly Server，覆盖 HTTP 协议、并发调度、部署与关闭。服务端使用 Rust、Axum 和 Tokio，许可为 Apache-2.0。版本记录见[变更说明](changes/0.9.4.md)。
 
 ---
 
@@ -51,6 +51,8 @@ Server 支持多客户端访问、Writer Actor、Group Commit、OCC、健康监�
 当前开发版将内核错误的 `code`、`details` 和 `schema_version: 1` 原样映射到 HTTP，`message` 与 RFC Problem Details 的 `detail` 同义。原 HTTP 分类名通过 `legacyCode` 提供迁移信息，例如 `QUERY_PARSE_ERROR` → `TDB_QUERY_PARSE`。超出 JavaScript 安全整数域的详情字段编码为十进制字符串。期限到达使用 `TDB_QUERY_DEADLINE_EXCEEDED`、HTTP 504 和 `legacyCode=REQUEST_TIMEOUT`，主动取消使用 `TDB_QUERY_CANCELLED` 和 HTTP 408。携带写入结果的期限错误保持 `retryable=false`。写队列满采用 `TDB_BUSY`、`details.resource=write_queue` 及 `legacyCode=WRITE_QUEUE_FULL`，其余 HTTP 和缓存类别见[重试与兼容目录](error-contracts.md#重试与兼容目录)。
 
 开始关闭后，新读写请求使用 HTTP 503 和 `TDB_DATABASE_CLOSED`，`details` 为空对象，保留 `legacyCode: "SERVICE_UNAVAILABLE"`，`retryable` 为 `false`。调用方按实例生命周期处理该错误；已经准入的请求继续遵守排空与提交契约。
+
+普通 `POST /v1/tql` 的 `indexAdvice` 反映入口实际使用的扫描路径。例如，`age >= 18` 仍需扫描且缺少有序索引时，建议创建 `ordered(age)`。通过结构主键访问节点时，建议列表为空。
 
 TQL 词法／语法拒绝使用 HTTP 400 和 `TDB_QUERY_PARSE`，保留 `legacyCode: "QUERY_PARSE_ERROR"`。`stage` 区分 `lex`、`parse`，`target.query_span` 按内核提供的准确位置可选返回。嵌入 Console HTTP 的 `error` 信封保留相同字段；完整定义见 [TQL 结构化诊断](tql-reference.md#结构化查询诊断)。
 
@@ -261,7 +263,7 @@ Content-Type: application/vnd.triviumdb.vector+f32
 {"source":1,"target":2,"label":"related","weight":1.0}
 ```
 
-请求体使用 `Content-Type: application/x-ndjson`。当前协议边界：
+请求体使用 UTF-8 编码及 `Content-Type: application/x-ndjson`，可附带 `charset=utf-8`。缺失或不支持的媒体类型返回 HTTP 415。每行是具名字段的 JSON 对象。节点 Payload 独立校验，最多支持 127 层嵌套。
 
 - 整个 HTTP body 受 `max_body_bytes` 限制；
 - 单行最大 1 MiB；
@@ -281,6 +283,7 @@ Content-Type: application/vnd.triviumdb.vector+f32
 - 删除节点或边后移除对应版本条目，并更新仍存在的关联节点版本。对已删除实体使用旧 ETag 会返回冲突。TQL 写入统一推进细粒度版本代际并释放旧版本表。
 - Core 版本不匹配返回 `409 TDB_WRITE_CONFLICT`，HTTP 前置头条件拒绝使用 `TDB_HTTP_PRECONDITION_FAILED` 并保留 `legacyCode=WRITE_CONFLICT`。
 - `Idempotency-Key` 同键同请求重放首次结果，同键不同请求返回 `409 TDB_IDEMPOTENCY_CONFLICT`，旧类别为 IDEMPOTENCY_KEY_REUSED。
+- `--idempotency-capacity 0` 时，带 `Idempotency-Key` 的写请求在入队前返回 HTTP 400、`TDB_INVALID_INPUT` 和 `write.outcome = not_committed`。省略该请求头可执行普通写入。
 - 幂等缓存按键保存请求的 SHA-256 摘要与回执。组同步完成后确认回执；实体 ETag 刷新遇到读取错误时，Server 整体失效旧 ETag。缓存和 generation 在进程重启后重置。
 
 统一错误响应包含 `code`、双语 `title`、`detail` 和 `retryable`。常见状态码包括 400、404、409、413、415、422、423、500、503 和 504。

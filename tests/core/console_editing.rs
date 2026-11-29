@@ -63,7 +63,8 @@ fn 完整WAL封条同时恢复事实与回执且未封条事务全部不可见()
         json!([
             {"op":"updatePayload","id":"1","payload":{"state":"after"}},
             {"op":"insert","vector":[0,1],"payload":{"state":"created"}},
-            {"op":"link","source":"1","target":"2","label":"rel","weight":0.5,"metadata":{"fact":true}}
+            {"op":"link","source":"1","target":"2","label":"rel","weight":1.0,"metadata":{"fact":true}},
+            {"op":"link","source":"1","target":"2","label":"rel","weight":0.5}
         ]),
     );
     let acknowledged = call(&mut db, &session, command.clone());
@@ -122,6 +123,14 @@ fn 完整WAL封条同时恢复事实与回执且未封条事务全部不可见()
             assert_eq!(first.edges[0].label, "rel");
             assert_eq!(first.edges[0].weight, 0.5);
             assert_eq!(first.edges[0].metadata, json!({"fact":true}));
+            let mut clear = command.clone();
+            clear["operations"][3]["metadata"] = Value::Null;
+            for changed in [status(clear.clone()), clear] {
+                assert!(matches!(
+                    recovered.console_request(&fresh, &wire(changed)),
+                    Err(TriviumError::IdempotencyConflict)
+                ));
+            }
             let second = recovered.get(2).unwrap().unwrap();
             assert_eq!(second.vector, vec![0., 1.]);
             assert_eq!(second.payload, json!({"state":"created"}));

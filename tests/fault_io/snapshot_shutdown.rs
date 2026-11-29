@@ -84,7 +84,7 @@ fn 快照拒绝占用源库制品路径并保留未刷盘写入() {
 
 #[test]
 fn 快照拒绝有完整清单但索引与主库串档() {
-    use triviumdb::storage::snapshot::write_manifest;
+    use triviumdb::storage::snapshot::{manifest_path, write_manifest};
     let root = tempfile::tempdir().unwrap();
     let make = |name: &str, vector: &[f32]| {
         let file = root.path().join(format!("{name}.tdb"));
@@ -92,19 +92,40 @@ fn 快照拒绝有完整清单但索引与主库串档() {
         let mut db = Database::<f32>::open(file.to_str().unwrap(), 2).unwrap();
         db.insert_with_id(1, vector, serde_json::json!({"name":name}))
             .unwrap();
-        db.create_snapshot(snapshot.to_str().unwrap(), name)
+        let manifest = db
+            .create_snapshot(snapshot.to_str().unwrap(), name)
             .unwrap();
-        snapshot
+        (snapshot, manifest)
     };
-    let first = make("first", &[0.25, 0.0]);
-    let second = make("second", &[0.75, 0.0]);
+    let (first, mut first_manifest) = make("first", &[0.25, 0.0]);
+    let (second, second_manifest) = make("second", &[0.75, 0.0]);
     std::fs::copy(
         second.join("database.tdb.idx"),
         first.join("database.tdb.idx"),
     )
     .unwrap();
     let mismatched_main = first.join("database.tdb");
-    write_manifest(mismatched_main.to_str().unwrap(), "first", "f32", 2, 1).unwrap();
+    assert_eq!(
+        write_manifest(mismatched_main.to_str().unwrap(), "first", "f32", 2, 1)
+            .unwrap_err()
+            .code(),
+        "TDB_CORRUPTED_FILE"
+    );
+    // 模拟外部制成的清单：索引摘要与实际字节一致，但索引来自另一份库。
+    *first_manifest
+        .files
+        .iter_mut()
+        .find(|file| file.suffix == ".idx")
+        .unwrap() = second_manifest
+        .files
+        .into_iter()
+        .find(|file| file.suffix == ".idx")
+        .unwrap();
+    std::fs::write(
+        manifest_path(mismatched_main.to_str().unwrap()),
+        serde_json::to_vec(&first_manifest).unwrap(),
+    )
+    .unwrap();
     let restore = root.path().join("restored");
     assert_eq!(
         verify_snapshot(first.to_str().unwrap()).unwrap_err().code(),

@@ -2492,18 +2492,7 @@ impl QuIVer {
     /// [Default SM: u64长度 + QDSM版本化路由行及CRC，长度0表示按原始向量恢复]
     /// ```
     pub fn save_to_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-        use std::io::{BufWriter, Write};
-
-        let tmp_path = path.with_extension("quiver.tmp");
-        let file = std::fs::File::create(&tmp_path)?;
-        let mut w = BufWriter::new(file);
-
-        self.write_snapshot(&mut w)?;
-        w.flush()?;
-        let file = w.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        drop(file);
-        crate::storage::fs::robust_rename_and_sync(&tmp_path, path)?;
+        crate::storage::fs::write_atomic_file(path, |writer| self.write_snapshot(writer))?;
 
         tracing::info!(
             "QuIVer 索引已持久化 (QuIVer index persisted)：{} 个节点，dim={}，max_level={}",

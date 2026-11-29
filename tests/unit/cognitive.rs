@@ -20,6 +20,24 @@ fn dot_零向量() {
 }
 
 #[test]
+fn 点积保留大乘积抵消后的有限结果() {
+    assert_eq!(dot(&[1e20, 1e20], &[1e20, -1e20]), 0.);
+    let h = 2f32.powi(120);
+    let m = 2f32.powi(60);
+    assert_eq!(dot(&[h, m, 1., -m, -h], &[1.; 5]), 1.);
+}
+
+#[test]
+fn 等质量相同方向的精排在旋转后保留相同的四个候选() {
+    for direction in [[1., 0.], [1., 3.], [-3., 1.]] {
+        assert_eq!(
+            dpp_greedy(&vec![direction.to_vec(); 8], &[1.; 8], 4, 0.),
+            [0, 1, 2, 3]
+        );
+    }
+}
+
+#[test]
 fn l2_norm_单位向量() {
     assert!((l2_norm(&[1.0, 0.0, 0.0]) - 1.0).abs() < 1e-6);
 }

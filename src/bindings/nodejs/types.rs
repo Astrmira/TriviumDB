@@ -37,6 +37,8 @@ pub(super) fn search_hit_to_js(env: Env, hit: crate::node::SearchHit) -> napi::R
 pub struct JsReachabilityStep {
     pub from: f64,
     pub to: f64,
+    pub edge_source: f64,
+    pub edge_target: f64,
     pub label: String,
     pub weight: f64,
     pub metadata: NodeJson,
@@ -54,6 +56,8 @@ pub struct JsReachabilityResult {
 #[napi(object)]
 pub struct JsReachabilityOutput {
     pub results: Vec<JsReachabilityResult>,
+    pub peak_frontier_size: f64,
+    pub depth_reached: f64,
     pub visited_nodes: f64,
     pub traversed_edges: f64,
     pub truncated: bool,
@@ -197,6 +201,8 @@ pub(super) fn to_js_reachability(
                 Ok(JsReachabilityStep {
                     from: node_id_to_js(env, step.from)?,
                     to: node_id_to_js(env, step.to)?,
+                    edge_source: node_id_to_js(env, step.edge_source)?,
+                    edge_target: node_id_to_js(env, step.edge_target)?,
                     label: step.label,
                     weight: f64::from(step.weight),
                     metadata: step.metadata.into(),

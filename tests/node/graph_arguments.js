@@ -12,7 +12,7 @@ function runGraphArguments(root, { TriviumDB }) {
   const paths = fixture.paths.map(row => ({
     sourceId: row.source_id, targetId: row.target_id, depth: row.depth, path: row.path,
     steps: row.steps.map(step => ({
-      from: step.from, to: step.to, label: step.label, weight: step.weight, metadata: step.metadata,
+      from: step.from, to: step.to, edgeSource: step.edge_source, edgeTarget: step.edge_target, label: step.label, weight: step.weight, metadata: step.metadata,
     })),
   }))
   const subgraph = {
@@ -26,7 +26,7 @@ function runGraphArguments(root, { TriviumDB }) {
   const expected = {
     neighbors: fixture.neighbors,
     reachable: paths,
-    reachableDetailed: { results: paths, visitedNodes: 3, traversedEdges: 2, truncated: false },
+    reachableDetailed: { results: paths, peakFrontierSize: fixture.stats.peak_frontier_size, depthReached: fixture.stats.depth_reached, visitedNodes: 3, traversedEdges: 2, truncated: false },
     querySubgraph: subgraph,
   }
   for (const dtype of ['f32', 'f16', 'u64']) {
@@ -39,6 +39,12 @@ function runGraphArguments(root, { TriviumDB }) {
       for (const node of fixture.nodes) db.insertWithId(node.id, node.vector, node.payload)
       for (const edge of fixture.edges) db.upsertEdge(edge.source_id, edge.target_id, edge.label, edge.weight, edge.metadata)
       const before = fs.readFileSync(file + '.wal')
+      const resultLimit = { maxDepth: 2, maxResults: 1 }
+      assert.throws(() => db.reachable(7, resultLimit), err =>
+        err.code === 'TDB_TRAVERSAL_BUDGET_EXCEEDED' && err.details.dimension === 'results')
+      const partial = db.reachableDetailed(7, resultLimit)
+      assert.equal(partial.truncated, true)
+      assert.deepEqual(partial.results.map(r => r.targetId), [11])
       // 数量回调采用公开默认预算，深度二覆盖完整三节点链。
       const validFields = {
         direction: 'outgoing', minDepth: 1, maxDepth: 2,
@@ -143,7 +149,7 @@ function runGraphArguments(root, { TriviumDB }) {
       for (const options of [undefined, null]) {
         assert.deepEqual(db.reachable(7, options), paths.slice(0, 1))
         assert.deepEqual(db.reachableDetailed(7, options), {
-          results: paths.slice(0, 1), visitedNodes: 2, traversedEdges: 1, truncated: false,
+          results: paths.slice(0, 1), peakFrontierSize: 1, depthReached: 1, visitedNodes: 2, traversedEdges: 1, truncated: false,
         })
         assert.deepEqual(db.querySubgraph(7, options), {
           nodes: subgraph.nodes.slice(0, 2), edges: subgraph.edges.slice(0, 1),
@@ -154,6 +160,8 @@ function runGraphArguments(root, { TriviumDB }) {
       const limited = db.reachableDetailed(11, { direction: 'both', maxFrontierSize: 1 })
       assert.equal(limited.truncated, true)
       assert.deepEqual(limited.results.map(row => row.targetId), [7])
+      const [step] = limited.results[0].steps
+      assert.deepEqual([step.from, step.to, step.edgeSource, step.edgeTarget], [11, 7, 7, 11])
       db.updateVector(7, [0, 1])
     } finally { db.close() }
     const moved = directory + '-moved'

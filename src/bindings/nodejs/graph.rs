@@ -12,6 +12,7 @@ use super::types::{
     JsClusterResult, JsEdge, JsIncomingEdge, JsReachabilityOutput, JsReachabilityResult,
     JsSubgraphEdge, JsSubgraphNode, JsSubgraphResult, to_js_reachability,
 };
+use crate::graph::budget::BudgetExhaustionPolicy;
 use napi::bindgen_prelude::Either;
 use napi::{Env, JsUnknown};
 use napi_derive::napi;
@@ -195,7 +196,7 @@ impl TriviumDB {
         id: Either<f64, JsUnknown>,
         options: Option<JsUnknown>,
     ) -> napi::Result<Vec<JsReachabilityResult>> {
-        let config = parse_reachability_options(env, options)?;
+        let config = parse_reachability_options(env, options, BudgetExhaustionPolicy::Error)?;
         let id = parse_usize_argument(env, id, "id", None)? as u64;
         dispatch!(self, db => db.reachable(id, &config))
             .map_err(|error| to_napi_error(env, error))?
@@ -211,18 +212,36 @@ impl TriviumDB {
         id: Either<f64, JsUnknown>,
         options: Option<JsUnknown>,
     ) -> napi::Result<JsReachabilityOutput> {
-        let config = parse_reachability_options(env, options)?;
+        let config = parse_reachability_options(env, options, BudgetExhaustionPolicy::Partial)?;
         let id = parse_usize_argument(env, id, "id", None)? as u64;
         let output = dispatch!(self, db => db.reachable_detailed(id, &config))
             .map_err(|error| to_napi_error(env, error))?;
         Ok(JsReachabilityOutput {
+            peak_frontier_size: super::arguments::count_to_js(
+                env,
+                output.peak_frontier_size,
+                "peakFrontierSize",
+            )?,
+            depth_reached: super::arguments::count_to_js(
+                env,
+                output.depth_reached,
+                "depthReached",
+            )?,
             results: output
                 .results
                 .into_iter()
                 .map(|value| to_js_reachability(env, value))
                 .collect::<napi::Result<_>>()?,
-            visited_nodes: output.visited_nodes as f64,
-            traversed_edges: output.traversed_edges as f64,
+            visited_nodes: super::arguments::count_to_js(
+                env,
+                output.visited_nodes,
+                "visitedNodes",
+            )?,
+            traversed_edges: super::arguments::count_to_js(
+                env,
+                output.traversed_edges,
+                "traversedEdges",
+            )?,
             truncated: output.truncated,
         })
     }
@@ -234,7 +253,7 @@ impl TriviumDB {
         id: Either<f64, JsUnknown>,
         options: Option<JsUnknown>,
     ) -> napi::Result<JsSubgraphResult> {
-        let config = parse_reachability_options(env, options)?;
+        let config = parse_reachability_options(env, options, BudgetExhaustionPolicy::Partial)?;
         let id = parse_usize_argument(env, id, "id", None)? as u64;
         let output = dispatch!(self, db => db.query_subgraph(id, &config))
             .map_err(|error| to_napi_error(env, error))?;

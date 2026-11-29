@@ -31,6 +31,46 @@ fn files(path: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+#[test]
+fn 缺失的维护来源不会创建文件且重复边按身份计入回执() {
+    use triviumdb::database::inspection::transfer;
+    let root = TempDir::new().unwrap();
+    let missing = root.path().join("missing.tdb");
+    let missing = missing.to_str().unwrap();
+    tdb()
+        .args(["compact", missing, "--dim", "1"])
+        .assert()
+        .failure();
+    tdb()
+        .args(["import", missing, "missing.jsonl", "--dim", "1"])
+        .current_dir(root.path())
+        .assert()
+        .failure();
+    assert_eq!(
+        transfer::export_current::<f32>(missing, 1, 0, root.path())
+            .unwrap_err()
+            .code(),
+        "TDB_IO"
+    );
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    let input = root.path().join("edges.jsonl");
+    let record = json!({"id":1,"vector":[1.0],"edges":[{"target":1,"label":"r","weight":1.0},{"target":1,"label":"r","weight":2.0}]});
+    std::fs::write(&input, record.to_string()).unwrap();
+    let result = tdb()
+        .args(["import", missing, input.to_str().unwrap(), "--dim", "1"])
+        .assert()
+        .success();
+    let receipt = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(receipt.contains("1 条边（处理 2 条边记录）"), "{receipt}");
+    let db = Database::<f32>::open_read_only(missing, 1).unwrap();
+    let edges = db.get(1).unwrap().unwrap().edges;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        (edges[0].target_id, edges[0].label.as_str(), edges[0].weight),
+        (1, "r", 2.)
+    );
+}
+
 fn roundtrip<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     dtype: &str,
     vector: &[T],
@@ -105,6 +145,85 @@ fn roundtrip<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
         assert!(second.edges.is_empty());
         restored.close().unwrap();
     }
+}
+
+#[test]
+fn 深层事实在导入导出和离线迁移后完整保留() {
+    use triviumdb::database::inspection::transfer;
+    let root = TempDir::new().unwrap();
+    let path = |name| root.path().join(name).to_str().unwrap().to_owned();
+    let (source, imported, restored, dump) = (
+        path("source.tdb"),
+        path("imported.tdb"),
+        path("restored.tdb"),
+        path("dump.jsonl"),
+    );
+    let facts = root.path().join("facts");
+    std::fs::create_dir(&facts).unwrap();
+    let nested = (0..127).fold(json!("叶"), |child, level| {
+        if level % 2 == 0 {
+            Value::Array(vec![child])
+        } else {
+            Value::Object(serde_json::Map::from_iter([("k".into(), child)]))
+        }
+    });
+    let mut db = Database::<f32>::open(&source, 1).unwrap();
+    db.insert_with_id(1, &[1.], nested.clone()).unwrap();
+    db.upsert_edge(1, 1, "rel", 0.5, nested.clone()).unwrap();
+    db.close().unwrap();
+    tdb().args(["export", &source, &dump]).assert().success();
+    tdb()
+        .args(["import", &imported, &dump, "--dim", "1"])
+        .assert()
+        .success();
+    let fingerprint = transfer::export_current::<f32>(&source, 1, 0, &facts).unwrap();
+    assert_eq!(
+        transfer::restore::<f32>(&facts, &restored, StorageMode::Mmap, 0).unwrap(),
+        fingerprint
+    );
+    for file in [&imported, &restored] {
+        let db = Database::<f32>::open_read_only(file, 1).unwrap();
+        let node = db.get(1).unwrap().unwrap();
+        assert_eq!(node.payload, nested);
+        assert_eq!(node.edges.len(), 1);
+        assert_eq!(node.edges[0].metadata, nested);
+        assert_eq!(
+            (
+                node.edges[0].target_id,
+                node.edges[0].label.as_str(),
+                node.edges[0].weight
+            ),
+            (1, "rel", 0.5)
+        );
+    }
+    for positional in [
+        r#"[5,[0],{},[]]"#,
+        r#"{"id":5,"vector":[0],"edges":[[1,"edge",1,null]]}"#,
+    ] {
+        std::fs::write(&dump, positional).unwrap();
+        tdb()
+            .args(["import", &imported, &dump, "--dim", "1"])
+            .assert()
+            .failure();
+    }
+    // 再增加一层时应整批拒绝，可写入的前一条也不能提交。
+    let too_deep = format!("[{}]", serde_json::to_string(&nested).unwrap());
+    let invalid = format!(
+        r#"{{"vector":[0]}}
+{{"vector":[0],"edges":[{{"target":1,"metadata":{too_deep}}}]}}"#
+    );
+    std::fs::write(&dump, invalid).unwrap();
+    tdb()
+        .args(["import", &imported, &dump, "--dim", "1"])
+        .assert()
+        .failure();
+    assert_eq!(
+        Database::<f32>::open_read_only(&imported, 1)
+            .unwrap()
+            .all_node_ids()
+            .unwrap(),
+        [1]
+    );
 }
 
 #[test]

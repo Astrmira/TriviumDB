@@ -33,15 +33,9 @@ fn compare_input_identity<T>(
 ) -> std::cmp::Ordering {
     match (left, right) {
         (Input::Nodes(a, x), Input::Nodes(b, y)) => {
-            let edge_key = |edge: &EdgeView| (edge.source_id, edge.target_id);
-            let edge_order = match (x, y) {
-                (Some((_, x)), Some((_, y))) => x
-                    .graph_id
-                    .cmp(&y.graph_id)
-                    .then_with(|| edge_key(x).cmp(&edge_key(y)))
-                    .then_with(|| x.label.cmp(&y.label)),
-                _ => x.is_some().cmp(&y.is_some()),
-            };
+            let edge_order = x
+                .map(|(_, e)| e.identity())
+                .cmp(&y.map(|(_, e)| e.identity()));
             edge_order.then_with(|| match entry {
                 QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } => pattern
                     .nodes
@@ -171,18 +165,7 @@ fn expression<T: VectorType>(
             let Some((_, edge)) = edge else {
                 return RuntimeValue::Null;
             };
-            match field.as_str() {
-                "weight" => RuntimeValue::Float(f64::from(edge.weight)),
-                "label" => RuntimeValue::Str(edge.label.clone()),
-                "graph_id" => edge
-                    .graph_id
-                    .clone()
-                    .map_or(RuntimeValue::Null, RuntimeValue::Str),
-                "source" | "source_id" => runtime_u64(edge.source_id),
-                "target" | "target_id" => runtime_u64(edge.target_id),
-                "metadata" => json_to_runtime(&edge.metadata),
-                _ => json_to_runtime(&edge.metadata[field]),
-            }
+            EdgeField::select(edge, field).into_value()
         }
         TqlExpr::Variable(var) => {
             if let Some((name, edge)) = edge
@@ -525,11 +508,55 @@ fn order_value<T: VectorType>(
                 match &item.kind {
                     ReturnExprKind::Var(source)
                     | ReturnExprKind::Scalar(TqlExpr::Variable(source)) => var.clone_from(source),
+                    ReturnExprKind::Scalar(expr) => {
+                        let Input::Pipeline(row) = &inputs[index] else {
+                            return Ok(RuntimeValue::Null);
+                        };
+                        let (_, Some(source)) = projected_value(expr, row, scope.mt) else {
+                            return Ok(RuntimeValue::Null);
+                        };
+                        *var = source.to_owned();
+                    }
                     _ => return Ok(RuntimeValue::Null),
                 }
             }
             expression(&resolved, &inputs[index], scope)
         }
+    })
+}
+
+pub(super) fn finish_count<T: VectorType>(
+    count: usize,
+    scope: &Scope<'_, T>,
+) -> Result<Vec<Row<T>>, TriviumError> {
+    (|| {
+        #[cfg(feature = "test-hooks")]
+        crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeTqlProjection);
+        scope.limits.check_cancelled()?;
+        validate_return_columns(&scope.query.returns)?;
+        let ReturnClause::Expressions(items) = &scope.query.returns else {
+            unreachable!()
+        };
+        if scope.query.limit == Some(0) || scope.query.offset.unwrap_or(0) > 0 {
+            return Ok(Vec::new());
+        }
+        let mut values = HashMap::new();
+        for item in items {
+            let name = column_name(item);
+            scope.memory.retain(256usize.saturating_add(name.len()))?;
+            let value = if item.distinct { count.min(1) } else { count };
+            values.insert(name, json_to_tql_value(serde_json::json!(value)));
+        }
+        Ok(vec![Row {
+            source: None,
+            values,
+            group_key: Vec::new(),
+        }])
+    })()
+    .map_err(|error| {
+        scope
+            .limits
+            .error(error, QueryErrorStage::Execute, SourceSelector::Return)
     })
 }
 
@@ -733,9 +760,32 @@ pub(super) fn into_nodes<T: VectorType>(
     scope: &Scope<'_, T>,
 ) -> Result<TqlResult<T>, TriviumError> {
     let mut aggregate_keys = Vec::new();
+    let mut entity_aliases = Vec::new();
+    let bare_find =
+        matches!(scope.query.entry, QueryEntry::Find { .. }) && scope.pipeline.is_none();
+    let mut first_source = None;
+    let mut retained = None;
+    let mut prunable = Vec::new();
     if let ReturnClause::Expressions(items) = &scope.query.returns {
+        let mut names = HashSet::new();
         let mut name_counts = HashMap::new();
+        prunable = get_prunable_vars(items);
         for item in items {
+            if let (
+                ReturnExprKind::Var(source) | ReturnExprKind::Scalar(TqlExpr::Variable(source)),
+                Some(alias),
+            ) = (&item.kind, &item.alias)
+                && (!bare_find || source == "_")
+            {
+                entity_aliases.push(alias);
+            } else if !is_aggregate(&item.kind) {
+                let mut vars = Vec::new();
+                super::super::tql_parser::collect_return_kind_vars(&item.kind, &mut vars, false);
+                if first_source.is_none() {
+                    first_source = vars.first().cloned();
+                }
+                names.extend(vars);
+            }
             let column = column_name(item);
             let name = match (&item.kind, &item.alias) {
                 (ReturnExprKind::Aggregate(func, _), None) => format!("{func:?}").to_lowercase(),
@@ -746,25 +796,29 @@ pub(super) fn into_nodes<T: VectorType>(
                 aggregate_keys.push((column, name, item.alias.is_none()));
             }
         }
+        retained = Some(names);
         for (column, name, _) in &mut aggregate_keys {
             if name_counts[name] > 1 {
                 name.clone_from(column);
             }
         }
     }
+    if let ReturnClause::Variables(names) = &scope.query.returns {
+        first_source = names.first().cloned();
+        retained = Some(names.iter().cloned().collect());
+    }
     let mut output = Vec::new();
-    for row in rows {
+    for mut row in rows {
         let mut bindings = match row.source.map(|index| &inputs[index]) {
             Some(Input::Nodes(nodes, _)) => (*nodes).clone(),
             Some(Input::Pipeline(input)) => {
                 let name = scope.pipeline.map_or("_", |(name, _)| name);
-                let names = match &scope.query.returns {
-                    ReturnClause::All => scope.pipeline.map_or_else(
+                let names: Vec<_> = match &retained {
+                    Some(names) => names.iter().cloned().collect(),
+                    None => scope.pipeline.map_or_else(
                         || vec![name.to_owned()],
                         |(_, names)| names.iter().cloned().collect(),
                     ),
-                    ReturnClause::Variables(names) => names.clone(),
-                    ReturnClause::Expressions(items) => extract_vars_from_exprs(items),
                 };
                 let mut bindings = HashMap::new();
                 for name in names {
@@ -786,30 +840,36 @@ pub(super) fn into_nodes<T: VectorType>(
             }
             None => HashMap::new(),
         };
-        let retained = match &scope.query.returns {
-            ReturnClause::All => None,
-            ReturnClause::Variables(vars) => Some(vars.clone()),
-            ReturnClause::Expressions(items) => {
-                let grouping = items.iter().any(|item| is_aggregate(&item.kind));
-                let selected = items
-                    .iter()
-                    .filter(|item| !grouping || !is_aggregate(&item.kind))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                Some(extract_vars_from_exprs(&selected))
-            }
-        };
-        if let Some(retained) = retained {
-            // 旧节点容器使用首个投影名标记 FIND 的来源节点，标量求值仍使用隐式绑定。
-            if matches!(scope.query.entry, QueryEntry::Find { .. })
-                && scope.pipeline.is_none()
-                && !retained.iter().any(|name| name == "_")
-                && let Some(name) = retained.first()
+        if let Some(names) = &retained {
+            // FIND 的无前缀属性兼容旧节点容器的来源键。
+            if bare_find
+                && !names.contains("_")
+                && let Some(name) = &first_source
                 && let Some(node) = bindings.remove("_")
             {
                 bindings.insert(name.clone(), node);
             }
-            bindings.retain(|name, _| retained.contains(name));
+            bindings.retain(|name, _| names.contains(name));
+        }
+        for name in &prunable {
+            if let Some(node) = bindings.get_mut(name) {
+                node.vector.clear();
+                node.edges.clear();
+            }
+        }
+        // 从已求值的输出列取实体，交换别名时也能同时保留两端。
+        for alias in &entity_aliases {
+            if let Some(TqlValue::Node(node)) = row.values.remove(*alias) {
+                if bindings
+                    .get(*alias)
+                    .is_some_and(|bound| bound.id != node.id)
+                {
+                    return Err(TriviumError::QueryExecution(
+                        "节点返回键冲突 (Conflicting node result keys)".into(),
+                    ));
+                }
+                bindings.insert((*alias).clone(), node);
+            }
         }
         for (column, preferred, implicit) in &aggregate_keys {
             let value = row.values.get(column).map(value_json).ok_or_else(|| {
@@ -823,6 +883,12 @@ pub(super) fn into_nodes<T: VectorType>(
             } else {
                 preferred
             };
+            if bindings.contains_key(name) {
+                return Err(TriviumError::QueryExecution(
+                    "聚合列与节点返回键冲突 (Aggregate column conflicts with node result key)"
+                        .into(),
+                ));
+            }
             bindings.insert(
                 name.clone(),
                 Node {
@@ -835,7 +901,6 @@ pub(super) fn into_nodes<T: VectorType>(
         }
         output.push(bindings);
     }
-    apply_projection_pruning(&scope.query.returns, &mut output);
     Ok(output)
 }
 
@@ -922,13 +987,15 @@ fn pipeline_binding_bytes<T: VectorType>(
             .map_or(64, crate::storage::payload_store::query_clone_peak),
         (Some(RuntimeValue::Str(value)), None) => value.len().saturating_add(64),
         (Some(RuntimeValue::Path(value)), None) => value.len().saturating_mul(8).saturating_add(64),
-        (Some(RuntimeValue::Edge(edge)), None | Some("metadata")) => {
+        (Some(RuntimeValue::Edge(edge)), None) => {
             crate::storage::payload_store::query_clone_peak(&edge.metadata)
                 .saturating_add(edge.label.len())
                 .saturating_add(edge.graph_id.as_ref().map_or(0, String::len))
                 .saturating_add(256)
         }
-        (Some(RuntimeValue::Edge(edge)), Some("label")) => edge.label.len().saturating_add(64),
+        (Some(RuntimeValue::Edge(edge)), Some(field)) => {
+            EdgeField::select(edge, field).clone_peak()
+        }
         _ => 64,
     })
 }

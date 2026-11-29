@@ -43,6 +43,11 @@ pub(super) fn ensure_empty(target: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let lock = parent.join(format!("{leaf}.lock"));
     for entry in std::fs::read_dir(parent)? {
         let entry = entry?;
@@ -128,7 +133,7 @@ impl Destination {
             .open(format!("{target}.lock"))?;
         lease
             .try_lock_exclusive()
-            .map_err(|_| TriviumError::DatabaseLocked(target.clone()))?;
+            .map_err(|error| crate::storage::fs::database_lock_error(error, &target))?;
         ensure_empty(&target)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut nonce = NEXT.load(Ordering::Relaxed);
@@ -292,6 +297,7 @@ pub(super) fn migrate<T: VectorType + serde::Serialize + serde::de::DeserializeO
         reservation,
         destination.lease.take(),
         None,
+        false,
     )?;
     Ok((database, ids))
 }

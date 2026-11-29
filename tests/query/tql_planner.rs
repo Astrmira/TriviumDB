@@ -441,12 +441,12 @@ fn planner_限流与_explain_不物化无索引全集() {
         "bitmap 等值查询不需要全集"
     );
     let complement = plan_filter_with_limit(&Filter::Ne("group".into(), json!(1)), Some(10), &mt);
-    assert_eq!(complement.candidates.len(), 180);
-    assert_eq!(
-        mt.id_materializations(),
-        before + 1,
-        "bitmap 补集只按需物化一次"
-    );
+    let expected: Vec<_> = (0..200u64)
+        .filter(|sequence| sequence % 10 != 1)
+        .map(|sequence| sequence + 1)
+        .collect();
+    assert_eq!(complement.candidates, expected);
+    assert_eq!(mt.id_materializations(), before, "位图补集直接遍历活动节点");
 }
 
 #[test]

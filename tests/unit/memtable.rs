@@ -720,7 +720,7 @@ fn text_index_keyword_和_bm25() {
     mt.index_text(2, "hello world rust programming");
     mt.build_text_index().unwrap();
 
-    let ac = mt.text_engine().search_ac("rust");
+    let ac = mt.text_engine().search_ac("rust").unwrap();
     assert!(ac.contains_key(&1));
 
     let bm25 = mt.text_engine().search_bm25("rust", 1.5, 0.75);

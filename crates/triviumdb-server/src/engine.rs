@@ -33,7 +33,7 @@ pub struct QueryResult {
     pub rows: QueryRows,
     pub version: VersionSnapshot,
     pub columns: Vec<String>,
-    pub index_fields: Vec<String>,
+    pub index_advice: Vec<serde_json::Value>,
 }
 
 #[derive(Debug)]
@@ -231,6 +231,7 @@ struct EngineInner {
     writer_released: Notify,
     versions: Arc<Mutex<VersionState>>,
     prepared: Mutex<PreparedCache>,
+    idempotency_enabled: bool,
     metrics: EngineMetricState,
     max_write_batch_size: usize,
     max_write_batch_delay: Duration,
@@ -457,6 +458,7 @@ impl EngineHandle {
             #[cfg(all(test, feature = "test-hooks"))]
             batch_before_execute: Mutex::new(None),
             database,
+            idempotency_enabled: config.idempotency_capacity != 0,
             read_slots,
             max_concurrent_reads,
             waiting_writers: AtomicUsize::new(0),
@@ -546,8 +548,8 @@ impl EngineHandle {
         let versions = self.inner.versions.clone();
         let control = QueryControl::with_deadline(deadline);
         self.run_read(deadline, control.clone(), move |database| {
-            let rows = database
-                .tql_with_control(&query, control.clone())
+            let (rows, advice) = control
+                .collecting_index_advice(|tracked| database.tql_with_control(&query, tracked))
                 .map_err(ApiError::from)?;
             let columns = if rows.is_empty() {
                 triviumdb::query::tql_parser::parse_tql_diagnostic(&query)
@@ -556,17 +558,15 @@ impl EngineHandle {
             } else {
                 Vec::new()
             };
-            let index_fields = database
-                .index_info()
-                .map_err(ApiError::from)?
-                .into_iter()
-                .flat_map(|index| index.fields)
-                .collect();
+            let index_advice = advice.into_iter().map(|(field, kind)| serde_json::json!({
+                "kind": kind, "fields": [field],
+                "reason": "查询扫描此属性，可建立对应索引 (The query scans this property; consider creating an index of the suggested kind)",
+            })).collect();
             control.check().map_err(ApiError::from)?;
             Ok(QueryResult {
                 rows,
                 columns,
-                index_fields,
+                index_advice,
                 version: lock_or_recover(&versions).snapshot(),
             })
         })
@@ -644,7 +644,7 @@ impl EngineHandle {
                     Vec::new()
                 },
                 rows,
-                index_fields: Vec::new(),
+                index_advice: Vec::new(),
                 version: lock_or_recover(&versions).snapshot(),
             })
         })
@@ -1120,6 +1120,11 @@ impl EngineHandle {
             .map_err(write_admission_error)?;
         if Instant::now() >= deadline {
             return Err(write_admission_error(ApiError::timeout()));
+        }
+        if idempotency.is_some() && !self.inner.idempotency_enabled {
+            return Err(write_admission_error(ApiError::invalid_request(
+                "服务端已关闭幂等回执，带幂等键的写入需要正数回执容量 (Keyed writes require a positive idempotency capacity)"
+            ).at_field("Idempotency-Key")));
         }
         let (response, receiver) = oneshot::channel();
         self.inner

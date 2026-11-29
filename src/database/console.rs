@@ -450,8 +450,14 @@ struct EdgeRecord {
     target: String,
     label: String,
     weight: f32,
-    #[serde(default)]
-    metadata: Value,
+    #[serde(default, deserialize_with = "present_metadata")]
+    metadata: Option<Value>,
+}
+
+fn present_metadata<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(de).map(Some)
 }
 #[derive(Deserialize, Serialize)]
 #[serde(
@@ -901,13 +907,16 @@ impl<T: VectorType + Serialize + serde::de::DeserializeOwned> Database<T> {
                     ));
                 }
                 // 指纹按解析后的完整事务内容编码，requestId 仅关联响应，不参与幂等身份。
-                let mut fingerprint = LimitedWriter::new(options.max_request_bytes, &runtime)?;
-                let encoded = fingerprint.json(&(&expected_revision, &operations));
-                fingerprint.verify(encoded, false)?;
+                let (mut fingerprint, legacy_len) = edit_fingerprint(
+                    &expected_revision,
+                    &operations,
+                    options.max_request_bytes,
+                    &runtime,
+                )?;
                 {
                     let mt = super::read_or_recover(&self.memtable);
                     if let Some(receipt) = mt.editing.receipt(&idempotency_key) {
-                        if receipt.fingerprint != fingerprint.bytes {
+                        if !fingerprint.matches_receipt(&receipt.fingerprint, legacy_len) {
                             return Err(TriviumError::IdempotencyConflict);
                         }
                         let revision =
@@ -990,12 +999,15 @@ impl<T: VectorType + Serialize + serde::de::DeserializeOwned> Database<T> {
                     return Err(invalid("编辑版本令牌无效 (Invalid edit revision token)"));
                 }
                 check_count(operations.len(), options.max_operations)?;
-                let mut fingerprint = LimitedWriter::new(options.max_request_bytes, &runtime)?;
-                let encoded = fingerprint.json(&(&expected_revision, &operations));
-                fingerprint.verify(encoded, false)?;
+                let (fingerprint, legacy_len) = edit_fingerprint(
+                    &expected_revision,
+                    &operations,
+                    options.max_request_bytes,
+                    &runtime,
+                )?;
                 let mt = super::read_or_recover(&self.memtable);
                 if let Some(receipt) = mt.editing.receipt(&idempotency_key)
-                    && receipt.fingerprint != fingerprint.bytes
+                    && !fingerprint.matches_receipt(&receipt.fingerprint, legacy_len)
                 {
                     return Err(TriviumError::IdempotencyConflict);
                 }
@@ -1247,13 +1259,13 @@ fn append_operation<T: VectorType + serde::de::DeserializeOwned>(
             builder.update_vector(id(&raw)?, &decode_vector::<T>(vector)?)
         }
         Operation::Delete { id: raw } => builder.delete(id(&raw)?),
-        Operation::Link { record } => builder.upsert_edge(
-            id(&record.source)?,
-            id(&record.target)?,
-            &record.label,
-            record.weight,
-            record.metadata,
-        ),
+        Operation::Link { record } => {
+            let (src, dst) = (id(&record.source)?, id(&record.target)?);
+            match record.metadata {
+                Some(value) => builder.upsert_edge(src, dst, &record.label, record.weight, value),
+                None => builder.link(src, dst, &record.label, record.weight),
+            }
+        }
         Operation::LinkFromInsert {
             insert_index,
             target,
@@ -1278,6 +1290,29 @@ fn append_operation<T: VectorType + serde::de::DeserializeOwned>(
     Ok(())
 }
 
+// 旧回执用同一份 JSON 表示省略和显式 null。保留原字节作为前缀；新回执逐个
+// 记录有歧义的 link 的元数据是否出现，使两种操作只能重放各自的结果。
+fn edit_fingerprint(
+    expected_revision: &str,
+    operations: &[Operation],
+    limit: usize,
+    runtime: &crate::ResourceRuntime,
+) -> Result<(LimitedWriter, usize)> {
+    let mut writer = LimitedWriter::new(limit, runtime)?;
+    let encoded = writer.json(&(expected_revision, operations));
+    writer.verify(encoded, false)?;
+    let legacy_len = writer.bytes.len();
+    for operation in operations {
+        if let Operation::Link { record } = operation
+            && record.metadata.as_ref().is_none_or(Value::is_null)
+        {
+            let encoded = writer.raw(&[u8::from(record.metadata.is_some())]);
+            writer.verify(encoded, false)?;
+        }
+    }
+    Ok((writer, legacy_len))
+}
+
 struct LimitedWriter {
     bytes: Vec<u8>,
     limit: usize,
@@ -1295,6 +1330,10 @@ impl LimitedWriter {
             failure: None,
         })
     }
+    fn matches_receipt(&self, stored: &[u8], legacy_len: usize) -> bool {
+        stored == self.bytes || stored == &self.bytes[..legacy_len]
+    }
+
     fn json(&mut self, value: &impl Serialize) -> Result<()> {
         serde_json::to_writer(self, value).map_err(|error| {
             invalid(format!(

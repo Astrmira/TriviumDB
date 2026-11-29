@@ -1,6 +1,6 @@
 # 嵌入式 Console 宿主接入
 
-> 本文说明 `0.9.4-beta.2` 嵌入式 Console 的宿主协议、权限、文件锁、生命周期和前端接入。版本记录见[变更说明](changes/0.9.4-beta.2.md)。
+> 本文说明 `0.9.4` 嵌入式 Console 的宿主协议、权限、文件锁、生命周期和前端接入。版本记录见[变更说明](changes/0.9.4.md)。
 
 ---
 
@@ -163,7 +163,7 @@ Python/Node 提供同步 JSON 调用入口。HTTP 或 IPC 包装、端口监听�
 | `features` | `query`、`vector`、`graph`、`indexes`、`transactions`、`import` | 枚举，未知值拒绝 |
 | `maxRequestBytes` | `4194304` | `1..=67108864`，单位为字节 |
 | `maxResponseBytes` | `16777216` | `1..=67108864`，单位为字节 |
-| `maxOperations` | `1000` | `1..=1000`，限制读取工作集行数、批量记录、写计划、显式 `topK` 及图预算 |
+| `maxOperations` | `1000` | `1..=1000`，限制读取工作集行数、批量记录、实际写指令、显式 `topK` 及图预算。TQL 对同一节点的多字段 `SET` 计一次写入，零匹配计零次。匹配行数和实际写指令分别受 `maxOperations` 限制，匹配还受数据库配置的行数上限约束 |
 | `queryTimeoutMs` | `30000` | `1..=300000`，单位为毫秒；受外部 deadline 约束 |
 
 `edges` 在复制结果前检查实际需要读取的邻接表。查询入边时，预算覆盖来源节点中需要检查的全部出边。`path` 分别限制已发现节点数与已扫描原始边数，标签过滤前扫描的边也计入预算。超限由当前请求返回 `QueueFull`，详情字段 `resource` 为 `console_operations`。
@@ -204,7 +204,7 @@ Python/Node 提供同步 JSON 调用入口。HTTP 或 IPC 包装、端口监听�
 
 `query` 支持 `parameters` 对象，返回 `rows`、`rowCount` 和 `columns`；节点列包含 `id`、`vector`、`payload`、`edges`。`getNodes` 保持输入顺序，并以 `missingIds` 报告缺失项。查询中的 `UInt` 和超出 JavaScript 安全范围的 `Int` 标量返回十进制字符串，`Path` 的 ID 同样使用字符串。
 
-操作及参数见资源包 `console-contract.json`。`transaction` 的 `op` 包含 `insert`、`updatePayload`、`updateVector`、`delete`、`link`、`linkFromInsert`、`unlink`；`insert` 的 `id` 可省略，`link` 接收 `source`、`target`、`label`、`weight` 和可选 `metadata`，`unlink` 的 `label` 可省略。`importNodes` / `importEdges` 分别以同样的节点/边记录整请求原子提交。索引 `kind` 支持 `hash`、`ordered`、`bitmap`、`ngram`、`unique`、`composite`、`uniqueComposite`。
+操作及参数见资源包 `console-contract.json`。`transaction` 的 `op` 包含 `insert`、`updatePayload`、`updateVector`、`delete`、`link`、`linkFromInsert`、`unlink`；`insert` 的 `id` 可省略，`link` 接收 `source`、`target`、`label`、`weight` 和可选 `metadata`。重复 `link` 时，省略 `metadata` 保留已有元数据，显式传入 `null` 会清空元数据。`unlink` 的 `label` 可省略。`importNodes` / `importEdges` 分别以同样的节点/边记录整请求原子提交。索引 `kind` 支持 `hash`、`ordered`、`bitmap`、`ngram`、`unique`、`composite`、`uniqueComposite`。
 
 `linkFromInsert` 接收 `insertIndex`、`target`、`label`、`weight` 和可选 `metadata`。`insertIndex` 是本事务此前插入操作的零起点序号，包含显式 ID 和自动 ID 插入。Core 在事务写锁内解析真实源 ID，并按当前投影验证端点和权重；将节点插入放在连边之前，可引用本批后续记录。Rust 的 `Transaction`／`TxBuilder` 提供对应的 `upsert_edge_from_insert()`，Python／Node 通过相同的 Console 请求使用。非法序号返回 `TDB_INVALID_INPUT` 并定位到 `insert_index`，失败请求按原子事务规则处理。
 

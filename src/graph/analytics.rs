@@ -364,26 +364,43 @@ pub fn triangle_metrics(
     let control = crate::request::control().unwrap_or_default();
     control.check()?;
     let mut counts = BTreeMap::from_iter(graph.undirected.keys().map(|&id| (id, 0u64)));
-    let mut work = 0usize;
+    let mut remaining = max_work;
+    let mut charge = || -> Result<()> {
+        crate::graph::budget::check_control(&control)?;
+        remaining = remaining.checked_sub(1).ok_or_else(|| {
+            TriviumError::QueryExecution(
+                "三角计数超过交集工作预算 (Triangle count exceeds intersection work budget)".into(),
+            )
+        })?;
+        Ok(())
+    };
     for (&a, neighbors) in &graph.undirected {
         crate::graph::budget::check_control(&control)?;
-        for &b in neighbors.iter().filter(|&&neighbor| neighbor > a) {
-            crate::graph::budget::check_control(&control)?;
+        for (index, &b) in neighbors.iter().enumerate().rev() {
+            if b <= a {
+                break;
+            }
+            charge()?;
             let Some(b_neighbors) = graph.undirected.get(&b) else {
                 continue;
             };
-            for &c in b_neighbors.iter().filter(|&&neighbor| neighbor > b) {
-                crate::graph::budget::check_control(&control)?;
-                work = work.saturating_add(1);
-                if work > max_work {
-                    return Err(TriviumError::QueryExecution(
-                        "三角计数超过交集工作预算 (Triangle count exceeds intersection work budget)".into(),
-                    ));
+            // 从两个有序表末端求交，只访问可能满足 a < b < c 的后缀。
+            let (mut left, mut right) = (&neighbors[index + 1..], b_neighbors.as_slice());
+            while let (Some((&x, xs)), Some((&y, ys))) = (left.split_last(), right.split_last()) {
+                charge()?;
+                if y <= b {
+                    break;
                 }
-                if neighbors.contains(&c) {
-                    *counts.entry(a).or_default() += 1;
-                    *counts.entry(b).or_default() += 1;
-                    *counts.entry(c).or_default() += 1;
+                match x.cmp(&y) {
+                    std::cmp::Ordering::Less => right = ys,
+                    std::cmp::Ordering::Greater => left = xs,
+                    std::cmp::Ordering::Equal => {
+                        *counts.entry(a).or_default() += 1;
+                        *counts.entry(b).or_default() += 1;
+                        *counts.entry(x).or_default() += 1;
+                        left = xs;
+                        right = ys;
+                    }
                 }
             }
         }
@@ -393,7 +410,7 @@ pub fn triangle_metrics(
         .map(|(id, count)| {
             let degree = graph.undirected.get(&id).map_or(0, Vec::len);
             let coefficient = if degree >= 2 {
-                2.0 * count as f64 / (degree * (degree - 1)) as f64
+                2.0 * count as f64 / (degree as f64 * (degree - 1) as f64)
             } else {
                 0.0
             };
@@ -805,7 +822,7 @@ pub(crate) fn harmonic_centrality_with_work(
             work,
             max_work,
         )?;
-        let score = distances
+        let score: f64 = distances
             .into_iter()
             .map(|(id, cost)| (id, cost.value()))
             .filter(|&(target, distance)| {
@@ -813,6 +830,11 @@ pub(crate) fn harmonic_centrality_with_work(
             })
             .map(|(_, distance)| 1.0 / distance)
             .sum();
+        if !score.is_finite() {
+            return Err(TriviumError::QueryExecution(
+                "调和中心性超出有限 f64 范围 (Harmonic centrality exceeds finite f64 range)".into(),
+            ));
+        }
         output.insert(source, score);
     }
     Ok(output)
@@ -893,13 +915,18 @@ pub(crate) fn yen_k_shortest_paths_with_work(
             let mut cost = spur_cost.clone();
             for edge in root.windows(2) {
                 crate::graph::budget::check_control(&control)?;
+                let mut minimum: Option<f64> = None;
                 for &(neighbor, weight) in graph.weighted.get(&edge[0]).into_iter().flatten() {
                     charge_edge(work, max_work)?;
                     if neighbor == edge[1] {
-                        cost = cost.plus(weight);
-                        break;
+                        minimum = Some(minimum.map_or(weight, |previous| previous.min(weight)));
                     }
                 }
+                cost = cost.plus(minimum.ok_or_else(|| {
+                    TriviumError::QueryExecution(
+                        "Yen 路径前缀缺少边 (Missing edge in Yen path prefix)".into(),
+                    )
+                })?);
             }
             if !accepted.iter().any(|path| path.nodes == nodes) {
                 candidates.entry(nodes).or_insert(cost);
@@ -974,17 +1001,12 @@ pub fn node_similarity(
             "PairSet 超过临时内存预算 (PairSet exceeds temporary memory budget)".into(),
         ));
     }
-    let ids = graph.undirected.keys().copied().collect::<Vec<_>>();
     let mut pairs = Vec::with_capacity(capacity);
     let mut work = 0usize;
-    for (index, &left) in ids.iter().enumerate() {
+    let mut nodes = graph.undirected.iter();
+    while let Some((&left, left_neighbors)) = nodes.next() {
         crate::graph::budget::check_control(&control)?;
-        let left_neighbors = graph
-            .undirected
-            .get(&left)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        for &right in &ids[index + 1..] {
+        for (&right, right_neighbors) in nodes.clone() {
             crate::graph::budget::check_control(&control)?;
             work = work
                 .checked_add(1)
@@ -994,11 +1016,6 @@ pub fn node_similarity(
                     "节点相似度超过比较预算 (Node similarity exceeds comparison budget)".into(),
                 ));
             }
-            let right_neighbors = graph
-                .undirected
-                .get(&right)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
             let mut left_index = 0usize;
             let mut right_index = 0usize;
             let mut intersection = 0usize;

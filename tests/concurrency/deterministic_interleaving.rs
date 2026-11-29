@@ -583,11 +583,23 @@ fn 查询写交错_更新向量必须等待完整查询释放读锁() {
     cleanup(&path);
 }
 
+fn isolated_graph(path: std::path::PathBuf) -> Database<f32> {
+    let runtime = triviumdb::ResourceRuntime::new(Default::default()).unwrap();
+    Database::open_with_runtime(
+        path.to_str().unwrap(),
+        triviumdb::database::Config {
+            dim: 1,
+            ..Default::default()
+        },
+        runtime,
+    )
+    .unwrap()
+}
+
 #[test]
 fn 邻域扫描中途取消后释放额度并可重试() {
     let root = tempfile::tempdir().unwrap();
-    let mut db =
-        Database::<f32>::open(root.path().join("neighbors.tdb").to_str().unwrap(), 1).unwrap();
+    let mut db = isolated_graph(root.path().join("neighbors.tdb"));
     for id in 1..=3 {
         db.insert_with_id(id, &[1.], json!(id)).unwrap();
     }
@@ -737,7 +749,7 @@ fn 查询交错_RwLock允许第二查询进入共享读区() {
 #[test]
 fn 构建属性索引中取消保留目录且同一实例可重试() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = Database::<f32>::open(dir.path().join("index.tdb").to_str().unwrap(), 1).unwrap();
+    let mut db = isolated_graph(dir.path().join("index.tdb"));
     db.insert_with_id(1, &[1.], json!({"key":"a"})).unwrap();
     let request =
         triviumdb::sdk::RequestContext::new("cancel-property-index", Default::default(), false)

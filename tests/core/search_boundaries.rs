@@ -6,6 +6,190 @@ use triviumdb::database::{Config, SearchConfig, StorageMode};
 use triviumdb::index::quiver::{BqNavigationScorer, QuIVer, QuIVerConfig, QuIVerSearchConfig};
 use triviumdb::{Database, VectorType};
 
+#[cfg(feature = "test-hooks")]
+#[test]
+fn 固定混合召回在词项倒排记录中取消并可重试() {
+    use triviumdb::sdk::RequestContext;
+    use triviumdb::test_hooks::{ConcurrencyPoint, pause_at_request};
+
+    let root = support::TestDir::new("hybrid-posting-cancel");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(17, &[1., 0.], json!({})).unwrap();
+    db.index_text(17, "alpha").unwrap();
+    let cfg = SearchConfig {
+        top_k: 1,
+        min_score: 0.,
+        expand_depth: 0,
+        enable_text_hybrid_search: true,
+        ..Default::default()
+    };
+    let search = || db.search_hybrid(Some("alpha"), None, &cfg);
+    let ctx = RequestContext::new("hybrid-bm25-cancel", Default::default(), false).unwrap();
+    let gate = pause_at_request(ConcurrencyPoint::TextPosting, ctx.request_id());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| ctx.run(search));
+        gate.wait_until_arrived();
+        ctx.cancel();
+        drop(gate);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().code(),
+            "TDB_QUERY_CANCELLED"
+        );
+    });
+    assert_eq!(
+        search()
+            .unwrap()
+            .iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>(),
+        [17]
+    );
+}
+
+#[test]
+fn 仅取编号时多样性重排保持零正文读取() {
+    let root = support::TestDir::new("dpp_ids");
+    let mut db = Database::<f32>::open_with_config(
+        &root.file("db.tdb"),
+        Config {
+            dim: 2,
+            payload_cache_bytes: 0,
+            auto_build_quiver: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (i, v) in [[1., 0.], [0.5, 1.], [0.1, 1.], [-1., 0.]]
+        .iter()
+        .enumerate()
+    {
+        db.insert_with_id(i as u64 + 1, v, json!({"msg":"x".repeat(1024)}))
+            .unwrap();
+    }
+    let cfg = SearchConfig {
+        top_k: 2,
+        recall_k: 4,
+        rerank_k: 4,
+        expand_depth: 0,
+        min_score: -1.,
+        force_brute_force: true,
+        enable_text_hybrid_search: false,
+        enable_advanced_pipeline: true,
+        enable_dpp: true,
+        ..Default::default()
+    };
+    let before = db.payload_memory_stats();
+    assert_eq!(db.search_ids(&[1., 0.], &cfg).unwrap(), [1, 2]);
+    let after = db.payload_memory_stats();
+    assert_eq!(
+        (after.payload_lookups, after.payload_parsed_bytes),
+        (before.payload_lookups, before.payload_parsed_bytes)
+    );
+}
+
+#[test]
+fn 精确余弦在相邻中间分数上按同一分数排序和过滤() {
+    let root = support::TestDir::new("exact_adjacent_scores");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    let y = 3.0f32.next_up();
+    for (id, x, y) in [(1, 3., 1.), (2, 9., y)] {
+        db.insert_with_id(id, &[x, y], json!({})).unwrap();
+    }
+    let high = (3.0 / 3.0f64.hypot(1.)) as f32;
+    let low = (9.0 / 9.0f64.hypot(f64::from(y))) as f32;
+    assert_eq!(high.to_bits(), low.to_bits() + 1);
+    let hits = db.search_exact(&[1., 0.], 2).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>(),
+        [(1, high), (2, low)]
+    );
+    let config = SearchConfig {
+        top_k: 2,
+        min_score: high,
+        expand_depth: 0,
+        ..Default::default()
+    }
+    .with_exact(true);
+    assert_eq!(db.search_ids(&[1., 0.], &config).unwrap(), [1]);
+}
+
+#[test]
+fn 精确余弦在正负端点保持真实排名和过滤阈值() {
+    let dir = support::TestDir::new("exact_endpoints");
+    let query = [1., 2., 3.];
+    let mut db = Database::<f32>::open(&dir.file("db.tdb"), 3).unwrap();
+    for (id, vector) in [
+        (1, query),
+        (2, [1.0011, 2., 3.]),
+        (3, [-1., -2., -3.]),
+        (4, [-1.0011, -2., -3.]),
+    ] {
+        db.insert_with_id(id, &vector, json!({})).unwrap();
+    }
+    // 近邻的真实余弦约为 0.9999999599，舍入为紧邻 1 的较小 f32。
+    let near = f32::from_bits(1f32.to_bits() - 1);
+    let hits = db.search_exact(&query, 4).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>(),
+        [(1, 1.), (2, near), (4, -near), (3, -1.)]
+    );
+    let hits = db
+        .search_advanced(
+            &query,
+            &SearchConfig {
+                top_k: 4,
+                min_score: 1.,
+                expand_depth: 0,
+                ..Default::default()
+            }
+            .with_exact(true),
+        )
+        .unwrap();
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn 精确扫描的候选内存只取决于活跃向量() {
+    let dir = support::TestDir::new("sparse_exact");
+    let mut db = Database::<f32>::open_with_config(
+        &dir.file("db.tdb"),
+        Config {
+            dim: 1,
+            auto_build_quiver: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut tx = db.begin_tx();
+    for id in 1..=1024 {
+        tx.insert_with_id(id, &[1.], json!({"id":id}));
+    }
+    tx.commit().unwrap();
+    let mut tx = db.begin_tx();
+    for id in 1..1024 {
+        tx.delete(id);
+    }
+    tx.commit().unwrap();
+    db.set_memory_limit(db.estimated_memory() + 16 * 1024)
+        .unwrap();
+    let search = SearchConfig {
+        top_k: 1024,
+        expand_depth: 0,
+        ..Default::default()
+    }
+    .with_exact(true);
+    for hits in [
+        db.search_exact(&[1.], 1024).unwrap(),
+        db.search_advanced(&[1.], &search).unwrap(),
+    ] {
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (hits[0].id, hits[0].score, &hits[0].payload),
+            (1024, 1., &json!({"id":1024}))
+        );
+    }
+}
+
 #[test]
 fn 精确开关与默认阈值遵守跨语言搜索契约() {
     let fixture: serde_json::Value =
@@ -885,6 +1069,41 @@ fn 加权混合检索端点与原始向量排序和文本匹配一致() {
     assert_eq!(fused.iter().map(|hit| hit.id).collect::<Vec<_>>(), [2, 1]);
     for invalid in [-1., 1.00000001, 2., f64::NAN, f64::INFINITY] {
         assert_eq!(run(invalid).unwrap_err().code(), "TDB_INVALID_INPUT");
+    }
+}
+
+#[test]
+fn 精确检索与图精排保留多层抵消后的可表示分数() {
+    let dir = support::TestDir::new("exact_nested_cancellation");
+    let path = dir.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 5).unwrap();
+    let (h, m) = (2f32.powi(120), 2f32.powi(60));
+    for (id, center) in [(1, 0.), (2, 1.), (3, -1.)] {
+        db.insert_with_id(id, &[h, m, center, -m, -h], json!({}))
+            .unwrap();
+    }
+    // 点积分别为 0、1、−1；后两行的范数相等，按勾股式独立计算。
+    let expected = (1.
+        / (5f64.sqrt() * (2. * f64::from(h).powi(2) + 2. * f64::from(m).powi(2) + 1.).sqrt()))
+        as f32;
+    for reopen in [false, true] {
+        if reopen {
+            db.close().unwrap();
+            db = Database::open_read_only(&path, 5).unwrap();
+        }
+        let scores = db.search_exact(&[1.; 5], 3).unwrap();
+        assert_eq!(
+            scores.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>(),
+            [(2, expected), (1, 0.), (3, -expected)]
+        );
+        assert_eq!(db.search_exact(&[1.; 5], 1).unwrap()[0].id, 2);
+        let result = db
+            .tql("MATCH (n) RANK n BY VECTOR [1,1,1,1,1] TOP 1 RETURN n")
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(
+            matches!(&result[0]["n"], triviumdb::query::tql_executor::TqlValue::Node(n) if n.id == 2)
+        );
     }
 }
 

@@ -478,6 +478,49 @@ fn current_document_named_graph_and_receipt_facts_are_preserved() {
 }
 
 #[test]
+fn current_fact_transfer_preserves_content_for_relative_filenames() {
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "relative_fact_transfer_child", "--ignored"])
+        .current_dir(root.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for filename in ["relative.tdb", "explicit.tdb"] {
+        let path = root.path().join(filename);
+        let db = Database::<f32>::open_read_only(path.to_str().unwrap(), 2).unwrap();
+        let node = db.get(9).unwrap().unwrap();
+        assert_eq!(node.vector, [1., 2.]);
+        assert_eq!(node.payload, json!({"body":"fixture"}));
+    }
+}
+
+#[test]
+#[ignore = "由父用例指定独立工作目录，验证裸文件名与相对路径"]
+fn relative_fact_transfer_child() {
+    use triviumdb::database::inspection::transfer;
+    let facts = Path::new("facts");
+    std::fs::create_dir(facts).unwrap();
+    let result = transfer::export_current::<f32>("missing.tdb", 2, 0, facts);
+    assert!(matches!(result, Err(triviumdb::TriviumError::Io(error))
+        if error.kind() == std::io::ErrorKind::NotFound));
+    assert_eq!(std::fs::read_dir(".").unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(facts).unwrap().count(), 0);
+    let mut source = Database::<f32>::open("source.tdb", 2).unwrap();
+    source
+        .insert_with_id(9, &[1., 2.], json!({"body":"fixture"}))
+        .unwrap();
+    source.close().unwrap();
+    let fingerprint = transfer::export_current::<f32>("source.tdb", 2, 0, facts).unwrap();
+    for destination in ["relative.tdb", "./explicit.tdb"] {
+        assert_eq!(
+            transfer::restore::<f32>(facts, destination, StorageMode::Mmap, 0).unwrap(),
+            fingerprint
+        );
+    }
+}
+
+#[test]
 #[ignore = "由父测试显式启动，进程退出模拟发布边界崩溃"]
 fn migration_crash_child() {
     let source = PathBuf::from(std::env::var_os("TDB_MIGRATION_SOURCE").unwrap());

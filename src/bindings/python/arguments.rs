@@ -159,6 +159,27 @@ pub(super) fn float_value(
     field: &str,
     write: Option<crate::error::WriteErrorInfo>,
 ) -> PyResult<f32> {
+    // Python 的整数协议保留全部有效位，避免先经 f64 造成中点二次舍入。
+    // SAFETY: value 在 GIL 下保持存活，PyNumber_Index 成功时移交一个新引用。
+    if unsafe { pyo3::ffi::PyIndex_Check(value.as_ptr()) } != 0
+        && (value.is_instance_of::<pyo3::types::PyInt>()
+            || !numeric_protocol(value, pyo3::ffi::Py_nb_float))
+    {
+        let integer = unsafe {
+            Bound::from_owned_ptr_or_err(value.py(), pyo3::ffi::PyNumber_Index(value.as_ptr()))?
+        };
+        if let Ok(n) = integer.extract::<i128>() {
+            return Ok(n as f32);
+        }
+        if let Ok(n) = integer.extract::<u128>() {
+            return Ok(n as f32);
+        }
+        // 负数在 i128 下界以下仍可落入 f32 范围；其余大整数按原有溢出契约处理。
+        if let Ok(magnitude) = integer.call_method0("__abs__")?.extract::<u128>() {
+            return Ok(-(magnitude as f32));
+        }
+        return number_value(&integer, field, write);
+    }
     number_value(value, field, write)
 }
 

@@ -822,3 +822,31 @@ fn 全图排名拒绝非法参数() {
         );
     }
 }
+
+#[test]
+fn 整数质心在平均后舍入且零轮保留单节点社区() {
+    use triviumdb::Database;
+    let root = crate::support::TestDir::new("leiden_integer_centroid");
+    let mut db = Database::<u64>::open(&root.file("int.tdb"), 1).unwrap();
+    for (id, v) in [(1, 16_777_217), (2, 16_777_218)] {
+        db.insert_with_id(id, &[v], serde_json::Value::Null)
+            .unwrap();
+    }
+    db.link(1, 2, "r", 1.).unwrap();
+    let clusters = db.leiden_cluster(1, Some(0), Some(false)).unwrap();
+    assert_eq!(clusters.cluster_sizes.len(), 2);
+    assert_ne!(clusters.node_to_cluster[&1], clusters.node_to_cluster[&2]);
+    assert_eq!(
+        db.leiden_cluster(2, Some(0), Some(false))
+            .unwrap()
+            .num_clusters,
+        0
+    );
+    let clusters = db.leiden_cluster(1, Some(3), Some(true)).unwrap();
+    assert_eq!(clusters.num_clusters, 1);
+    assert_eq!(
+        clusters.centroids[&clusters.node_to_cluster[&1]],
+        [16_777_218.0]
+    );
+    db.close().unwrap();
+}

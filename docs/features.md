@@ -1,6 +1,6 @@
 # TriviumDB 支持特性详解
 
-> 本文介绍 TriviumDB `0.9.4-beta.2` 的能力与适用条件。完整内容见[中英文版本说明](changes/0.9.4-beta.2.md)，后续开发见[未发布说明](changes/unreleased.md)。
+> 本文介绍 TriviumDB `0.9.4` 的能力与适用条件。完整内容见[中英文版本说明](changes/0.9.4.md)，后续开发见[未发布说明](changes/unreleased.md)。
 
 ---
 
@@ -490,6 +490,8 @@ WITH 保存每行的带类型投影，EXPAND 传递起点快照，多源汇合�
 | **WITH Pipeline** | 跨模组合 | `SEARCH ... AS seed WITH seed EXPAND ... RETURN ...` |
 
 管线支持 `FILTER`、`RANK`、`EXPAND`、PageRank/WCC/Leiden/SA-PPR、`RESIDUAL`（FISTA）、`DIVERSIFY`（DPP）、`TOPICS`（NMF）、参数化 `SA_PPR_CONFIG`、`ALL_PATHS`、`SHORTEST_PATHS`、`UNION/INTERSECT/EXCEPT`、`ITERATE`。RETURN 支持算术、`COALESCE`、`IS NULL`、`text_score()`、`residual_score()`、`diversity_score()`、`topic()`、`topic_score()`、`path()`、`path_length()` 以及 `COUNT/SUM/AVG/MIN/MAX/COLLECT`。文本、候选、向量读取、FISTA Gram、DPP 临时矩阵与 NMF V/W/H 均执行分配前预算检查。
+
+Leiden 的 `max_iterations=0` 保留初始单节点社区，再应用最小社区大小过滤。启用质心时，内核以原始分量求均值，包括 `u64` 的完整整数值，最后将各维结果舍入到 `f32`。
 
 ### DML 写操作（v0.6.0 新增）
 

@@ -55,11 +55,13 @@ impl<T: VectorType> PipelineOperator<T> for PelorusSource<T> {
                 if let Some(control) = &context.query_control {
                     control.check()?;
                 }
-                Ok(graph.contains(id)
-                    && self.options.payload_filter.as_ref().is_none_or(|filter| {
-                        mt.get_payload(id)
-                            .is_some_and(|payload| filter.matches(&payload))
-                    }))
+                if !graph.contains(id) {
+                    return Ok(false);
+                }
+                match &self.options.payload_filter {
+                    Some(filter) => mt.matches_payload_filter(id, filter),
+                    None => Ok(true),
+                }
             },
         )?;
         context.charge_vectors(meter.counts().1)?;
