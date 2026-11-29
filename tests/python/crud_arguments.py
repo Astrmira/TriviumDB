@@ -231,6 +231,9 @@ def run_crud_arguments(root):
             db.link(7, 11)
             db.unlink(7, 11, "related")
             db.upsert_edge(7, 11, "route", metadata={"part": "新增"})
+            db.link(7, 11, label="route", weight=2)
+            assert db.get_edge(7, 11, "route").metadata == {"part": "新增"}
+            assert db.get_edge(7, 11, "route").weight == 2
             db.update_edge(7, 11, "route", weight=0.5)
             assert db.get_edge(7, 11, "route").metadata == {"part": "新增"}
             db.update_edge(7, 11, "route", metadata=None)

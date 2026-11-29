@@ -24,11 +24,23 @@ pub(crate) fn checkpoint(control: &crate::query::tql_executor::QueryControl) -> 
     control.check()
 }
 
-/// 点积 (利用 Rust 编译器自动向量化)
+/// 有限 f32 分量先扩宽再相乘，保留抵消后的余项。
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    let mut acc = crate::vector::CompensatedDot::default();
+    for (&x, &y) in a.iter().zip(b) {
+        let product = f64::from(x) * f64::from(y);
+        if !product.is_finite() {
+            return a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| f64::from(x) * f64::from(y))
+                .sum::<f64>() as f32;
+        }
+        acc.add(product);
+    }
+    acc.value() as f32
 }
 
 /// L2 范数
@@ -235,18 +247,13 @@ pub(crate) fn dpp_greedy_wide<E>(
         return Ok(Vec::new());
     }
 
-    // L2 归一化，用于计算余弦相似度核
-    let normed: Vec<Vec<f32>> = vecs
+    // 原始分量在 f64 中计算余弦，零范数方向对核的贡献为零。
+    let inverse_norms: Vec<f64> = vecs
         .iter()
         .map(|v| {
             check()?;
             let norm = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
-            // 空切片表示零方向，其自内积和与任何方向的内积均为零。
-            if norm == 0.0 {
-                return Ok(Vec::new());
-            }
-            let inv = norm.recip();
-            Ok(v.iter().map(|&x| (f64::from(x) * inv) as f32).collect())
+            Ok(if norm == 0.0 { 0.0 } else { norm.recip() })
         })
         .collect::<Result<_, E>>()?;
 
@@ -266,10 +273,10 @@ pub(crate) fn dpp_greedy_wide<E>(
     // d[i] 保存缩放后的条件方差，正则项与质量核使用同一比例。
     let mut diag: Vec<f64> = q
         .iter()
-        .zip(&normed)
-        .map(|(&qi, vector)| {
+        .zip(&inverse_norms)
+        .map(|(&qi, &inverse)| {
             // 非零方向归一化后的自内积精确为一，避免分量舍入改变同质量排序。
-            if vector.is_empty() {
+            if inverse == 0.0 {
                 regularization
             } else {
                 qi * qi + regularization
@@ -309,11 +316,13 @@ pub(crate) fn dpp_greedy_wide<E>(
         let l_best_row: Vec<f64> = (0..n)
             .map(|i| {
                 check()?;
-                let similarity = normed[best]
+                let product = vecs[best]
                     .iter()
-                    .zip(&normed[i])
+                    .zip(&vecs[i])
                     .map(|(&a, &b)| f64::from(a) * f64::from(b))
                     .sum::<f64>();
+                let similarity =
+                    (product * inverse_norms[best] * inverse_norms[i]).clamp(-1.0, 1.0);
                 Ok(q[best] * similarity * q[i])
             })
             .collect::<Result<_, E>>()?;

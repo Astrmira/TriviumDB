@@ -210,7 +210,7 @@ fn cached_windows_follow_pinned_handles_across_path_replacement() {
 #[cfg(all(windows, feature = "test-hooks"))]
 #[test]
 fn iocp_batch_drains_valid_reads_alongside_a_short_read_and_reuses_slots() {
-    use crate::test_hooks::{ConcurrencyPoint, pause_at};
+    use crate::test_hooks::{ConcurrencyPoint, pause_at_request};
     let fixture = Fixture::new();
     let file = open_windows_direct(&fixture.file()).unwrap();
     let geometry = alignment::query(&file).unwrap();
@@ -223,7 +223,7 @@ fn iocp_batch_drains_valid_reads_alongside_a_short_read_and_reuses_slots() {
         (
             Some(fixed::Read::new(Job {
                 #[cfg(feature = "test-hooks")]
-                request_id: None,
+                request_id: Some("iocp-wave".into()),
                 offset: offset as u64,
                 bytes: vec![0; 19],
                 complete,
@@ -244,7 +244,7 @@ fn iocp_batch_drains_valid_reads_alongside_a_short_read_and_reuses_slots() {
         (last, last_result, last_io),
     ] = offsets.map(make_job);
     let (repeat, repeat_result, repeat_io) = make_job(offsets[0]);
-    let completed = pause_at(ConcurrencyPoint::QuiverColdIoCompleted);
+    let completed = pause_at_request(ConcurrencyPoint::QuiverColdIoCompleted, "iocp-wave");
     std::thread::scope(|scope| {
         let counters = &counters;
         let worker = scope.spawn(move || {
@@ -291,7 +291,7 @@ fn iocp_batch_drains_valid_reads_alongside_a_short_read_and_reuses_slots() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn concurrent_disjoint_ranges_share_one_physical_page() {
-    use crate::test_hooks::{ConcurrencyPoint, pause_at};
+    use crate::test_hooks::{ConcurrencyPoint, pause_at_request};
     let fixture = Fixture::new();
     let runtime = crate::ResourceRuntime::new(crate::ResourceLimits {
         max_threads: 3,
@@ -314,11 +314,20 @@ fn concurrent_disjoint_ranges_share_one_physical_page() {
         assert!(reader.fixed_buffer_bytes > 0);
     }
     let start = reader.alignment.offset as u64;
-    let completed = pause_at(ConcurrencyPoint::QuiverColdIoCompleted);
-    let coalesced = pause_at(ConcurrencyPoint::QuiverColdPageCoalesced);
+    let context =
+        crate::sdk::RequestContext::new("disjoint-ranges", Default::default(), false).unwrap();
+    let completed = pause_at_request(
+        ConcurrencyPoint::QuiverColdIoCompleted,
+        context.request_id(),
+    );
+    let coalesced = pause_at_request(
+        ConcurrencyPoint::QuiverColdPageCoalesced,
+        context.request_id(),
+    );
     let spans = [(start + 5, 11), (start + 28, 19)];
     std::thread::scope(|scope| {
         let read = |(offset, len)| {
+            let _scope = context.enter().unwrap();
             let meter = Arc::new(IoMeter::default());
             let bytes = reader
                 .read_batch_during(vec![(offset, vec![0; len])], Some(&meter), || Ok(()))
@@ -379,7 +388,7 @@ fn concurrent_disjoint_ranges_share_one_physical_page() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn cancelled_page_owner_leaves_other_request_retryable() {
-    use crate::test_hooks::{ConcurrencyPoint, pause_at};
+    use crate::test_hooks::{ConcurrencyPoint, pause_at_request};
     let fixture = Fixture::new();
     let runtime = crate::ResourceRuntime::new(crate::ResourceLimits {
         max_threads: 3,
@@ -397,14 +406,22 @@ fn cancelled_page_owner_leaves_other_request_retryable() {
     )
     .unwrap();
     let offset = reader.alignment.offset as u64 + 7;
-    let completed = pause_at(ConcurrencyPoint::QuiverColdIoCompleted);
-    let coalesced = pause_at(ConcurrencyPoint::QuiverColdPageCoalesced);
     let control = crate::sdk::RequestContext::with_timeout(
         "ssd-page-owner",
         std::time::Duration::ZERO,
         false,
     )
     .unwrap();
+    let waiting =
+        crate::sdk::RequestContext::new("ssd-page-waiter", Default::default(), false).unwrap();
+    let completed = pause_at_request(
+        ConcurrencyPoint::QuiverColdIoCompleted,
+        control.request_id(),
+    );
+    let coalesced = pause_at_request(
+        ConcurrencyPoint::QuiverColdPageCoalesced,
+        waiting.request_id(),
+    );
     std::thread::scope(|scope| {
         let read = |at| {
             let meter = Arc::new(IoMeter::default());
@@ -414,7 +431,10 @@ fn cancelled_page_owner_leaves_other_request_retryable() {
         let context = &control;
         let owner = scope.spawn(move || context.run(|| Ok(read(offset))).unwrap());
         completed.wait_until_arrived();
-        let waiter = scope.spawn(move || read(offset + 31));
+        let waiter = scope.spawn(move || {
+            let _scope = waiting.enter().unwrap();
+            read(offset + 31)
+        });
         coalesced.wait_until_arrived();
         control.cancel();
         completed.release();

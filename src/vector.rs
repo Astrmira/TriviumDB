@@ -35,10 +35,10 @@ fn finish_cosine(dot: f32, norm_a: f32, norm_b: f32, a: &[f32], b: &[f32]) -> f3
         let denominator = norm_a.sqrt() * norm_b.sqrt();
         if denominator.is_normal() {
             let score = dot / denominator;
-            // 点积误差的上界与分量数和向量范数乘积成正比。严重抵消时用补偿点积复核。
-            if score.is_finite() && score.abs() > (a.len().min(b.len()) as f32 + 4.0) * f32::EPSILON
-            {
-                return score.clamp(-1., 1.);
+            // 点积和两个范数均有累加误差。抵消或接近端点时复核，避免截断改变排名和阈值。
+            let margin = (a.len().min(b.len()) as f32 + 4.0) * (2.0 * f32::EPSILON);
+            if score.abs() > margin && score.abs() < 1.0 - margin {
+                return score;
             }
         }
     }
@@ -46,7 +46,6 @@ fn finish_cosine(dot: f32, norm_a: f32, norm_b: f32, a: &[f32], b: &[f32]) -> f3
 }
 
 // f64 覆盖全部有限 f32 分量的乘积与可寻址切片累加范围，异常幅值回退不改变原始向量。
-#[cold]
 fn cosine_similarity_wide(a: &[f32], b: &[f32]) -> f32 {
     cosine_components(a.iter().copied().zip(b.iter().copied()))
 }
@@ -55,23 +54,57 @@ fn cosine_similarity_wide(a: &[f32], b: &[f32]) -> f32 {
 pub(crate) struct CompensatedDot {
     sum: f64,
     residual: f64,
+    tail: Vec<f64>,
+}
+
+// 两个有限分量之和拆成舍入值与精确余项。f32 乘积及可寻址数量的总和均在 f64 指数范围内。
+#[inline]
+fn split_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let error = if a.abs() >= b.abs() {
+        (a - sum) + b
+    } else {
+        (b - sum) + a
+    };
+    (sum, error)
+}
+
+fn accumulate_partial(parts: &mut Vec<f64>, mut value: f64) {
+    let mut kept = 0;
+    for i in 0..parts.len() {
+        let (sum, error) = split_sum(value, parts[i]);
+        if error != 0.0 {
+            parts[kept] = error;
+            kept += 1;
+        }
+        value = sum;
+    }
+    parts.truncate(kept);
+    parts.push(value);
 }
 
 impl CompensatedDot {
     #[inline]
     pub(crate) fn add(&mut self, product: f64) {
-        let sum = self.sum + product;
-        self.residual += if self.sum.abs() >= product.abs() {
-            (self.sum - sum) + product
-        } else {
-            (product - sum) + self.sum
-        };
+        let (sum, error) = split_sum(self.sum, product);
         self.sum = sum;
+        if error != 0.0 {
+            let (residual, tail) = split_sum(self.residual, error);
+            self.residual = residual;
+            if tail != 0.0 {
+                accumulate_partial(&mut self.tail, tail);
+            }
+        }
     }
 
-    #[inline]
-    pub(crate) fn value(self) -> f64 {
-        self.sum + self.residual
+    pub(crate) fn value(mut self) -> f64 {
+        if self.tail.is_empty() {
+            return self.sum + self.residual;
+        }
+        // 仅二级补偿也产生舍入时分配展开项。抵消结束后从低位合并，再计算最终余弦。
+        accumulate_partial(&mut self.tail, self.residual);
+        accumulate_partial(&mut self.tail, self.sum);
+        self.tail.into_iter().sum()
     }
 }
 
@@ -148,7 +181,13 @@ pub trait VectorType:
             .ok_or_else(|| crate::TriviumError::InvalidVector {
                 reason: "向量分量必须为数值 (Vector components must be numeric)".into(),
             })?;
-        let converted = Self::from_f64_component(number);
+        let converted = if let Some(integer) = value.as_u64() {
+            Self::from_f32(integer as f32)
+        } else if let Some(integer) = value.as_i64() {
+            Self::from_f32(integer as f32)
+        } else {
+            Self::from_f64_component(number)
+        };
         if !(number as f32).is_finite() || !converted.to_f32().is_finite() {
             return Err(crate::TriviumError::InvalidVector {
                 reason: "向量分量超出目标类型的有限范围 (Vector component exceeds the finite range of its dtype)".into(),
@@ -542,7 +581,8 @@ pub(crate) fn cosine_similarity_f32_384_with_query_norm(
 impl VectorType for f32 {
     #[inline]
     fn similarity(a: &[f32], b: &[f32]) -> f32 {
-        cosine_similarity_f32(a, b)
+        // 精确排序和阈值共享一次 f32 舍入；ANN 导航继续使用专用快速评分。
+        cosine_similarity_wide(a, b)
     }
 
     #[inline]
@@ -808,5 +848,20 @@ mod tests {
         assert_eq!(f32::from_f32(2.0), 2.0);
         assert_eq!(f16::from_f32(2.0), f16::from_f32(2.0));
         assert_eq!(u64::from_f32(2.0), 2);
+    }
+
+    #[test]
+    fn json整数在正负中点两侧直接舍入到单精度() {
+        for (number, bits) in [
+            (18_014_399_583_223_807i64, 0x5a800000),
+            (18_014_399_583_223_809, 0x5a800001),
+            (-18_014_399_583_223_807, 0xda800000),
+            (-18_014_399_583_223_809, 0xda800001),
+        ] {
+            assert_eq!(
+                f32::from_json_number(&number.into()).unwrap().to_bits(),
+                bits
+            );
+        }
     }
 }

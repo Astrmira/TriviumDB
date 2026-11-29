@@ -26,6 +26,14 @@ def run_graph_arguments(root):
             for edge in case["edges"]:
                 db.upsert_edge(edge["source_id"], edge["target_id"], edge["label"], edge["weight"], edge["metadata"])
             before = Path(file + ".wal").read_bytes()
+            try:
+                db.reachable(7, max_depth=2, max_results=1)
+            except triviumdb.TriviumDBError as exc:
+                assert exc.code == "TDB_TRAVERSAL_BUDGET_EXCEEDED" and exc.details["dimension"] == "results"
+            else:
+                raise AssertionError("简化入口须报告结果预算耗尽")
+            partial = db.reachable_detailed(7, max_depth=2, max_results=1)
+            assert partial["truncated"] and partial["results"] == case["paths"][:1]
             # 数量回调采用公开默认预算，深度二覆盖完整三节点链。
             valid_numbers = dict(id=7, depth=2, min_depth=1, max_depth=2,
                                  max_visited_nodes=10000, max_results=10000, max_edges=50000)

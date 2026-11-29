@@ -56,6 +56,8 @@ def run_tql_documents_graphs(root: str) -> None:
                 check_rows(db.tql(case["query"]), case["expected"])
         edge = db.tql("GRAPH {graph_ids:['words']} MATCH (a)-[e:rel]->(b) RETURN e")[0].row["e"]
         assert edge == {"type": "edge", "source": 11, "target": 21, "label": "rel", "weight": 2.0, "metadata": {"owner": "words"}, "graph_id": "words"}
+        default = db.tql("GRAPH {graph_ids:['words'], include_default:true} MATCH (a {id:11})-[e:rel]->(b {id:31}) RETURN e, e.graph_id AS graph")[0].row
+        assert default == {"e": {"type": "edge", "source": 11, "target": 31, "label": "rel", "weight": 50.0, "metadata": None}, "graph": None}
         prepared = db.prepare_tql("GRAPH {graph_ids:[$graph]} DOCUMENTS {operation:'search',query:{text:$text}} WITH _ AS seed,document AS evidence EXPAND seed [:rel*1..1] AS related RETURN related.id AS id,evidence.document_id AS doc")
         assert prepared.parameter_names() == ["graph", "text"]
         check_rows(db.execute_prepared_tql(prepared, {"graph": "words", "text": "alpha"}), [{"id": "21", "doc": "10"}])

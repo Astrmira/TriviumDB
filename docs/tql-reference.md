@@ -1,6 +1,6 @@
 # TQL (Trivium Query Language) 完整参考
 
-> 本文介绍 `0.9.4-beta.2` 的 TQL 语法与执行语义，涵盖文档来源、命名图、属性过滤、向量检索和统一查询管线。TQL 使用 Rust 实现，版本记录见[变更说明](changes/0.9.4-beta.2.md)。
+> 本文介绍 `0.9.4` 的 TQL 语法与执行语义，涵盖文档来源、命名图、属性过滤、向量检索和统一查询管线。TQL 使用 Rust 实现，版本记录见[变更说明](changes/0.9.4.md)。
 
 ---
 
@@ -232,7 +232,7 @@ RETURN source.id AS source, target.id AS target,
 ORDER BY graph, source, target
 ```
 
-`MATCH` 的节点域为所选图的成员并集，包含孤立成员。边按完整图身份参与匹配，跨图同键边分别产生结果。`relation.graph_id` 提供所属命名图，默认边为 `null`。节点、属性和向量按全库 `NodeId` 读取。省略 `GRAPH` 的图查询采用默认图。
+`MATCH` 的节点域为所选图的成员并集，包含孤立成员。边按完整图身份参与匹配，跨图同键边分别产生结果。`relation.graph_id` 提供所属命名图，投影默认边的该属性得到 `null`。返回整个边对象时，默认边省略 `graph_id` 字段。节点、属性和向量按全库 `NodeId` 读取。省略 `GRAPH` 的图查询采用默认图。
 
 `RETURN node` 返回事实节点快照，其中 `edges` 使用节点的默认图边表示。所选命名图的边通过 `MATCH` 中的边变量读取，结果携带图身份。
 
@@ -477,6 +477,8 @@ RETURN b
 
 OPTIONAL MATCH 首先筛选符合起点条件的节点；每个起点沿满足模式和 WHERE 的边产生行，无合格边时保留起点并将后续节点与边列补为 Null。具名边的 `RETURN *` 同样包含这些 Null 列。
 
+`WITH` 可以把空节点绑定传给标量表达式和计数。`EXPAND` 只从实际绑定的节点出发，每条结果保留其输入行的变量。投影对象的字段按该对象求值，例如 `WITH n.obj AS n WHERE n.x == 1` 读取原节点的 `obj.x`。
+
 ### 执行器安全机制
 
 | 机制 | 配置 | 说明 |
@@ -590,11 +592,13 @@ LIMIT 10 OFFSET 5
 执行语义固定为：
 
 1. `MATCH` 与 `WHERE` 先生成合法绑定行；
-2. 按 `RANK` 变量的 NodeId 去重，同一 anchor 的多条路径只保留变量名顺序下 NodeId 元组最小的规范行；
+2. 按 `RANK` 变量的 NodeId 去重。同一 anchor 优先保留按变量名排列后 NodeId 元组最小的行。若节点绑定也相同，依次按具名边的图 ID、源节点 ID、目标节点 ID 和标签取最小值，默认图排在命名图之前；
 3. 在 anchor 集合内精确评分，按 score 降序、NodeId 升序稳定取 Top-K；
 4. 执行聚合或 DISTINCT、显式 `ORDER BY`、`OFFSET`、`LIMIT` 和投影裁剪。
 
 因此显式 `ORDER BY` 会覆盖向量排名顺序；不写 `ORDER BY` 时保留 RANK 顺序。RANK score 当前仅用于排序，不作为可投影字段暴露。anchor 超过 100,000 个、变量未绑定或向量维度不匹配时明确报错。
+
+匹配过程中每遇到一个新的 anchor 就检查数量上限。只投影节点 ID 时可直接返回结构身份。返回节点属性时，精排完成后再读取入选行的属性。匹配谓词引用的属性仍在筛选时读取。
 
 `EXPLAIN MATCH ... RANK ...` 会在 `optimizations` 中报告 `GraphFirst exact anchor ranking`。
 
@@ -708,7 +712,7 @@ LIMIT 10 OFFSET 20    -- 跳过前 20 条，返回 10 条
 
 RETURN 别名在 ORDER BY 中可用，也可参与排序算术；WHERE 与 RETURN 表达式使用各自的输入作用域。WITH 承接实例的 `max_query_rows`、`row_overflow`、内存预算与取消控制。显式 LIMIT 可覆盖默认行数上限，OFFSET + LIMIT 继续接受内存准入；聚合、去重与完整排序要求完整输入。管线工作区在执行前按候选规模保守预留。
 
-`ORDER BY picked.rank` 在 `RETURN _.nested AS picked` 下读取投影对象的 `rank`。规划器按作用域核对索引等价性，投影排序完成后执行分页。排序键相等时，节点行按模式中节点出现的顺序比较 NodeId、具名边行先按图身份、源 ID、目标 ID 和标签、管线行按节点与绑定及路径身份稳定比较；聚合行按分组键比较。该最终比较保持升序，`DESC` 作用于显式排序键。
+`ORDER BY picked.rank` 在 `RETURN _.nested AS picked` 下读取投影对象的 `rank`。字段名区分大小写，`_.Rank` 和 `_.RANK` 分别读取各自的 JSON 键。`RETURN COALESCE(_, _) AS v ORDER BY similarity(v)` 按实际选中绑定的相似度排序。规划器按作用域核对索引等价性，投影排序完成后执行分页。排序键相等时，节点行按模式中节点出现的顺序比较 NodeId、具名边行先按图身份、源 ID、目标 ID 和标签、管线行按节点与绑定及路径身份稳定比较；聚合行按分组键比较。该最终比较保持升序，`DESC` 作用于显式排序键。
 
 普通 MATCH 分组按上述实体顺序向聚合函数提供输入。`COLLECT` 的列表顺序和数值相等时 `MIN`、`MAX` 返回的原始类型在切换索引后保持一致。
 
@@ -760,6 +764,8 @@ ORDER BY core DESC
 
 `SCC`、`K_CORE`、`ARTICULATION_POINTS`、`TRIANGLE_COUNT` 与 `HITS` 均消费命名 NodeSet。`MODE` 支持 `INDUCED`、`EXPAND HOPS n` 和 `BOUNDARY HOPS n`；扩张模式可指定 `OUTGOING`、`INCOMING` 或 `BOTH` 以及 `LABELS [...]`，算法读取边还可通过单值 `LABEL` 过滤。SCC 输出 `community()`；其余结果通过 `core_number()`、`triangle_count()`、`clustering_coefficient()`、`authority_score()` 和 `hub_score()` 投影。算法按 NodeId 稳定顺序串行执行，工作区分配、构图边访问、三角交集和 HITS 迭代均受硬预算约束，超限直接报错而不截断。
 
+三角计数按每条正向边和有序邻接表的每次交集比较扣减工作预算。
+
 ### 文本召回入口
 
 文本召回默认按分数降序排列，同分按 NodeId 升序。可用 `ORDER BY` 指定结果顺序。
@@ -776,7 +782,7 @@ ORDER BY score DESC
 | 类型 | 语义 |
 | --- | --- |
 | `BM25` | 使用 TextIndex 的 BM25 相关度召回 |
-| `AC` | 使用 Aho-Corasick 关键词命中召回 |
+| `AC` | 召回所有命中的登记别名，包括重叠匹配。每个别名每出现一次，为登记该别名的各节点加一分 |
 | `HYBRID` | 将 BM25 与 AC 分数相加，`AC_WEIGHT` 控制 AC 权重 |
 
 可选参数为 `K1`、`B` 和 `AC_WEIGHT`。结果按 `score DESC, NodeId ASC` 确定性排序。查询文本最多 4096 字节、按空白拆分最多 256 个 token；`TOP`、所选正文或关键词索引的节点数，以及混合召回的去重候选数受管线节点预算约束。扫描 posting 期间响应取消和截止期限。
@@ -805,7 +811,7 @@ WITH expanded
 RETURN expanded, graph_score(expanded) AS score
 ```
 
-`DEPTH`、`ALPHA`、`MAX_EDGES`、`MIN_WEIGHT` 和可选的 `LABELS` 显式控制有限深度扩散。该算子采用 Depth-Bounded SA-PPR 语义；需要迭代收敛结果时使用 PageRank。
+`DEPTH`、`ALPHA`、`MAX_EDGES`、`MIN_WEIGHT` 和可选的 `LABELS` 显式控制有限深度扩散。扩散按层累加，最终分数舍入到 `f32`。无法得到有限分数时，查询返回 `TDB_QUERY_EXECUTION`。需要迭代收敛结果时使用 PageRank。
 
 种子节点、实际扫描边、前沿峰值和深度分别受遍历预算限制，`MAX_EDGES` 在检查扫描预算后选择各节点的传播边。管线按完整结果契约使用 Error 耗尽策略，超限返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`；临时内存和请求取消沿统一查询上下文执行。归一化分母使用 `f64` 累加，扩散内核生成 `f32` 分数后写入管线的 `f64` 分数字段。种子适配前校验有限 `f32` 范围，超出范围返回结构化查询错误。
 
@@ -857,11 +863,11 @@ Python 返回精确 `int`。Node 的整数标量在安全整数范围内返回 `
 
 TQL 数值等值谓词采用相同的索引候选和精确复核语义：整数 `1` 与浮点 `1.0` 数值相等，2^53 以上的相邻整数保持可区分。文档 Filter 与 Hash/Bitmap 的 JSON 类型键继续按其文档值契约工作。
 
-聚合支持 `COUNT/SUM/AVG/MIN/MAX/COLLECT` 与 aggregate `DISTINCT`。RETURN 中非聚合表达式构成隐式分组键，`DISTINCT b.id`、`DISTINCT id(b)` 和 `DISTINCT b.field` 按实际投影值去重。无值聚合中，`COUNT` 返回 `0`，`COLLECT` 返回 `[]`，数值聚合返回 Null。Rust 的 `tql()` 与 Python/Node 动态语言入口均返回统一一等值，`tql_nodes()` 保留给只需要节点绑定的 Rust 调用方，`tql_values()` 是兼容别名。
+聚合支持 `COUNT/SUM/AVG/MIN/MAX/COLLECT` 与 aggregate `DISTINCT`。RETURN 中非聚合表达式构成隐式分组键，`DISTINCT b.id`、`DISTINCT id(b)` 和 `DISTINCT b.field` 按实际投影值去重。无值聚合中，`COUNT` 返回 `0`，`COLLECT` 返回 `[]`，数值聚合返回 Null。Rust 的 `tql()` 与 Python/Node 动态语言入口均返回统一一等值，`tql_nodes()` 保留给只需要节点绑定的 Rust 调用方，`tql_values()` 是兼容别名。节点结果中，`RETURN a AS person, COUNT(*) AS a` 分别以 `person` 和 `a` 保存实体和聚合结果。多变量表达式保留所有引用的来源节点。
 
 `COUNT(*)` 统计匹配行，`COUNT(expr)` 统计求值后非 Null 的值。`0`、`false`、空字符串与空容器均为有效值。使用 `RETURN DISTINCT COUNT(n.g) AS total` 可先对 `n.g` 的非 Null 值去重再计数。`DISTINCT COUNT(*)` 在解析阶段返回错误。单跳具名边按实际边产生行，多标签平行边分别参与计数。`FIND` 的隐式节点变量 `_` 可用于 `COUNT(_)`，同名 Payload 字段通过 `_._` 访问。
 
-写入操作沿匹配行生成事务。`MATCH … CREATE` 的零匹配产生零次创建，每条匹配拥有独立的新节点变量作用域；同一行内的边引用对应的新节点。多字段 SET 按文本顺序累计到同一节点，重复字段采用最后一次赋值，合并后提交一次 Payload 替换。整条 mutation 通过内核事务完成预检、预算准入与原子提交。
+写入操作沿匹配行生成事务。`MATCH … CREATE` 的零匹配产生零次创建，每条匹配拥有独立的新节点变量作用域；同一行内的边引用对应的新节点。多字段 SET 按文本顺序累计到同一节点，重复字段采用最后一次赋值，合并后提交一次 Payload 替换。整条 mutation 通过内核事务完成预检、预算准入与原子提交。节点的结构属性 `n.id` 只读，给它赋值会在匹配前拒绝整条语句。业务 Payload 中名为 `id` 的字段可通过 SDK 的 Payload 接口更新。
 
 ---
 
@@ -916,7 +922,7 @@ Path 是一等 NodeId 序列，`path_length` 返回边数。`WEIGHTED_PATHS` 使
 
 `NODE_SIMILARITY input TOP n CUTOFF x [LABEL label] AS pairs` 在输入诱导无向图上计算邻居集合 Jaccard，相似节点对通过 `pair_left()`、`pair_right()` 与 `node_similarity()` 投影。PairSet 以 `(left,right)` 为行身份，两个节点共同参与去重；节点对数量、邻居交集工作量、结果数和临时字节均受硬预算约束。
 
-集合阶段支持 `UNION/INTERSECT/EXCEPT`。在 `UNION … IDS` 中，左右共有的节点沿用左侧绑定与分数，仅在右侧出现的节点各补入一次。普通 NodeSet 按 NodeId 稳定归一化。路径与集合算法均受节点数、字节和遍历预算约束。
+集合阶段支持 `UNION/INTERSECT/EXCEPT`。在 `UNION … IDS` 中，左右共有的节点沿用左侧绑定与分数，仅在右侧出现的节点各补入一次。`INTERSECT … IDS` 和 `EXCEPT … IDS` 按节点 ID 筛选左侧逻辑行，保留各自的绑定。Rust `combine_sets` 在两个 `NodeSet` 之间按完整行身份做交、并、差，包括节点、绑定和已排名的路径身份。路径与集合算法均受节点数、字节和遍历预算约束。
 
 `ALL_PATHS` 的 `DEPTH` 限定查询范围，重复的 `TO` 节点只处理一次。`AVOID` 排除经过指定节点的所有路径，包含起点和终点。`LABELS` 要求边标签依次匹配整个序列。执行预算阻止继续扩展时，TQL 返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，Core `bounded_all_paths` 的 Partial 策略通过 `truncated` 标记部分结果。
 

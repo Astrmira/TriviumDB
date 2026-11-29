@@ -1,6 +1,6 @@
 # TriviumDB 最佳实践
 
-> 本文介绍 TriviumDB `0.9.4-beta.2` 的项目集成、数据建模、检索配置和资源管理。版本记录见[变更说明](changes/0.9.4-beta.2.md)。
+> 本文介绍 TriviumDB `0.9.4` 的项目集成、数据建模、检索配置和资源管理。版本记录见[变更说明](changes/0.9.4.md)。
 
 ---
 
@@ -38,7 +38,7 @@ NPM 包内部自带 `triviumdb.d.ts` 提供全量的 TS 类型注解，支持主
 
 ```bash
 # 推荐使用 NPM 或者 PNPM 一键提包：
-npm install triviumdb@0.9.4-beta.2
+npm install triviumdb@0.9.4
 
 # 验证安装
 node -e "console.log(require('triviumdb').TriviumDB.name)"
@@ -50,10 +50,10 @@ node -e "console.log(require('triviumdb').TriviumDB.name)"
 
 ```bash
 # 使用 uv 安装到启用 GIL 的 CPython 3.9–3.15 环境
-uv pip install "triviumdb==0.9.4b2"
+uv pip install "triviumdb==0.9.4"
 
 # 或者传统 pip
-pip install "triviumdb==0.9.4b2"
+pip install "triviumdb==0.9.4"
 
 # 验证安装
 python -c "import triviumdb; print('OK')"
@@ -61,17 +61,17 @@ python -c "import triviumdb; print('OK')"
 
 ### Rust 项目集成（原生模式）
 
-通过 `cargo add` 引入本文对应的公开测试版本。
+通过 `cargo add` 引入 0.9.4 正式版。
 
 ```bash
-cargo add triviumdb@0.9.4-beta.2
+cargo add triviumdb@0.9.4
 ```
 
 在 `Cargo.toml` 中也会自动生成如下配置：
 
 ```toml
 [dependencies]
-triviumdb = "=0.9.4-beta.2"
+triviumdb = "=0.9.4"
 ```
 
 ### 30 秒入门模板
@@ -372,9 +372,9 @@ print(db.index_info())
 
 - Writer 始终在独立 generation 目录构建，不原地覆盖 Reader 正在 mmap 的文件。
 - 发布前调用 `publish_generation_manifest()`，再由 `GenerationStore::publish_current()` 原子切换。
-- Reader 使用 `GenerationStore::open_current()`，生命周期内持有外部 runtime 租约。
+- Reader 使用 `GenerationStore::open_current()`，生命周期内持有代际清单共享锁和外部 runtime 租约。
 - 回收旧代使用 `reclaim_generation()`；current 损坏、当前代或存在活跃 Reader 时均会拒绝。
-- 生产环境显式指定持久、可写且仅本机共享的 runtime lock 目录，不要把租约放在只读制品目录。
+- 将外部 runtime 指向独立可写目录。跨进程使用同一代际根目录时，根目录所在文件系统须支持共享锁和排他锁。
 - 多 Worker 默认使用无状态查询；ReadOnly/Immutable 会拒绝 refractory fatigue。
 - CRC32 仅用于损坏检测；跨主机不可信分发需在外层签名 manifest。
 
@@ -637,15 +637,15 @@ rows = db.tql('MATCH (a {type: "concept"})-[:related]->(b) RETURN b')
 
 ### 模式三：更新边权
 
-`(src, dst, label)` 是边的唯一键，重复 `link` 会原位更新 weight：
+`(src, dst, label)` 是边的唯一键。对已有边调用 `update_edge` 并只传 `weight`，会保留现有元数据。
 
 ```python
 def update_edge_weight(db, src, dst, label, new_weight):
     """更新特定边的权重"""
-    db.link(src, dst, label=label, weight=new_weight)
+    db.update_edge(src, dst, label, weight=new_weight)
 ```
 
-删除单一标签使用 `db.unlink(src, dst, label=label)`；省略 label 才会删除该节点对之间的全部边。weight 必须是有限浮点数，NaN/Infinity 会在 WAL 前拒绝。
+需要在边缺失时创建它，可用 `link`。新边的元数据为 `null`，重复调用保留该边的元数据并更新权重。要同时替换权重和元数据，使用 `upsert_edge`。删除单一标签使用 `db.unlink(src, dst, label=label)`；省略 label 会删除该节点对之间的全部边。weight 必须是有限浮点数。
 
 ### 模式四：定期清理过期数据
 

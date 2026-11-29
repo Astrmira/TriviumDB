@@ -452,6 +452,32 @@ fn exec_json只输出请求的投影列和聚合值() {
 }
 
 #[test]
+fn 节点和独立边投影保留同一份元数据() {
+    let (_dir, path) = seed_db();
+    let mut db = triviumdb::Database::<f32>::open(&path, 4).unwrap();
+    let metadata = json!({"ref":"R7","rank":[2,1]});
+    db.upsert_edge(1, 2, "knows", 0.5, metadata.clone())
+        .unwrap();
+    db.close().unwrap();
+    let result = tdb()
+        .args([
+            "exec",
+            &path,
+            "MATCH (a)-[e]->(b) RETURN a,e",
+            "--format=json",
+        ])
+        .assert()
+        .success();
+    let rows: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(
+        rows[0]["a"]["edges"],
+        json!([{"target":2,"weight":0.5,"label":"knows","metadata":metadata}])
+    );
+    assert_eq!(rows[0]["e"]["metadata"], metadata);
+}
+
+#[test]
 fn exec_csv完整保留长字段和嵌入的分隔字符() {
     let (_dir, path) = seed_db();
     let mut db = triviumdb::Database::<f32>::open(&path, 4).unwrap();
@@ -891,17 +917,19 @@ fn import_rejects_missing_vector() {
     writeln!(f, r#"{{"id":1,"payload":{{"k":"v"}}}}"#).unwrap();
     drop(f);
 
-    tdb()
+    let rejected = tdb()
         .args([
             "import",
             db_path.to_str().unwrap(),
             jsonl.to_str().unwrap(),
             "--dim",
             "4",
-            "--color",
-            "never",
+            "--format",
+            "json",
         ])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("缺少 vector 字段"));
+        .failure();
+    let error: serde_json::Value = serde_json::from_slice(&rejected.get_output().stderr).unwrap();
+    assert_eq!(error["code"], "TDB_INVALID_INPUT");
+    assert_eq!(error["target"]["field"], "vector");
 }

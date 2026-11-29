@@ -26,10 +26,14 @@ impl ExactSum {
         if let Some(integer) = number.as_i64() {
             self.add(integer.is_negative(), integer.unsigned_abs(), UNIT_EXPONENT);
         } else if let Some(integer) = number.as_u64() {
-            self.add(false, integer, UNIT_EXPONENT);
+            self.push_unsigned(integer);
         } else {
             self.push_float(number.as_f64().expect("JSON 浮点数"));
         }
+    }
+
+    pub(super) fn push_unsigned(&mut self, value: u64) {
+        self.add(false, value, UNIT_EXPONENT);
     }
 
     pub(super) fn push_float(&mut self, value: f64) {

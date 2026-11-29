@@ -237,15 +237,8 @@ fn resolve_database_path(
         AccessMode::Immutable => return Err(original),
     };
     if let Err(error) = locked {
-        let contended = fs2::lock_contended_error();
-        let conflict = error.kind() == std::io::ErrorKind::WouldBlock
-            || error
-                .raw_os_error()
-                .is_some_and(|code| Some(code) == contended.raw_os_error());
-        return Err(if conflict {
-            TriviumError::DatabaseLocked(format!(
-                "数据库已有不兼容的访问租约 (Database has an incompatible access lease): {path}"
-            ))
+        return Err(if crate::storage::fs::lock_contended(&error) {
+            crate::storage::fs::database_lock_error(error, path)
         } else {
             original
         });
@@ -272,20 +265,7 @@ fn lock_database(file: &std::fs::File, mode: AccessMode, path: &str) -> Result<(
         AccessMode::ReadOnly => FileExt::try_lock_shared(file),
         AccessMode::Immutable => return Ok(()),
     };
-    result.map_err(|error| {
-        let contended = fs2::lock_contended_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock
-            || error
-                .raw_os_error()
-                .is_some_and(|code| Some(code) == contended.raw_os_error())
-        {
-            TriviumError::DatabaseLocked(format!(
-                "数据库已有不兼容的访问租约 (Database has an incompatible access lease): {path}"
-            ))
-        } else {
-            error.into()
-        }
-    })
+    result.map_err(|error| crate::storage::fs::database_lock_error(error, path))
 }
 
 fn existing_database_lock(path: &str, mode: AccessMode) -> Result<Option<std::fs::File>> {
@@ -981,6 +961,28 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
         )
     }
 
+    /// 打开已有数据库进行维护，保留正常的 WAL 恢复及独占租约。
+    pub fn open_existing_with_config(path: &str, config: Config) -> Result<Self> {
+        if let Err(error) = std::fs::metadata(path)
+            && (error.kind() != std::io::ErrorKind::NotFound
+                || !std::path::Path::new(&format!("{path}.publish")).try_exists()?)
+        {
+            return Err(error.into());
+        }
+        let runtime = crate::resources::ResourceRuntime::shared_default();
+        let _task = runtime.enter_task()?;
+        let reservation = runtime.reserve_database(config.memory_limit)?;
+        Self::open_reserved_with_lock(
+            path,
+            config,
+            runtime.clone(),
+            reservation,
+            None,
+            None,
+            false,
+        )
+    }
+
     /// 使用可由多个实例共享的资源运行时；内存配额在创建数据库制品前准入。
     pub fn open_with_runtime(
         path: &str,
@@ -998,7 +1000,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
         runtime: crate::resources::ResourceRuntime,
         reservation: crate::resources::DatabaseReservation,
     ) -> Result<Self> {
-        Self::open_reserved_with_lock(path, config, runtime, reservation, None, None)
+        Self::open_reserved_with_lock(path, config, runtime, reservation, None, None, true)
     }
 
     fn open_reserved_with_lock(
@@ -1008,6 +1010,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
         reservation: crate::resources::DatabaseReservation,
         reserved_lock: Option<std::fs::File>,
         declared: Option<crate::storage::snapshot::GenerationManifest>,
+        allow_create: bool,
     ) -> Result<Self> {
         let dim = config.dim;
 
@@ -1094,7 +1097,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 )?,
             };
         }
-        let mut memtable = if std::path::Path::new(path).exists() {
+        let mut memtable = if !allow_create || std::path::Path::new(path).try_exists()? {
             file_format::load_with_memory_limit(
                 path,
                 config.storage_mode,
@@ -1223,7 +1226,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
         memtable.check_load_allocation(0)?;
         memtable.finish_loading(config.payload_cache_bytes, config.payload_cache_entry_bytes)?;
         // 所有加载、恢复与容量准入完成后才修改 WAL 尾部或初始化空检查点。
-        if config.access_mode == AccessMode::ReadWrite && !std::path::Path::new(path).exists() {
+        if allow_create
+            && config.access_mode == AccessMode::ReadWrite
+            && !std::path::Path::new(path).try_exists()?
+        {
             file_format::initialize(path, &mut memtable)?;
         }
         if let Some((offset, entry_count)) = recovered_offset {
@@ -1334,6 +1340,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             reservation,
             None,
             Some(declared),
+            false,
         )
     }
 
@@ -2148,14 +2155,20 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             {
                 let mut mt = write_or_recover(&self.memtable);
                 mt.validate_link(src, dst)?;
-                let growth =
-                    mt.estimate_edge_write_bytes(src, dst, label, &serde_json::Value::Null)?;
+                let metadata = mt
+                    .get_edge(src, dst, label)
+                    .map_or(&serde_json::Value::Null, |edge| &edge.metadata);
+                let growth = mt.estimate_edge_write_bytes(src, dst, label, metadata)?;
                 mt.ensure_additional_memory(self.memory_limit, growth)?;
                 if !weight.is_finite() {
                     return Err(TriviumError::InvalidInput(
                         "边权重必须是有限浮点数 (Edge weight must be finite)".into(),
                     ));
                 }
+                let _metadata_workspace = mt.reserve_instance_workspace(
+                    crate::storage::payload_store::json_encoded_len(metadata)?.saturating_mul(2),
+                )?;
+                let metadata = metadata.to_string();
                 self.apply_wal_entry(
                     &mut mt,
                     WalEntry::Link::<T> {
@@ -2163,7 +2176,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                         dst,
                         label: label.to_string(),
                         weight,
-                        metadata: "null".to_string(),
+                        metadata,
                     },
                     write,
                     |mt| mt.link(src, dst, label.to_string(), weight),
@@ -2586,9 +2599,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             lock_or_recover(&self.wal).ensure_writable()?;
             write.phase = WritePhase::Validation;
             self.admit_payload(&patch)?;
-            let final_payload = {
+            let (_old_payload_workspace, final_payload) = {
                 let mt = read_or_recover(&self.memtable);
-                mt.preview_patch_payload(id, &patch)?
+                let workspace = mt.reserve_instance_workspace(mt.payload_query_peak(id)?)?;
+                (workspace, mt.preview_patch_payload(id, &patch)?)
             };
 
             self.admit_payload(&final_payload)?;
@@ -2681,7 +2695,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             let vector_bytes = if config.compute_centroids {
                 nodes
                     .saturating_mul(mt.dim())
-                    .saturating_mul(2 * std::mem::size_of::<f32>())
+                    .saturating_mul(std::mem::size_of::<T>() + std::mem::size_of::<f32>())
             } else {
                 0
             };
@@ -2704,7 +2718,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 if config.compute_centroids
                     && let Some(vector) = mt.get_vector(id)
                 {
-                    vectors.insert(id, vector.iter().map(|x| x.to_f32()).collect());
+                    vectors.insert(id, vector.to_vec());
                 }
             }
             (
@@ -3761,6 +3775,69 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     //  TQL 统一查询接口
     // ════════════════════════════════════════════════════════
 
+    fn prepare_tql_indexes_with_source(
+        &self,
+        query: &crate::query::tql_ast::TqlQuery,
+        source: Option<&std::sync::Arc<crate::query::tql_source::TqlSource>>,
+    ) -> Result<()> {
+        use crate::error::QueryErrorStage;
+        use crate::query::{tql_ast::QueryEntry, tql_source::SourceSelector};
+        if query.explain && !query.analyze {
+            return Ok(());
+        }
+        let locate = |error: TriviumError, stage, selector| match source {
+            Some(source) => source.origin(selector).error(error, stage),
+            None => error.at_query_source(stage, None),
+        };
+        let plan = |error| locate(error, QueryErrorStage::Plan, SourceSelector::Entry);
+        if matches!(
+            query.entry,
+            QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. }
+        ) {
+            let mut parameters = std::collections::BTreeSet::new();
+            crate::query::tql_prepared::collect_query_parameters(query, &mut parameters);
+            if !parameters.is_empty() {
+                return Ok(());
+            }
+        }
+        let prepare = match &query.entry {
+            QueryEntry::Search { .. } => self.prepare_quiver_rerank(false),
+            QueryEntry::Pelorus { request }
+                if self.missing_index_policy == MissingIndexPolicy::BuildInMemory =>
+            {
+                let request =
+                    crate::query::tql_pelorus::PelorusSource::<T>::new(request).map_err(plan)?;
+                request.options.validate().map_err(plan)?;
+                self.prepare_pelorus_search(
+                    std::iter::once(request.vector.as_slice()),
+                    request.options.exact,
+                )
+            }
+            QueryEntry::Documents { request } => {
+                let request = crate::query::tql_documents::DocumentRequest::<T>::parse(request)
+                    .map_err(plan)?;
+                request
+                    .validate(&read_or_recover(&self.memtable))
+                    .map_err(plan)?;
+                if request.compressed() {
+                    self.prepare_quiver_rerank(true)
+                } else if request.pelorus()
+                    && let (Some(vector), Some(options)) =
+                        (request.vector(), request.vector_options())
+                {
+                    self.prepare_pelorus_search(
+                        std::iter::once(vector),
+                        options.strategy == crate::document::DocumentVectorStrategy::Exact,
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+        prepare.map_err(|error| locate(error, QueryErrorStage::Execute, SourceSelector::Root))
+    }
+
     /// TQL (Trivium Query Language) 统一查询入口
     ///
     /// 支持三种查询模式：
@@ -3775,7 +3852,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     pub fn tql(&self, input: &str) -> Result<crate::query::tql_executor::TqlValueResult<T>> {
         let _operation = self.enter_operation()?;
         let parsed = crate::query::tql_parser::parse_tql_located(input)?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &parsed.ast,
@@ -3801,7 +3878,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             false,
         )?;
         let _scope = context.enter()?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         let mut limits = self.tql_limits.clone();
         limits.query_control = Some(control);
@@ -3817,7 +3894,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     pub fn tql_nodes(&self, input: &str) -> Result<crate::query::tql_executor::TqlResult<T>> {
         let _operation = self.enter_operation()?;
         let parsed = crate::query::tql_parser::parse_tql_located(input)?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_with_source(
             &parsed.ast,
@@ -3831,7 +3908,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     pub fn query(&self, input: &str) -> Result<crate::query::tql_executor::TqlValueResult<T>> {
         let _operation = self.enter_operation()?;
         let parsed = crate::query::tql_parser::parse_tql_located(input)?;
-        self.prepare_quiver_rerank_with_source(&parsed.ast, Some(&parsed.source))?;
+        self.prepare_tql_indexes_with_source(&parsed.ast, Some(&parsed.source))?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &parsed.ast,
@@ -3861,7 +3938,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<crate::query::tql_executor::TqlValueResult<T>> {
         let _operation = self.enter_operation()?;
         let query = prepared.bind(parameters)?;
-        self.prepare_quiver_rerank_with_source(&query, prepared.source().as_ref())?;
+        self.prepare_tql_indexes_with_source(&query, prepared.source().as_ref())?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &query,
@@ -3915,7 +3992,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             limits.max_query_rows = Some(ceiling);
             limits.row_overflow = RowOverflowPolicy::Throw;
         }
-        self.prepare_quiver_rerank_with_source(&query, prepared.source().as_ref())?;
+        self.prepare_tql_indexes_with_source(&query, prepared.source().as_ref())?;
         let mt = read_or_recover(&self.memtable);
         crate::query::tql_executor::execute_tql_values_with_source(
             &query,
@@ -3934,7 +4011,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     /// - `MATCH (a) WHERE a.name == "Alice" DETACH DELETE a` — 删除节点及其边
     /// - `MATCH (a), (b) WHERE ... CREATE (a)-[:knows]->(b)` — 创建边
     ///
-    /// 也兼容读查询（自动降级为 tql()），返回 affected=0。
+    /// 读查询使用 `tql()`。向本入口传入读查询返回 `TDB_API_MIGRATION_REQUIRED`。
     ///
     /// ```ignore
     /// let result = db.tql_mut(r#"CREATE ({name: "Alice", age: 30})"#)?;
@@ -4060,12 +4137,11 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                                 } else {
                                     dst_id
                                 };
-                                tx_ops.push(transaction::TxOp::Link {
+                                tx_ops.push(transaction::TxOp::LinkWeight {
                                     src,
                                     dst,
                                     label,
                                     weight,
-                                    metadata: serde_json::Value::Null,
                                 });
                                 affected += 1;
                             }

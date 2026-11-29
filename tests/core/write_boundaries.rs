@@ -6,6 +6,71 @@ use triviumdb::database::{Config, StorageMode, TxBuilder};
 use triviumdb::{Database, TriviumError, VectorType};
 
 #[test]
+fn 更新边权按操作顺序保留元数据并可重开() {
+    let root = support::TestDir::new("preserve_edge_metadata");
+    for mode in [StorageMode::Rom, StorageMode::Mmap] {
+        let path = root.file(&format!("{mode:?}.tdb"));
+        let cfg = config(mode, 0);
+        let mut db = Database::<f32>::open_with_config(&path, cfg).unwrap();
+        for id in 1..=3 {
+            db.insert_with_id(id, &[0., 1.], Value::Null).unwrap();
+        }
+        db.upsert_edge(1, 2, "bill", 1., json!({"source":"invoice"}))
+            .unwrap();
+        db.link(1, 2, "bill", 2.).unwrap();
+        let mut tx = TxBuilder::new();
+        tx.link(1, 2, "bill", 3.);
+        tx.upsert_edge(2, 3, "receipt", 1., json!({"confirmed":true}));
+        tx.link(2, 3, "receipt", 4.);
+        tx.upsert_edge(3, 1, "removed", 1., json!(8));
+        tx.unlink(3, 1);
+        tx.link(3, 1, "removed", 5.);
+        db.commit_tx(tx).unwrap();
+        db.close().unwrap();
+        let mut db = Database::<f32>::open_with_config(&path, cfg).unwrap();
+        for (src, dst, label, weight, metadata) in [
+            (1, 2, "bill", 3., json!({"source":"invoice"})),
+            (2, 3, "receipt", 4., json!({"confirmed":true})),
+            (3, 1, "removed", 5., Value::Null),
+        ] {
+            let edge = db.get_edge(src, dst, label).unwrap().unwrap();
+            assert_eq!((edge.weight, edge.metadata), (weight, metadata));
+        }
+        db.upsert_edge(1, 2, "bill", 6., Value::Null).unwrap();
+        assert_eq!(
+            db.get_edge(1, 2, "bill").unwrap().unwrap().metadata,
+            Value::Null
+        );
+    }
+}
+
+#[test]
+fn 小补丁在解码旧值前准入并可重试() {
+    let root = support::TestDir::new("patch_old_payload");
+    let path = root.file("db.tdb");
+    let mut db = Database::<f32>::open_with_config(&path, config(StorageMode::Mmap, 0)).unwrap();
+    let original = json!({"big":"a".repeat(256*1024),"keep":true});
+    db.insert_with_id(1, &[1., 0.], original.clone()).unwrap();
+    let wal = std::fs::read(format!("{path}.wal")).unwrap();
+    db.set_memory_limit(db.estimated_memory() + 4096).unwrap();
+    let before = db.payload_memory_stats();
+    let patch = json!({"$unset":{"big":true}});
+    let error = db.patch_payload(1, patch.clone()).unwrap_err();
+    assert_eq!(error.code(), "TDB_CAPACITY_RESERVATION_REJECTED");
+    assert_eq!(
+        db.payload_memory_stats().payload_parsed_bytes,
+        before.payload_parsed_bytes
+    );
+    assert_eq!(std::fs::read(format!("{path}.wal")).unwrap(), wal);
+    db.set_memory_limit(0).unwrap();
+    assert_eq!(db.get_payload(1).unwrap(), Some(original));
+    db.patch_payload(1, patch).unwrap();
+    db.close().unwrap();
+    let db = Database::<f32>::open(&path, 2).unwrap();
+    assert_eq!(db.get_payload(1).unwrap(), Some(json!({"keep":true})));
+}
+
+#[test]
 fn 未知操作符使混合补丁整体拒绝并保留持久数据() {
     for mode in [StorageMode::Rom, StorageMode::Mmap] {
         let root = support::TestDir::new("unknown_patch_operator");

@@ -231,12 +231,7 @@ fn collect_locked(path: &Path) -> Result<usize> {
             };
             match lease.try_lock_exclusive() {
                 Ok(()) => {}
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
-                {
-                    continue;
-                }
+                Err(error) if super::fs::lock_contended(&error) => continue,
                 Err(error) => return Err(error.into()),
             }
             let temporary = lease_path.with_extension("");

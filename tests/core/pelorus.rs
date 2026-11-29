@@ -4,6 +4,105 @@ use triviumdb::index::pelorus::{PelorusConfig, PelorusSearchOptions, PoincareNav
 use triviumdb::{Database, DatabaseReader, Filter};
 
 #[test]
+fn 只读查询从首次执行起按缺索引策略打分() {
+    use triviumdb::database::{AccessMode, MissingIndexPolicy};
+    use triviumdb::document::{DocumentVectorOptions, DocumentVectorStrategy};
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("source.tdb");
+    let output = root.path().join("migrated.tdb");
+    let mut db = Database::<f32>::open(input.to_str().unwrap(), 2).unwrap();
+    db.put_document(
+        serde_json::from_value(json!({
+            "source_id":"notes://policy", "source_revision":"1", "parser_id":"plain",
+            "content":"alpha", "root":{"id":"1","vector":[0.,0.],"payload":{}}, "blocks":[]
+        }))
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    for id in 2..=64 {
+        db.insert_with_id(id, &[0., 0.], json!({})).unwrap();
+    }
+    db.build_pelorus_index(Default::default()).unwrap();
+    let (mut target, _) = db.migrate_to(output.to_str().unwrap(), 3).unwrap();
+    for id in 1..=64 {
+        target
+            .update_vector(id, &[id as f32 / 256., 0., 0.])
+            .unwrap();
+    }
+    target.close().unwrap();
+    db.close().unwrap();
+    let files = crate::physical_files::files(root.path());
+    let sql = "SEARCH PELORUS {vector:[0,0,0],options:{top_k:1,ef_search:4,rerank_limit:1}} RETURN _.id AS id";
+    let open_reader = |policy| {
+        Database::<f32>::open_with_config(
+            output.to_str().unwrap(),
+            Config {
+                dim: 3,
+                access_mode: AccessMode::ReadOnly,
+                auto_build_quiver: false,
+                missing_index_policy: policy,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    for (policy, read_bytes) in [
+        (MissingIndexPolicy::BuildInMemory, 12),
+        (MissingIndexPolicy::Fallback, 768),
+    ] {
+        let mut reader = open_reader(policy);
+        let prepared = reader
+            .prepare_tql(&format!("EXPLAIN ANALYZE {sql}"))
+            .unwrap();
+        let rows = reader
+            .execute_prepared_tql(&prepared, &Default::default())
+            .unwrap();
+        let plan = &rows[0]["plan"].as_node().unwrap().payload;
+        let stage = plan["pipeline_stage_actuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["operator"] == "pelorus_vector_search")
+            .unwrap();
+        assert_eq!(stage["vector_read_bytes"], read_bytes);
+        let actual = reader.tql(sql).unwrap();
+        assert_eq!(actual.len(), 1);
+        assert!(matches!(
+            actual[0]["id"],
+            triviumdb::query::tql_executor::TqlValue::Int(1)
+        ));
+        reader.close().unwrap();
+        assert_eq!(crate::physical_files::files(root.path()), files);
+    }
+    let mut reader = open_reader(MissingIndexPolicy::BuildInMemory);
+    let result = reader
+        .search_documents_pelorus(
+            &serde_json::from_value(json!({"level":"document"})).unwrap(),
+            &[0., 0., 0.],
+            &DocumentVectorOptions {
+                strategy: DocumentVectorStrategy::Ann,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(result.groups.len(), 1);
+    assert_eq!(result.groups[0].document_id, 1);
+    assert!(result.retrieval.unwrap().ann_visits > 0);
+    reader.close().unwrap();
+    let mut reader = open_reader(MissingIndexPolicy::BuildInMemory);
+    let rows = reader.tql("DOCUMENTS {operation:'search_vector',query:{level:'document'},vector:[0,0,0],options:{strategy:'ann'},pelorus:true} RETURN _.id AS id").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        rows[0]["id"],
+        triviumdb::query::tql_executor::TqlValue::Int(1)
+    ));
+    reader.close().unwrap();
+    assert_eq!(crate::physical_files::files(root.path()), files);
+}
+
+#[test]
 fn 维度迁移在回填与重开时保持源曲率() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.tdb");

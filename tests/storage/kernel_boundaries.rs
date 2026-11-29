@@ -405,6 +405,18 @@ fn exact_search_rejects_missing_live_vectors_instead_of_empty_hits() {
         triviumdb::index::exact::search(&mt, &[1.0, 0.0], 1),
         Err(TriviumError::CorruptedFile(_))
     ));
+    use triviumdb::query::pipeline::{
+        ExactVectorSearch, NodeSet, PipelineBudget, PipelineContext, PipelineOperator,
+    };
+    let mut context = PipelineContext::new(&mt, PipelineBudget::default());
+    let search = ExactVectorSearch {
+        query: vec![1., 0.],
+        top_k: 1,
+    };
+    assert!(matches!(
+        search.apply(NodeSet::empty(), &mut context),
+        Err(TriviumError::CorruptedFile(_))
+    ));
 }
 
 #[test]

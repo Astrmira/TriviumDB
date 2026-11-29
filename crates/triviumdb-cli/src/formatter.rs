@@ -112,6 +112,7 @@ fn node_to_json(node: &CliNode) -> Value {
             "target": e.target_id,
             "label": e.label,
             "weight": e.weight,
+            "metadata": e.metadata,
         })).collect::<Vec<_>>(),
         "vector_dim": node.vector.len(),
     })

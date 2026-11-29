@@ -433,7 +433,7 @@ fn 真实跨进程reader阻止回收且异常退出后租约自动释放() {
         .arg("generation跨进程租约辅助进程")
         .arg("--nocapture")
         .env("TRIVIUM_GENERATION_CHILD_ROOT", &root)
-        .env("TRIVIUM_GENERATION_CHILD_RUNTIME", &runtime)
+        .env("TRIVIUM_GENERATION_CHILD_RUNTIME", runtime.join("reader"))
         .env("TRIVIUM_GENERATION_CHILD_READY", &ready)
         .spawn()
         .unwrap();
@@ -449,6 +449,7 @@ fn 真实跨进程reader阻止回收且异常退出后租约自动释放() {
         store.reclaim_generation("generation-1"),
         Err(TriviumError::GenerationBusy { .. })
     ));
+    assert!(!root.join(".tdb-reclaim-generation-1.json").exists());
     child.kill().unwrap();
     child.wait().unwrap();
     store.reclaim_generation("generation-1").unwrap();
@@ -489,3 +490,45 @@ fn 指针替换后同步失败交回未知结果并可按当前代确认() {
 
 #[path = "../support/files.rs"]
 mod physical_files;
+
+#[test]
+fn 代际在建目录前校验字节长度并能回收以清单后缀命名的库() {
+    let root = support::TestDir::new("generation_manifest_name");
+    let store = GenerationStore::with_runtime_dir(root.0.join("store"), root.0.join("locks"));
+    let long = "界".repeat(90);
+    assert!(store.prepare_generation(&long, "main").is_err());
+    assert!(!root.0.join("store").exists());
+    let file = "history.manifest.json";
+    let path = store.prepare_generation("old", file).unwrap();
+    let mut writer = DatabaseWriter::<f32>::open(&path.to_string_lossy(), 2).unwrap();
+    writer.insert(&[1., 0.], json!({"name":"old"})).unwrap();
+    writer.publish_generation_manifest("old").unwrap();
+    drop(writer);
+    #[cfg(windows)]
+    {
+        let original = path.with_file_name(format!("{file}.manifest.json"));
+        std::fs::rename(
+            &original,
+            path.with_file_name(format!("{}.MANIFEST.JSON", file.to_uppercase())),
+        )
+        .unwrap();
+    }
+    store.publish_current("old", file).unwrap();
+    let reader = store.open_current::<f32>(2).unwrap();
+    assert_eq!(reader.get_payload(1).unwrap().unwrap()["name"], "old");
+    publish(&store, "live", 1.);
+    store.publish_current("live", "data.tdb").unwrap();
+    assert!(store.reclaim_generation("old").is_err());
+    drop(reader);
+    store.reclaim_generation("old").unwrap();
+    assert!(!path.parent().unwrap().exists());
+    assert_eq!(
+        store
+            .open_current::<f32>(2)
+            .unwrap()
+            .get_payload(1)
+            .unwrap()
+            .unwrap()["generation"],
+        "live"
+    );
+}

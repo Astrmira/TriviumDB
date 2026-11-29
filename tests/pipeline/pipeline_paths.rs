@@ -90,7 +90,8 @@ fn 单条路径平均权重保留极大值抵消后的尾项() {
     for id in 1..=4 {
         mt.insert_with_id(id, &[1., 0.], json!({})).unwrap();
     }
-    let big = 2f32.powi(100);
+    // 大于 f64 的整数精度，同时确保整个路径的乘积在 f32 范围内。
+    let big = 2f32.powi(60);
     for (src, weight) in [(1, big), (2, 1.), (3, -big)] {
         mt.link(src, src + 1, "r".into(), weight).unwrap();
     }
@@ -321,32 +322,21 @@ fn 路径内及路径间的大有限边权均值保持可表示结果() {
         label_sequence: None,
         forbidden_nodes: BTreeSet::new(),
     };
-    let paths = bounded_all_paths(&mt, 1, 4, &config, &budget()).unwrap();
-    assert_eq!(
-        paths
-            .paths
-            .iter()
-            .map(|path| path.nodes.clone())
-            .collect::<Vec<_>>(),
-        [vec![1, 2, 4], vec![1, 3, 4]]
-    );
-    assert_eq!(
-        paths
-            .paths
-            .iter()
-            .map(|path| path.strength_average)
-            .collect::<Vec<_>>(),
-        [f32::MAX, f32::MAX]
-    );
-    assert!(!paths.truncated);
+    // 完整路径要求乘积和均值均可表示；仅请求均值时，两条路径都参与聚合。
+    assert!(matches!(
+        bounded_all_paths(&mt, 1, 4, &config, &budget()),
+        Err(triviumdb::TriviumError::QueryExecution(_))
+    ));
     let query = parse_tql(
         "SEARCH VECTOR [1,0] TOP 1 AS seed WITH seed \
          ALL_PATHS seed TO [4] DEPTH 2 PATHS 10 AGGREGATE average_weight AS route \
-         WITH route RETURN path_strength(route) AS score",
+         WITH route RETURN path_strength(route) AS score, path_count(route) AS n, path(route) AS p",
     )
     .unwrap();
     let rows = execute_tql_values(&query, &mt).unwrap();
     assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0]["n"], TqlValue::Int(2)));
+    assert!(matches!(&rows[0]["p"], TqlValue::Path(nodes) if nodes == &[1, 2, 4]));
     assert!(matches!(
         rows[0]["score"],
         TqlValue::Float(value) if value == f64::from(f32::MAX)

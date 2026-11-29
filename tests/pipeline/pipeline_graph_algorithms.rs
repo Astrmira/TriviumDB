@@ -61,11 +61,11 @@ fn 可达性在筛选和去重前按实际扫描边数耗尽预算() {
     }
     let config = ReachabilityConfig {
         direction: ReachabilityDirection::Incoming,
-        max_edges: 4,
+        max_edges: 1,
         ..Default::default()
     };
     let incoming = traverse_detailed(&mt, 5, &config).unwrap();
-    assert_eq!(incoming.traversed_edges, 4);
+    assert_eq!(incoming.traversed_edges, 1);
     assert!(!incoming.truncated);
     assert_eq!(
         incoming
@@ -293,6 +293,27 @@ fn g2_无三角低度节点与_hits_参数预算边界正确() {
 }
 
 #[test]
+fn 星形图按边计费且不反复扫描中心邻居() {
+    let mut mt = MemTable::new(1);
+    let ids = BTreeSet::from_iter(1..=9);
+    for &id in &ids {
+        mt.insert_with_id(id, &[1f32], json!({})).unwrap();
+    }
+    for leaf in 1..9 {
+        mt.link(leaf, 9, "r".into(), 1.).unwrap();
+    }
+    let graph = build_workspace(&mt, &ids, None, 8, 64 * 1024).unwrap();
+    assert!(matches!(
+        triangle_metrics(&graph, 7),
+        Err(triviumdb::TriviumError::QueryExecution(_))
+    ));
+    assert_eq!(
+        triangle_metrics(&graph, 8).unwrap(),
+        ids.into_iter().map(|id| (id, (0, 0.))).collect()
+    );
+}
+
+#[test]
 fn g3_加权路径调和中心性与_yen_reference_一致() {
     let mut mt = MemTable::new(2);
     for id in 1..=5 {
@@ -328,6 +349,17 @@ fn g3_加权路径调和中心性与_yen_reference_一致() {
     let harmonic = harmonic_centrality(&workspace, 1_000).unwrap();
     assert!((harmonic[&1] - 2.5).abs() < 1e-12);
     assert_eq!(harmonic[&5], 0.0);
+    let mut parallel = workspace.clone();
+    parallel.weighted.get_mut(&1).unwrap().insert(0, (2, 10.0));
+    assert_eq!(
+        yen_k_shortest_paths(&parallel, 1, 4, 3, 1000, 100).unwrap(),
+        paths
+    );
+    parallel.weighted.insert(1, vec![(2, 1e-310)]);
+    assert_eq!(
+        harmonic_centrality(&parallel, 1000).unwrap_err().code(),
+        "TDB_QUERY_EXECUTION"
+    );
     let mut invalid = workspace.clone();
     invalid.weighted.entry(1).or_default().push((4, -1.0));
     assert!(weighted_dijkstra(&invalid, 1, 4, 100).is_err());

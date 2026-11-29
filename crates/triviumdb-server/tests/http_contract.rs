@@ -779,6 +779,50 @@ async fn tql查询写入解析错误和预算错误映射稳定http契约() {
 }
 
 #[tokio::test]
+async fn 关闭幂等缓存时带键写入在分配节点前被拒绝() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("receipts.tdb");
+    let (app, shutdown) = triviumdb_server::build_app_with_shutdown(ServerConfig {
+        database_path: path.clone(),
+        database: Config {
+            dim: 1,
+            ..Default::default()
+        },
+        idempotency_capacity: 0,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let body =
+        serde_json::json!({"operations":[{"op":"insert","vector":[1],"payload":{"ok":true}}]});
+    for _ in 0..2 {
+        let response = request(
+            app.clone(),
+            "POST",
+            "/v1/transactions",
+            Some(body.clone()),
+            &[("idempotency-key", "once")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = json(response).await;
+        assert_eq!(error["code"], "TDB_INVALID_INPUT");
+        assert_eq!(error["target"]["field"], "Idempotency-Key");
+        assert_eq!(error["write"]["outcome"], "not_committed");
+    }
+    let response = request(app, "POST", "/v1/transactions", Some(body), &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["createdIds"], serde_json::json!(["1"]));
+    shutdown.shutdown().await.unwrap();
+    let db = triviumdb::Database::<f32>::open_read_only(path.to_str().unwrap(), 1).unwrap();
+    assert_eq!(db.all_node_ids().unwrap(), [1]);
+    assert_eq!(
+        db.get(1).unwrap().unwrap().payload,
+        serde_json::json!({"ok":true})
+    );
+}
+
+#[tokio::test]
 async fn 幂等键重放不重复写且同键不同请求返回409() {
     let (app, _directory) = app("idempotency").await;
     let body = serde_json::json!({
@@ -1620,7 +1664,7 @@ async fn ndjson分块协议包含meta_rows_summary与profile() {
         "POST",
         "/v1/import/nodes",
         br#"{"id":1,"vector":[1,0],"payload":{"kind":"stream"}}"#.to_vec(),
-        &[],
+        &[("content-type", "application/x-ndjson")],
     )
     .await;
     assert_eq!(inserted.status(), StatusCode::OK);
@@ -1639,6 +1683,59 @@ async fn ndjson分块协议包含meta_rows_summary与profile() {
         &serde_json::json!([{"name":"_","kind":"node"}]),
         &[serde_json::json!({"_":{"type":"node","id":"1","vector":[1.0,0.0],"payload":{"kind":"stream"},"edges":[]}})]).await;
     assert_eq!(profile["preparedCacheHit"], false);
+}
+
+#[tokio::test]
+async fn 导入按媒体类型对象形态和单份事实深度准入() {
+    let (app, _dir) = app("ndjson-wire-boundaries").await;
+    let media = [("content-type", "application/x-ndjson; charset=UTF-8")];
+    let path = "/v1/import/nodes";
+    let row = |id, depth| {
+        format!(
+            "{{\"id\":{id},\"vector\":[1,0],\"payload\":{}42{}}}",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    for headers in [&[][..], &[("content-type", "text/plain")][..]] {
+        let response =
+            raw_request(app.clone(), "POST", path, row(1, 1).into_bytes(), headers).await;
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    for (endpoint, data) in [
+        (path, format!("{}\n[2,[1,0],null]", row(1, 1))),
+        ("/v1/import/edges", String::from("[1,2,\"rel\",1]")),
+        (path, format!("{}\n{}", row(1, 1), row(2, 128))),
+    ] {
+        let response = raw_request(app.clone(), "POST", endpoint, data.into_bytes(), &media).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        request(app.clone(), "GET", "/v1/nodes/1", None, &[])
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = raw_request(app.clone(), "POST", path, row(1, 127).into_bytes(), &media).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = request(app, "GET", "/v1/nodes/1", None, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    #[derive(serde::Deserialize)]
+    struct NodeBody<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        node: NodeBody<'a>,
+    }
+    let body = text(response).await;
+    let response: Envelope = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        response.node.payload.get(),
+        format!("{}42{}", "[".repeat(127), "]".repeat(127))
+    );
 }
 
 #[tokio::test]
@@ -1679,7 +1776,10 @@ async fn 两种导入均重放已确认回执并在写入前检查版本() {
             "POST",
             path,
             body.to_vec(),
-            &[("idempotency-key", key)],
+            &[
+                ("idempotency-key", key),
+                ("content-type", "application/x-ndjson"),
+            ],
         )
         .await;
         assert_eq!(first.status(), StatusCode::OK);
@@ -1693,7 +1793,10 @@ async fn 两种导入均重放已确认回执并在写入前检查版本() {
                 "POST",
                 path,
                 body.to_vec(),
-                &[("idempotency-key", key)],
+                &[
+                    ("idempotency-key", key),
+                    ("content-type", "application/x-ndjson"),
+                ],
             )
             .await,
         )
@@ -1715,7 +1818,10 @@ async fn 两种导入均重放已确认回执并在写入前检查版本() {
             "POST",
             path,
             body.to_vec(),
-            &[("if-match", &stale)],
+            &[
+                ("if-match", &stale),
+                ("content-type", "application/x-ndjson"),
+            ],
         )
         .await;
         assert_eq!(rejected.status(), StatusCode::CONFLICT);
@@ -1733,9 +1839,15 @@ async fn 投影列类型与行顺序和传输编码无关() {
     let rows = br#"{"id":1,"vector":[1,0],"payload":{"k":1,"v":42}}
 {"id":2,"vector":[0,1],"payload":{"k":1,"v":"word"}}"#;
     assert_eq!(
-        raw_request(app.clone(), "POST", "/v1/import/nodes", rows.to_vec(), &[])
-            .await
-            .status(),
+        raw_request(
+            app.clone(),
+            "POST",
+            "/v1/import/nodes",
+            rows.to_vec(),
+            &[("content-type", "application/x-ndjson")]
+        )
+        .await
+        .status(),
         StatusCode::OK
     );
     let number = serde_json::json!({"v":{"type":"int","value":42}});
@@ -2261,7 +2373,7 @@ async fn explain_analyze通过http返回实际行数和执行耗时() {
 async fn 请求级profile和索引建议只建议未索引字段() {
     let (app, _directory) = app("profile_advice").await;
     let response = request(
-        app,
+        app.clone(),
         "POST",
         "/v1/tql",
         Some(serde_json::json!({
@@ -2278,6 +2390,44 @@ async fn 请求级profile和索引建议只建议未索引字段() {
     assert!(body["profile"]["executionMicros"].is_number());
     assert_eq!(body["indexAdvice"][0]["kind"], "ordered");
     assert_eq!(body["indexAdvice"][0]["fields"][0], "age");
+    for (kind, fields, expected) in [
+        ("composite", vec!["category", "age"], true),
+        ("hash", vec!["age"], true),
+        ("ordered", vec!["age"], false),
+    ] {
+        let res = request(
+            app.clone(),
+            "POST",
+            "/v1/indexes",
+            Some(serde_json::json!({"kind":kind,"fields":fields})),
+            &[],
+        )
+        .await;
+        assert!(res.status().is_success(), "{}", res.status());
+        let res = request(
+            app.clone(),
+            "POST",
+            "/v1/tql",
+            Some(serde_json::json!({"query":"FIND {age: {$gte: 18}} RETURN *"})),
+            &[],
+        )
+        .await;
+        let body = json(res).await;
+        let advice = body["indexAdvice"].as_array().unwrap();
+        assert_eq!(advice.len(), usize::from(expected));
+        if expected {
+            assert_eq!(advice[0]["kind"], "ordered");
+        }
+    }
+    let res = request(
+        app,
+        "POST",
+        "/v1/tql",
+        Some(serde_json::json!({"query":"MATCH (n {id:1}) RETURN n.id AS id"})),
+        &[],
+    )
+    .await;
+    assert_eq!(json(res).await["indexAdvice"], serde_json::json!([]));
 }
 
 #[tokio::test]

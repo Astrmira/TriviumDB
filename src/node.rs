@@ -52,6 +52,15 @@ pub struct EdgeView {
 }
 
 impl EdgeView {
+    pub(crate) fn identity(&self) -> (Option<&str>, NodeId, NodeId, &str) {
+        (
+            self.graph_id.as_deref(),
+            self.source_id,
+            self.target_id,
+            &self.label,
+        )
+    }
+
     /// 传输层提供自身的无损ID表示，图身份随完整边内容传递。
     pub(crate) fn query_json(
         &self,

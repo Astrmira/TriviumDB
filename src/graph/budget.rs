@@ -69,6 +69,7 @@ pub enum BudgetDimension {
     VisitedNodes,
     ExaminedEdges,
     FrontierSize,
+    Results,
     Depth,
 }
 

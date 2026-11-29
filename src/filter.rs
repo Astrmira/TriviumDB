@@ -48,6 +48,8 @@ pub enum Filter {
     TimeRange(String, RangeOp, i64),
     /// 超出 i64 纳秒范围的 RFC3339 时间比较。
     WideTimeRange(String, RangeOp, i128),
+    /// 闰秒阈值按前一 Unix 秒及其扩展纳秒保存，维持与次日零点的顺序。
+    LeapSecondRange(String, RangeOp, i64, u32),
     /// 值在集合中: {"field": {"$in": [v1, v2]}}
     In(String, Vec<Value>),
     /// 逻辑与
@@ -84,6 +86,7 @@ impl Filter {
             | Self::Range(k, _, _)
             | Self::TimeRange(k, _, _)
             | Self::WideTimeRange(k, _, _)
+            | Self::LeapSecondRange(k, ..)
             | Self::In(k, _)
             | Self::Nin(k, _)
             | Self::Exists(k, _)
@@ -116,11 +119,16 @@ impl Filter {
             Filter::Range(key, op, threshold) => payload
                 .get(key)
                 .is_some_and(|value| compare_value(value, threshold, *op)),
-            Filter::TimeRange(key, op, threshold) => {
-                time_range(payload.get(key), i128::from(*threshold), *op)
-            }
+            Filter::TimeRange(key, op, threshold) => time_range(
+                payload.get(key),
+                unix_time_parts(i128::from(*threshold)),
+                *op,
+            ),
             Filter::WideTimeRange(key, op, threshold) => {
-                time_range(payload.get(key), *threshold, *op)
+                time_range(payload.get(key), unix_time_parts(*threshold), *op)
+            }
+            Filter::LeapSecondRange(key, op, sec, nanos) => {
+                time_range(payload.get(key), (i128::from(*sec), *nanos), *op)
             }
 
             Filter::In(key, values) => {
@@ -309,21 +317,32 @@ impl Filter {
                                     let input = op_val
                                         .as_str()
                                         .ok_or_else(|| format!("{operator} 需要 RFC3339 字符串"))?;
-                                    let timestamp =
-                                        parse_rfc3339_nanos(input).ok_or_else(|| {
+                                    let (sec, nanos) =
+                                        parse_rfc3339_parts(input).ok_or_else(|| {
                                             format!("{operator} 包含无效 RFC3339 时间: {input}")
                                         })?;
-                                    match i64::try_from(timestamp) {
-                                        Ok(timestamp) => Filter::TimeRange(
+                                    let timestamp =
+                                        i128::from(sec) * 1_000_000_000 + i128::from(nanos);
+                                    if nanos >= 1_000_000_000 {
+                                        Filter::LeapSecondRange(
                                             field.to_string(),
                                             range_op,
-                                            timestamp,
-                                        ),
-                                        Err(_) => Filter::WideTimeRange(
-                                            field.to_string(),
-                                            range_op,
-                                            timestamp,
-                                        ),
+                                            sec,
+                                            nanos,
+                                        )
+                                    } else {
+                                        match i64::try_from(timestamp) {
+                                            Ok(timestamp) => Filter::TimeRange(
+                                                field.to_string(),
+                                                range_op,
+                                                timestamp,
+                                            ),
+                                            Err(_) => Filter::WideTimeRange(
+                                                field.to_string(),
+                                                range_op,
+                                                timestamp,
+                                            ),
+                                        }
                                     }
                                 }
                                 "$in" => {
@@ -499,25 +518,56 @@ fn compare_value(value: &Value, threshold: &ComparableValue, op: RangeOp) -> boo
     }
 }
 
-fn parse_rfc3339_nanos(value: &str) -> Option<i128> {
+fn parse_rfc3339_parts(value: &str) -> Option<(i64, u32)> {
     let parsed = chrono::DateTime::parse_from_rfc3339(value).ok()?;
-    Some(
-        i128::from(parsed.timestamp()) * 1_000_000_000
-            + i128::from(parsed.timestamp_subsec_nanos()),
+    Some((parsed.timestamp(), parsed.timestamp_subsec_nanos()))
+}
+
+fn unix_time_parts(nanos: i128) -> (i128, u32) {
+    (
+        nanos.div_euclid(1_000_000_000),
+        nanos.rem_euclid(1_000_000_000) as u32,
     )
 }
 
-fn time_range(value: Option<&Value>, threshold: i128, op: RangeOp) -> bool {
+fn time_range(value: Option<&Value>, threshold: (i128, u32), op: RangeOp) -> bool {
     value
         .and_then(Value::as_str)
-        .and_then(parse_rfc3339_nanos)
-        .is_some_and(|value| compare_ordered(value, threshold, op))
+        .and_then(parse_rfc3339_parts)
+        .is_some_and(|(sec, nanos)| compare_ordered((i128::from(sec), nanos), threshold, op))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn 闰秒及其小数在时区换算后仍位于相邻两秒之间() {
+        let instants = [
+            "2016-12-31T23:59:59.999Z",
+            "2016-12-31T23:59:60Z",
+            "2017-01-01T00:59:60.5+01:00",
+            "2017-01-01T00:00:00Z",
+        ];
+        for (j, threshold) in instants.iter().enumerate() {
+            for (i, timestamp) in instants.iter().enumerate() {
+                for (op, expected) in [
+                    ("$before", i < j),
+                    ("$after", i > j),
+                    ("$beforeEq", i <= j),
+                    ("$afterEq", i >= j),
+                ] {
+                    let filter = Filter::from_json(&json!({"t":{(op):threshold}})).unwrap();
+                    assert_eq!(
+                        filter.matches(&json!({"t":timestamp})),
+                        expected,
+                        "{timestamp} {op} {threshold}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn 混合数值比较覆盖完整整数域和浮点相邻边界() {

@@ -1338,6 +1338,15 @@ impl PropertyIndexRegistry {
         )
     }
 
+    pub(crate) fn bitmap_posting(
+        &self,
+        field: &str,
+        value: &Value,
+    ) -> Option<Option<&roaring::RoaringTreemap>> {
+        let entries = &self.bitmap_indexes.get(field)?.entries;
+        Some(entries.get(&PropertyKey::from_json(value)?))
+    }
+
     pub fn bitmap_intersection(&self, equalities: &[(String, Value)]) -> Option<Vec<NodeId>> {
         let mut bitmaps = equalities.iter().map(|(field, value)| {
             let key = PropertyKey::from_json(value)?;

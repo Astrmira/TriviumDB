@@ -1,6 +1,6 @@
 # TriviumDB API 完整参考
 
-> 本文记录 `0.9.4-beta.2` 的 Rust、Python（PyO3）和 Node.js（napi-rs）公共 API。版本说明见 [0.9.4-beta.2 变更](changes/0.9.4-beta.2.md)，后续开发见[未发布变更](changes/unreleased.md)。许可为 Apache-2.0。
+> 本文记录 `0.9.4` 的 Rust、Python（PyO3）和 Node.js（napi-rs）公共 API。版本说明见 [0.9.4 变更](changes/0.9.4.md)，后续开发见[未发布变更](changes/unreleased.md)。许可为 Apache-2.0。
 
 应用支持范围见 [SDK 正式接口清单](sdk-contract.md)。历史数据库由[外部迁移入口](migration.md)转换到当前文件组。普通打开通过 `TDB_MIGRATION_REQUIRED` 提供结构化指引。
 
@@ -259,13 +259,15 @@ generations/
 
 `publish_current()` 在切换前验证 manifest、文件校验和、代际 ID 与节点数，然后写入并同步临时文件、替换指针、同步父目录。发布阶段返回 `not_committed` 表示指针替换尚未完成。返回 `unknown` 时，指针已对当前读者可见，调用方可通过 `resolve_current()` 核对目标代际。
 
-`open_current()` 在解析 current 与获取代际共享租约期间持有管理共享锁，避免与切代或回收竞态。`GenerationReader` 在整个生命周期持有外部 runtime 共享租约。`reclaim_generation()` 取得排他租约后，校验当前库可用、回收目标是有效的旧代际且只包含该代际的数据库制品，然后删除旧目录。
+`open_current()` 在解析 current 与获取代际租约期间持有管理共享锁。`reclaim_generation()` 校验当前库可用、回收目标是有效的旧代际且目录只包含该代际的制品，再持排他租约发布回收标记。
 
 回收期间，库根目录保存旧代际的制品清单，并将已校验的目录原子移入回收区。文件被占用时，释放句柄后可用同一代际 ID 重试。回收完成后该名称可再次使用。`.tdb-reclaim-` 前缀由代际管理器保留。
 
-租约写入独立 runtime 目录，generation root 保持只读。默认 runtime 位于系统临时目录的 `triviumdb-runtime/store-<hash>`，也可使用 `GenerationStore::with_runtime_dir(root, runtime_dir)` 指定可写位置。
+Writer 在代际根目录建立管理锁，串行执行准备、切代和回收。Reader 以只读方式打开管理锁和代际清单，在其整个生命周期持有清单的共享锁。即使两个进程使用不同的 runtime 目录，回收者也必须先取得同一物理清单的排他锁，才能写回收标记。已有 Reader 持锁时返回 `GenerationBusy`。
 
-构造时固定相对根目录和运行目录的绝对位置；默认锁空间在根目录存在后按规范路径解析，根目录创建前后的 Store 共享租约。跨进程参与者使用一致的规范根路径与运行目录配置；跨容器将运行目录设为共享可写挂载，并保持根目录挂载路径一致。Reader 存活期间保持根目录位置稳定。升级时先结束旧版本 Reader 进程，再恢复旧代回收。
+外部 runtime 继续保存协调租约，默认位于系统临时目录的 `triviumdb-runtime/store-<hash>`，可用 `GenerationStore::with_runtime_dir(root, runtime_dir)` 指定可写位置。相对路径在构造时解析。容器间共享代际时，根目录挂载须支持跨进程文件锁。Reader 打开已有代际时对数据库目录保持零写。
+
+> 升级提醒：恢复旧代回收前，先结束仍使用旧版租约协议的进程。
 
 代际 ID 和数据库文件名必须是单一安全路径组件。`current.json` 保留为管理文件名。`prepare_generation()` 创建新的代际目录，已存在的代际返回 `TDB_GENERATION_BUSY`。旧 Reader 在切代后继续读取原代际，新 Reader 读取当前代际。调用方应在 Writer 关闭并移除非制品 `.wal/.lock` 后再分发代际。
 
@@ -296,6 +298,8 @@ let mut db = Database::<f32>::open_with_config("my_data.tdb", Config {
 db.set_sync_mode(SyncMode::Off)?;
 ```
 
+Rust 维护工具可以用 `Database::<T>::open_existing_with_config(path, config)` 打开已有库。可写模式下仍会取得独占租约，并在返回句柄前恢复待处理的发布和 WAL。源路径缺失时返回 I/O 错误。
+
 `close()` 先进入 `Closing`，拒绝新操作并等待已有操作结束，完成必要检查点及最终 WAL 同步，再释放 WAL、mmap、Payload、数据库持有的 Hook 与文件锁并进入 `Closed`。关闭成功后，即使包装对象仍被持有，数据库自身的文件资源也已释放；没有其他占用时可以立即移动、删除文件组或重新打开。持久化失败会返回原始错误，恢复为 `Open` 并保留内存和文件锁供重试。
 
 数据访问统一执行生命周期检查：Rust 的 `get`、`get_payload`、`get_edge`、`get_edges`、`get_incoming_edges`、`get_all_ids`、`all_node_ids`、`node_count`、`contains`、`neighbors`、`neighbors_with_labels`、`shortest_path`、`graph_stats`、`validate_graph`、`list_indexes`、`list_unique_indexes`、`index_info` 与 `clear_search_state` 返回 `Result`；`set_hook` 也返回 `Result<()>`。调用方使用 `?` 或显式处理错误。Python/Node 的打开状态返回类型保持一致，关闭后抛错。状态、资源统计和配置诊断继续可读。
@@ -314,7 +318,7 @@ WAL 的完整帧发生 CRC、解码或超长字段损坏时，`open()` 返回 `C
 
 Python、Node.js 及 TQL 的双精度输入按目标 `f16` 就近舍入，恰在中点时取偶。例如 `65519.9999` 写入后为 `65504`，`65520` 舍入后越出有限范围并返回 `TDB_INVALID_VECTOR`。
 
-`f32/f16` 使用余弦相似度；普通有限幅值保留 SIMD 路径，中间范数或分母出现上溢、下溢时使用 `f64` 回退计算，零向量得分为 `0`。`u64` 使用精确汉明匹配位数，单分量得分范围为 `0..64`，保持完整位模式；普通、高级、批量和 TQL 基础检索共享该度量。QuIVer 自动构建适用于浮点向量，显式为 `u64` 构建返回 `TDB_INVALID_INPUT`。
+`f32/f16` 精确检索用双精度累加余弦的点积和范数，将结果舍入为 `f32` 后用于排序和阈值过滤。零向量得分为 `0`。QuIVer ANN 使用独立的导航和精排实现。`u64` 使用精确汉明匹配位数，单分量得分范围为 `0..64`，保持完整位模式。普通、高级、批量和 TQL 基础检索共享对应 dtype 的度量。QuIVer 自动构建适用于浮点向量，显式为 `u64` 构建返回 `TDB_INVALID_INPUT`。
 
 `u64` 的 Hook 可观察浮点查询视图并调整配置；可观察的查询向量改写返回 `TDB_INVALID_INPUT`，基础检索继续使用原始整数切片。高级便利管线的浮点 FISTA/DPP 配置面向浮点向量。
 
@@ -611,7 +615,7 @@ db.link(1, 2, "knows", 0.95)?;
 
 ### 精确边读取与 Upsert
 
-边的唯一键是 `(src, dst, label)`。`get_edge/getEdge` 精确读取单边；`upsert_edge/upsertEdge` 创建或覆盖 `weight` 与任意 JSON `metadata`；`update_edge/updateEdge` 只更新已存在边的指定字段。省略 `metadata` 保留原值。Rust 传 `Some(Value::Null)`、Python 显式传 `None`、Node 显式传 `null` 可将元数据设为 JSON 空值。边元数据随 WAL、检查点和维度迁移持久化。
+边的唯一键是 `(src, dst, label)`。`link` 创建边或更新已有边的权重，已有元数据保留，新边的元数据为 `null`。`get_edge/getEdge` 精确读取单边；`upsert_edge/upsertEdge` 创建或覆盖 `weight` 与任意 JSON `metadata`；`update_edge/updateEdge` 只更新已存在边的指定字段。省略 `metadata` 保留原值。Rust 传 `Some(Value::Null)`、Python 显式传 `None`、Node 显式传 `null` 可将元数据设为 JSON 空值。边元数据随 WAL、检查点和维度迁移持久化。
 
 ```rust
 let metadata = serde_json::json!({"confidence": 0.98});
@@ -723,7 +727,7 @@ const paths = db.reachable(1, {
 })
 ```
 
-`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。三个预算分别限制访问节点、结果和扫描边；详细接口在超限时保留已完成结果并设置 `truncated=true`。
+`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。预算分别限制访问节点、结果条数、扫描边和前沿大小。Rust 的 `Error` 策略在下一项结果将超限时返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，其中 `dimension="results"` 标识结果条数超限。`Partial` 策略保留已完成结果，并在详细结果上设置 `truncated=true`。Python 和 Node 的 `reachable` 使用完整结果策略，详细接口和子图接口使用部分结果策略。
 
 Rust 的 `shortest_path_detailed(source, target, max_depth, label)` 沿默认图出边查找一条最短路径，结果带有逐跳边标签、权重与元数据。存在的源节点到自身返回零跳路径。
 
@@ -733,7 +737,7 @@ Rust 与 Python 使用 `max_frontier_size`，Node.js 使用 `maxFrontierSize`。
 
 - Rust：`reachable_detailed()`、`query_subgraph()`
 - Python：`reachable_detailed()`、`query_subgraph()`
-- Node.js：`reachableDetailed()`、`querySubgraph()`
+- Node.js：`reachableDetailed()`、`querySubgraph()`。`reachableDetailed()` 返回 `peakFrontierSize` 和 `depthReached`。路径步骤的 `from`、`to` 表示遍历方向，`edgeSource`、`edgeTarget` 表示存储的边方向。
 
 Python 的上述三个入口及 `neighbors` 在请求借用内提取 ID、深度／预算、方向和标签序列。已覆盖类型拒绝提供 `target.field`，方向枚举拒绝保留 `ValueError`。Node 对 ID、深度／预算及方向补齐规范字段诊断，配置 getter 原异常直接传播。具体字段与可选参数规则见[公共错误契约](error-contracts.md)。
 
@@ -792,7 +796,7 @@ const hits = db.searchGraphFirst(
 
 TriviumDB 核心杀手锏：引入稀疏文本表示（BM25/AC自动机）与稠密向量（Dense Vector）构成双路融合召回锚定，再在第二阶段进行图谱激活扩散。这极大弥补了纯向量检索容易导致的专有名词幻觉（Hallucination）。
 
-固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
+AC 统计所有登记关键词在查询中的出现次数，包括重叠出现的词。例如，查询 `New York` 同时召回登记 `York` 和 `New York` 的节点。固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
 
 **Python：**
 ```python
@@ -1771,7 +1775,7 @@ db.index_text(id=42, text="Rust 在嵌入式领域取得突破")
 ### index_keyword — 建立精确关键词索引
 建立基于 AC 自动机 (Aho-Corasick) 的精确词汇匹配索引，极速锁定特征锚点。
 
-同一关键词可以关联多个节点。同节点的重复注册按小写规范化后去重，不重复加分；空关键词或不存在的节点会返回错误。删除节点时同步清理其正文、关键词和统计，包括事务删除及 WAL 删除回放。
+同一关键词可以关联多个节点。登记和查询都逐字符执行 Unicode 大小写折叠。例如，登记 `ΟΣ` 后可在 `ΟΣΑ` 中命中。每个节点对折叠后的同一词条只登记一次。空关键词和不存在的节点会返回错误。删除节点时同步清理其正文、关键词和统计，包括事务删除及 WAL 删除回放。
 
 **Python：**
 ```python

@@ -261,7 +261,7 @@ impl PyTriviumDB {
             max_results,
             max_edges,
             max_frontier_size,
-            exhaustion_policy: crate::graph::budget::BudgetExhaustionPolicy::Partial,
+            exhaustion_policy: crate::graph::budget::BudgetExhaustionPolicy::Error,
         };
         dispatch!(this, db => db.reachable(id, &config))
             .map(|results| {

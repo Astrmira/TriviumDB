@@ -33,6 +33,16 @@ pub struct NodeRecord {
     pub edges: String,
 }
 
+// 节点记录的边数组和边对象属于协议包装，元数据按独立 JSON 事实解码。
+#[derive(Deserialize)]
+struct TransferEdge<'a> {
+    target_id: u64,
+    label: String,
+    weight: f32,
+    #[serde(borrow)]
+    metadata: Option<&'a serde_json::value::RawValue>,
+}
+
 fn invalid(message: &str) -> TriviumError {
     TriviumError::CorruptedFile(format!(
         "逻辑事实交付无效 (Invalid logical fact transfer): {message}"
@@ -64,7 +74,7 @@ pub fn export_current<T: VectorType + Serialize + DeserializeOwned>(
     memory: usize,
     directory: &Path,
 ) -> Result<FactFingerprint> {
-    let mut db = Database::<T>::open_with_config(
+    let mut db = Database::<T>::open_existing_with_config(
         path,
         Config {
             dim: dimension,
@@ -228,7 +238,7 @@ pub fn restore<T: VectorType + Serialize + DeserializeOwned>(
                 .deserialize(&raw)
                 .map_err(TriviumError::Serialization)?;
             if edges_only {
-                let edges: Vec<crate::Edge> =
+                let edges: Vec<TransferEdge<'_>> =
                     serde_json::from_str(&node.edges).map_err(|e| invalid(&e.to_string()))?;
                 for edge in edges {
                     db.upsert_edge(
@@ -236,7 +246,11 @@ pub fn restore<T: VectorType + Serialize + DeserializeOwned>(
                         edge.target_id,
                         &edge.label,
                         edge.weight,
-                        edge.metadata,
+                        edge.metadata
+                            .map(|raw| serde_json::from_str(raw.get()))
+                            .transpose()
+                            .map_err(|e| invalid(&e.to_string()))?
+                            .unwrap_or_default(),
                     )?;
                 }
             } else {

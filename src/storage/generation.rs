@@ -17,13 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const CURRENT_VERSION: u16 = 1;
 static CURRENT_NONCE: AtomicU64 = AtomicU64::new(1);
+// 使用已有的管理保留前缀，避免与已发布的合法代际名冲突。
+const MANAGEMENT_LOCK: &str = ".tdb-reclaim-management.lock";
 
 fn lease_error(id: &str, error: std::io::Error) -> TriviumError {
-    if error.kind() == std::io::ErrorKind::WouldBlock
-        || error
-            .raw_os_error()
-            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
-    {
+    if super::fs::lock_contended(&error) {
         TriviumError::GenerationBusy {
             generation_id: id.to_owned(),
         }
@@ -126,7 +124,7 @@ impl GenerationStore {
     }
 
     pub fn database_path(&self, generation_id: &str, database_file: &str) -> Result<PathBuf> {
-        validate_component(database_file, "database_file")?;
+        validate_new_database_name(database_file)?;
         Ok(self.generation_dir(generation_id)?.join(database_file))
     }
 
@@ -158,7 +156,7 @@ impl GenerationStore {
         self.ensure_path()?;
         std::fs::create_dir_all(&self.root)?;
         let _management = self.lock_management_exclusive()?;
-        validate_component(database_file, "database_file")?;
+        validate_new_database_name(database_file)?;
         let database_path = self
             .canonical_generation_dir(generation_id)?
             .join(database_file);
@@ -237,7 +235,7 @@ impl GenerationStore {
     where
         T: VectorType + serde::Serialize + serde::de::DeserializeOwned,
     {
-        let _management = self.lock_management_shared()?;
+        let (physical_management, _runtime_management) = self.lock_management_shared()?;
         let current = self.resolve_current()?;
         let directory = self.canonical_generation_dir(&current.generation_id)?;
         let lease_path = self.reader_lock_path(&directory)?;
@@ -250,6 +248,22 @@ impl GenerationStore {
         FileExt::try_lock_shared(&lease)
             .map_err(|error| lease_error(&current.generation_id, error))?;
         let path = directory.join(&current.database_file);
+        // 清单属于不可变代际。同一物理文件在不同 runtime 和挂载别名下共享系统锁。
+        let manifest_path = super::snapshot::manifest_path(&path.to_string_lossy());
+        let manifest_lease = std::fs::File::open(&manifest_path)
+            .map_err(|e| super::snapshot::manifest_io_error(&manifest_path, e))?;
+        FileExt::try_lock_shared(&manifest_lease)
+            .map_err(|e| lease_error(&current.generation_id, e))?;
+        // 旧根目录可能尚无管理锁；同时检查指针和文件身份，覆盖退役后同名重建。
+        if physical_management.is_none()
+            && (self.resolve_current()? != current
+                || same_file::Handle::from_file(manifest_lease.try_clone()?)?
+                    != same_file::Handle::from_path(&manifest_path)?)
+        {
+            return Err(TriviumError::GenerationBusy {
+                generation_id: current.generation_id,
+            });
+        }
         let manifest = crate::storage::snapshot::read_generation_manifest(
             &path.to_string_lossy(),
             &current.generation_id,
@@ -270,6 +284,7 @@ impl GenerationStore {
             reader,
             current,
             _lease: lease,
+            _manifest_lease: manifest_lease,
         })
     }
 
@@ -328,6 +343,9 @@ impl GenerationStore {
         let marker = self.reclaim_marker(name);
         // 只有完整校验过的原目录可以进入回收区。残留记录不能授权删除同名替代目录。
         let record = validate_reclaim_target(&directory)?;
+        let manifest =
+            std::fs::File::open(directory.join(format!("{}.manifest.json", record.database_file)))?;
+        FileExt::try_lock_exclusive(&manifest).map_err(|e| lease_error(generation_id, e))?;
         if marker.try_exists()? {
             if Self::read_reclaim_record(&marker, name)? != record {
                 return Err(TriviumError::GenerationBusy {
@@ -344,6 +362,8 @@ impl GenerationStore {
             sync_parent_directory(&marker)?;
         }
         let retired = marker.with_extension("retired");
+        // 管理排他锁覆盖余下回收过程；Windows 移动目录前先释放内部文件。
+        drop(manifest);
         super::fs::rename_new(&directory, &retired)?;
         sync_parent_directory(&retired)?;
         Self::finish_reclaim(&marker, &record)
@@ -368,6 +388,8 @@ impl GenerationStore {
             }
         }
         // 只删除初次校验过的普通文件，重试时允许其中部分文件已经移除。
+        // 使用物理目录的扩展路径，保留旧版 Windows 主文件名末尾的点和空格。
+        let directory = directory.canonicalize()?;
         let mut remaining = Vec::new();
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
@@ -424,14 +446,21 @@ impl GenerationStore {
         validate_component(&record.database_file, "database_file")?;
         if !record.files.contains(&record.database_file)
             || record.files.iter().any(|name| {
-                name.strip_prefix(&record.database_file)
-                    .is_none_or(|suffix| {
-                        !super::artifacts::CHECKPOINT_SUFFIXES.contains(&suffix)
-                            && !matches!(suffix, ".manifest.json" | ".lock" | ".wal")
-                            && !suffix
-                                .strip_prefix(".pld.")
-                                .is_some_and(|n| n.parse::<u64>().is_ok())
-                    })
+                if name == &record.database_file {
+                    return false;
+                }
+                super::artifacts::reserved_suffix(name, &record.database_file).is_none_or(
+                    |suffix| {
+                        !super::artifacts::CHECKPOINT_SUFFIXES
+                            .iter()
+                            .chain(&[".manifest.json", ".lock", ".wal"])
+                            .any(|expected| super::artifacts::names_equal(expected, suffix))
+                            && !suffix.rsplit_once('.').is_some_and(|(prefix, n)| {
+                                super::artifacts::names_equal(prefix, ".pld")
+                                    && n.parse::<u64>().is_ok()
+                            })
+                    },
+                )
             })
         {
             return Err(invalid());
@@ -439,7 +468,17 @@ impl GenerationStore {
         Ok(record)
     }
 
-    fn lock_management_shared(&self) -> Result<std::fs::File> {
+    fn lock_management_shared(&self) -> Result<(Option<std::fs::File>, std::fs::File)> {
+        // 只读打开旧版本根目录时不创建任何库内文件；清单租约仍保护已取得的读者。
+        self.ensure_path()?;
+        let physical = match std::fs::File::open(self.root.join(MANAGEMENT_LOCK)) {
+            Ok(file) => {
+                FileExt::lock_shared(&file)?;
+                Some(file)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         let runtime_root = self.runtime_directory()?;
         std::fs::create_dir_all(&runtime_root)?;
         let file = std::fs::OpenOptions::new()
@@ -448,10 +487,18 @@ impl GenerationStore {
             .write(true)
             .open(runtime_root.join("generation.lock"))?;
         file.lock_shared()?;
-        Ok(file)
+        Ok((physical, file))
     }
 
-    fn lock_management_exclusive(&self) -> Result<std::fs::File> {
+    fn lock_management_exclusive(&self) -> Result<(std::fs::File, std::fs::File)> {
+        self.ensure_path()?;
+        let physical = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(MANAGEMENT_LOCK))?;
+        FileExt::lock_exclusive(&physical)?;
         let runtime_root = self.runtime_directory()?;
         std::fs::create_dir_all(&runtime_root)?;
         let file = std::fs::OpenOptions::new()
@@ -460,7 +507,7 @@ impl GenerationStore {
             .write(true)
             .open(runtime_root.join("generation.lock"))?;
         file.lock_exclusive()?;
-        Ok(file)
+        Ok((physical, file))
     }
 
     fn canonical_generation_dir(&self, generation_id: &str) -> Result<PathBuf> {
@@ -549,35 +596,65 @@ fn validate_reclaim_target(directory: &Path) -> Result<ReclaimRecord> {
         .and_then(|n| n.to_str())
         .ok_or_else(invalid)?;
     let mut names = Vec::new();
-    let mut database_file = None;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             return Err(invalid());
         }
         let name = entry.file_name().into_string().map_err(|_| invalid())?;
-        if let Some(file) = name.strip_suffix(".manifest.json") {
-            validate_component(file, "database_file")?;
-            if database_file.replace(file.to_owned()).is_some() {
-                return Err(invalid());
-            }
-        }
         names.push(name);
     }
-    let database_file = database_file.ok_or_else(invalid)?;
+    names.sort_unstable();
+    // 主文件也可以以清单后缀结尾；只有主文件与对应清单成对出现才是候选。
+    let mut main_file = None;
+    for name in &names {
+        let Some((prefix, suffix)) =
+            name.split_at_checked(name.len().saturating_sub(".manifest.json".len()))
+        else {
+            continue;
+        };
+        if prefix.is_empty() || !super::artifacts::names_equal(suffix, ".manifest.json") {
+            continue;
+        }
+        validate_component(prefix, "database_file").map_err(|_| invalid())?;
+        let candidate = directory.join(prefix);
+        if !candidate.try_exists()? {
+            continue;
+        }
+        let physical = candidate.canonicalize()?;
+        let file = physical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(invalid)?;
+        if !names.iter().any(|name| name == file) || main_file.replace(file.to_owned()).is_some() {
+            return Err(invalid());
+        }
+    }
+    let database_file = main_file.ok_or_else(invalid)?;
+    validate_component(&database_file, "database_file")?;
     let database_path = directory.join(&database_file);
     let suffixes =
         super::snapshot::generation_suffixes(database_path.to_str().ok_or_else(invalid)?);
-    if names.iter().any(|name| {
-        name.strip_prefix(&database_file).is_none_or(|suffix| {
-            !matches!(suffix, ".manifest.json" | ".lock" | ".wal")
-                && !suffixes.iter().any(|expected| expected == suffix)
-        })
-    }) {
+    // 让文件系统解析每个已知制品名称，按实际目录项验证，兼容区分大小写的卷。
+    let mut allowed = std::collections::BTreeSet::new();
+    for suffix in suffixes
+        .iter()
+        .map(String::as_str)
+        .chain([".manifest.json", ".lock", ".wal"])
+    {
+        let path = directory.join(format!("{database_file}{suffix}"));
+        if path.try_exists()? {
+            let physical = path.canonicalize()?;
+            allowed.insert(physical.file_name().ok_or_else(invalid)?.to_owned());
+        }
+    }
+    if names
+        .iter()
+        .any(|name| !allowed.contains(std::ffi::OsStr::new(name)))
+    {
         return Err(invalid());
     }
     validate_generation_database(&database_path, generation_id)?;
-    names.sort_unstable();
     Ok(ReclaimRecord {
         generation: generation_id.to_owned(),
         database_file,
@@ -589,6 +666,7 @@ pub struct GenerationReader<T: VectorType> {
     reader: DatabaseReader<T>,
     current: CurrentGeneration,
     _lease: std::fs::File,
+    _manifest_lease: std::fs::File,
 }
 
 impl<T: VectorType> GenerationReader<T> {
@@ -628,8 +706,22 @@ fn validate_component(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_new_database_name(value: &str) -> Result<()> {
+    validate_component(value, "database_file")?;
+    #[cfg(windows)]
+    if value.ends_with(['.', ' ']) {
+        return Err(TriviumError::InvalidInput(
+            "数据库文件名不得以点或空格结尾 (Database filenames cannot end in a dot or space)"
+                .into(),
+        )
+        .at_field("database_file"));
+    }
+    Ok(())
+}
+
 fn validate_generation_name(value: &str) -> Result<()> {
     validate_component(value, "generation_id")?;
+    super::snapshot::validate_generation_id(value).map_err(|err| err.at_field("generation_id"))?;
     #[cfg(windows)]
     if value.ends_with(['.', ' ']) {
         return Err(TriviumError::InvalidInput(

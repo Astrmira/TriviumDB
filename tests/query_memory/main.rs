@@ -11,6 +11,7 @@ mod support;
 thread_local! { static METER: Cell<(usize, usize, usize)> = const { Cell::new((0,0,0)) }; }
 static EPOCH: AtomicUsize = AtomicUsize::new(1);
 struct Metered;
+
 #[global_allocator]
 static ALLOCATOR: Metered = Metered;
 
@@ -93,6 +94,33 @@ fn measured<T>(action: impl FnOnce() -> T) -> (T, usize) {
     let result = action();
     let peak = METER.with(|meter| meter.get().2);
     (result, peak)
+}
+
+#[test]
+fn 节点相似度的小结果预算与节点数解耦() {
+    use triviumdb::graph::analytics::{NodeSimilarityPair, build_workspace, node_similarity};
+    use triviumdb::storage::memtable::MemTable;
+    let mut mt = MemTable::<f32>::new(1);
+    let ids = (1..=128).collect::<std::collections::BTreeSet<_>>();
+    for &id in &ids {
+        mt.insert_with_id(id, &[1.], Default::default()).unwrap();
+    }
+    let graph = build_workspace(&mt, &ids, None, 0, usize::MAX).unwrap();
+    let bytes = size_of::<NodeSimilarityPair>();
+    let (pairs, peak) = measured(|| node_similarity(&graph, 1, 0., 128 * 127 / 2, bytes).unwrap());
+    assert_eq!(
+        pairs.pairs(),
+        &[NodeSimilarityPair {
+            left: 1,
+            right: 2,
+            similarity: 0.
+        }]
+    );
+    assert!(
+        peak < ids.len() * size_of::<u64>(),
+        "工作区不应复制整份节点编号，峰值 {peak}"
+    );
+    assert!(node_similarity(&graph, 1, 0., usize::MAX, bytes - 1).is_err());
 }
 
 #[test]
@@ -343,4 +371,178 @@ fn 半精度精确评分对任意维度使用固定工作区() {
         b[dim - 1] = f16::ZERO;
         assert_eq!(f16::similarity(&a, &b), 0.);
     }
+}
+
+#[test]
+fn 位图组合的峰值按唯一候选而非重复倒排项增长() {
+    use triviumdb::query::planner::plan_filter;
+    use triviumdb::{Filter, storage::memtable::MemTable};
+    let mut mt = MemTable::<f32>::new(1);
+    mt.set_auto_build_quiver(false);
+    const N: u64 = 1024;
+    for id in 1..=N {
+        mt.insert_with_id(id, &[1.], serde_json::json!({"flag":id % 2 == 0}))
+            .unwrap();
+    }
+    mt.register_bitmap_property_index("flag");
+    let repeated = vec![serde_json::json!(true); 64];
+    for (filter, parity) in [
+        (Filter::In("flag".into(), repeated.clone()), 0),
+        (Filter::Nin("flag".into(), repeated), 1),
+        (
+            Filter::Or(vec![Filter::Eq("flag".into(), true.into()); 64]),
+            0,
+        ),
+    ] {
+        let (plan, peak) = measured(|| plan_filter(&filter, &mt));
+        assert_eq!(
+            plan.candidates,
+            (1..=N).filter(|id| id % 2 == parity).collect::<Vec<_>>()
+        );
+        assert!(
+            peak < (N as usize) * size_of::<u64>() * 4,
+            "位图规划峰值 {peak}"
+        );
+    }
+    let values = vec!["true"; 64].join(",");
+    let query = triviumdb::query::tql_parser::parse_tql(&format!(
+        "FIND {{flag:{{$in:[{values}]}}}} RETURN _.id AS id LIMIT 1"
+    ))
+    .unwrap();
+    let (rows, peak) =
+        measured(|| triviumdb::query::tql_executor::execute_tql_values(&query, &mt).unwrap());
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(
+        rows[0]["id"],
+        triviumdb::query::tql_executor::TqlValue::Int(2)
+    ));
+    assert!(
+        peak < N as usize * size_of::<u64>() * 4,
+        "位图分页峰值 {peak}"
+    );
+}
+
+#[test]
+fn 分层图的全路径聚合按遍历深度持有工作区() {
+    use triviumdb::query::{
+        tql_executor::{TqlValue, execute_tql_values},
+        tql_parser::parse_tql,
+    };
+    use triviumdb::storage::memtable::MemTable;
+    let mut mt = MemTable::<f32>::new(1);
+    mt.set_auto_build_quiver(false);
+    // 十二层二选一产生 4096 条等权路径，单条路径只访问十四个节点。
+    for id in 1..=26 {
+        mt.insert_with_id(id, &[1.], serde_json::Value::Null)
+            .unwrap();
+    }
+    let mut previous = vec![1];
+    for layer in 0..=12 {
+        let next = if layer == 12 {
+            vec![26]
+        } else {
+            vec![2 * layer + 2, 2 * layer + 3]
+        };
+        for &a in &previous {
+            for &b in &next {
+                mt.link(a, b, "跳".into(), 1.).unwrap();
+            }
+        }
+        previous = next;
+    }
+    let query = parse_tql("MATCH (s {id:1}) WITH s ALL_PATHS s TO [26] DEPTH 13 PATHS 4096 AGGREGATE sum_product AS r WITH r RETURN path_count(r) AS n,path_strength(r) AS score,path(r) AS p").unwrap();
+    let (rows, peak) = measured(|| execute_tql_values(&query, &mt).unwrap());
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0]["n"], TqlValue::Int(4096)));
+    assert!(matches!(rows[0]["score"], TqlValue::Float(4096.0)));
+    assert!(
+        matches!(&rows[0]["p"], TqlValue::Path(p) if p == &[1,2,4,6,8,10,12,14,16,18,20,22,24,26])
+    );
+    assert!(peak < 4096 * size_of::<Vec<u64>>(), "流式聚合峰值 {peak}");
+}
+
+#[test]
+fn 稠密图匿名和具名匹配计数的分配与行数无关() {
+    use triviumdb::query::{
+        tql_executor::{TqlValue, execute_tql_values},
+        tql_parser::parse_tql,
+    };
+    use triviumdb::storage::memtable::MemTable;
+    // 64×64 条单跳物理边在匿名与具名两种匹配入口都只产出一个计数。
+    let mut dense = MemTable::<f32>::new(1);
+    dense.set_auto_build_quiver(false);
+    for id in 1..=64 {
+        dense
+            .insert_with_id(id, &[1.], serde_json::Value::Null)
+            .unwrap();
+    }
+    for a in 1..=64 {
+        for b in 1..=64 {
+            dense.link(a, b, "k".into(), 1.).unwrap();
+        }
+    }
+    for edge in [":k", "e:k"] {
+        let query = parse_tql(&format!("MATCH (a)-[{edge}]->(b) RETURN COUNT(*) AS n")).unwrap();
+        let (rows, peak) = measured(|| execute_tql_values(&query, &dense).unwrap());
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0]["n"], TqlValue::Int(4096)));
+        assert!(peak < 4096 * size_of::<usize>(), "计数峰值 {edge} {peak}");
+    }
+}
+
+#[test]
+fn 批量建边在复制每行标签前检查写计划预算() {
+    use triviumdb::query::{
+        tql_ast::TqlStatement,
+        tql_executor::{MutationOp, TqlLimits, execute_tql_mutation_with_limits},
+        tql_parser::parse_tql_statement,
+    };
+    use triviumdb::storage::memtable::MemTable;
+    let mut mt = MemTable::<f32>::new(1);
+    for id in 1..=24 {
+        mt.insert_with_id(id, &[1.], serde_json::json!({})).unwrap();
+    }
+    let plan = |label: &str, memory_limit| {
+        let stmt = parse_tql_statement(&format!("MATCH (a) CREATE (a)-[:{label}]->(a)")).unwrap();
+        let TqlStatement::Mutation(mutation) = stmt else {
+            panic!("需要写语句")
+        };
+        execute_tql_mutation_with_limits(
+            &mutation,
+            &mt,
+            TqlLimits {
+                memory_limit,
+                ..Default::default()
+            },
+        )
+    };
+    let long = "k".repeat(8192);
+    for (label, budget) in [("k", 128 * 1024), (&*long, 512 * 1024)] {
+        let ops = plan(label, budget).unwrap();
+        let mut ids = ops
+            .iter()
+            .map(|op| match op {
+                MutationOp::LinkEdge {
+                    src_id: src,
+                    dst_id: dst,
+                    label: actual,
+                    ..
+                } => {
+                    assert_eq!(src, dst);
+                    assert_eq!(actual, label);
+                    *src
+                }
+                _ => panic!("只应生成指向自身的边"),
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=24).collect::<Vec<_>>());
+    }
+    let error = plan(&long, 128 * 1024).unwrap_err();
+    assert!(
+        matches!(error.underlying(), TriviumError::ResourceBudgetExceeded {
+        resource: "query_memory_bytes", requested, used, limit
+    } if *requested >= long.len() && *used + *requested > *limit),
+        "{error:?}"
+    );
 }

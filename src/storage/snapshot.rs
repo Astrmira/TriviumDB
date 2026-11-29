@@ -164,8 +164,13 @@ pub(crate) fn write_manifest_with_write_info(
         files,
         complete: true,
     };
+    super::file_format::validate_snapshot_metadata(db_path, &manifest)?;
     let path = manifest_path(db_path);
-    let tmp = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         TriviumError::ImmutableArtifactInvalid {
             reason: error.to_string(),
@@ -173,12 +178,12 @@ pub(crate) fn write_manifest_with_write_info(
     })?;
     {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
     }
     write.phase = crate::error::WritePhase::Publish;
-    rename_publication_entry(&tmp, &path)?;
+    let temporary = temporary.into_temp_path();
+    rename_publication_entry(&temporary, &path)?;
     write.outcome = crate::error::WriteOutcome::Unknown;
     #[cfg(feature = "test-hooks")]
     crate::test_hooks::io_result(crate::test_hooks::IoPoint::ManifestDirectorySync)?;
@@ -216,17 +221,20 @@ pub(crate) fn validate_declared_manifest(
 
 fn read_manifest(db_path: &str) -> Result<GenerationManifest> {
     let path = manifest_path(db_path);
-    let bytes =
-        read_bounded_metadata(&path).map_err(|error| TriviumError::ImmutableArtifactInvalid {
-            reason: format!(
-                "无法读取 {} (Could not read {}): {error}",
-                path.display(),
-                path.display()
-            ),
-        })?;
+    let bytes = read_bounded_metadata(&path).map_err(|error| manifest_io_error(&path, error))?;
     serde_json::from_slice(&bytes).map_err(|error| TriviumError::ImmutableArtifactInvalid {
         reason: format!("清单 JSON 无效 (Invalid manifest JSON): {error}"),
     })
+}
+
+pub(super) fn manifest_io_error(path: &Path, error: std::io::Error) -> TriviumError {
+    TriviumError::ImmutableArtifactInvalid {
+        reason: format!(
+            "无法读取 {} (Could not read {}): {error}",
+            path.display(),
+            path.display()
+        ),
+    }
 }
 
 fn validate_manifest_files(

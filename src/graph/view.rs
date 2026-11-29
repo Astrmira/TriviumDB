@@ -10,6 +10,12 @@ use std::sync::Arc;
 pub(crate) trait GraphRead<T: VectorType>: Sync {
     fn facts(&self) -> &MemTable<T>;
     fn get_edges(&self, id: NodeId) -> Option<&[Edge]>;
+    fn edges_between(&self, source: NodeId, target: NodeId) -> &[Edge] {
+        let edges = self.get_edges(source).unwrap_or_default();
+        let start = edges.partition_point(|edge| edge.target_id < target);
+        let rest = &edges[start..];
+        &rest[..rest.partition_point(|edge| edge.target_id == target)]
+    }
     fn get_incoming_sources(&self, id: NodeId) -> &[NodeId];
     fn all_node_ids(&self) -> Vec<NodeId>;
     fn contains(&self, id: NodeId) -> bool;
@@ -26,13 +32,7 @@ pub(crate) trait GraphRead<T: VectorType>: Sync {
     fn get_in_degree(&self, id: NodeId) -> usize {
         self.get_incoming_sources(id)
             .iter()
-            .map(|source| {
-                self.get_edges(*source)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|edge| edge.target_id == id)
-                    .count()
-            })
+            .map(|source| self.edges_between(*source, id).len())
             .sum()
     }
     fn edge_graph_id(&self, _source: NodeId, _edge: &Edge) -> Option<&str> {

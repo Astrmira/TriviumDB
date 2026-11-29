@@ -3,6 +3,44 @@ use triviumdb::{GenerationStore, TriviumError};
 
 use crate::physical_files::files as artifacts;
 
+#[test]
+fn 旧根目录的只读打开也取得跨运行目录的清单租约() {
+    let parent = TestDir::new("generation_legacy_lock");
+    let root = parent.0.join("store");
+    let writer = GenerationStore::with_runtime_dir(&root, parent.0.join("writer"));
+    publish(&writer, "old", 1.);
+    writer.publish_current("old", "data.tdb").unwrap();
+    // 旧布局只有 current 和代际制品。此时尚无活跃管理者或读者。
+    let manager = root.join(".tdb-reclaim-management.lock");
+    std::fs::remove_file(&manager).unwrap();
+    let before = artifacts(&root.join("old"));
+    let store = GenerationStore::with_runtime_dir(&root, parent.0.join("reader"));
+    let reader = store.open_current::<f32>(2).unwrap();
+    assert!(!manager.exists());
+    assert_eq!(artifacts(&root.join("old")), before);
+    publish(&writer, "new", 0.);
+    writer.publish_current("new", "data.tdb").unwrap();
+    assert!(matches!(
+        writer.reclaim_generation("old"),
+        Err(TriviumError::GenerationBusy { .. })
+    ));
+    assert!(!root.join(".tdb-reclaim-old.json").exists());
+    assert_eq!(reader.get(1).unwrap().unwrap().payload["generation"], "old");
+    drop(reader);
+    writer.reclaim_generation("old").unwrap();
+    assert!(!root.join("old").exists());
+    assert_eq!(
+        writer
+            .open_current::<f32>(2)
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .unwrap()
+            .payload["generation"],
+        "new"
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn windows代际大小写别名共享当前代保护和旧代租约() {
@@ -208,6 +246,79 @@ fn 文件解除占用后可由新的代际管理器继续回收() {
             .payload["generation"],
         "current"
     );
+}
+
+#[cfg(all(windows, feature = "test-hooks"))]
+#[test]
+fn 旧版尾点空格代际在部分回收后仍可重试() {
+    use triviumdb::test_hooks::{IoPoint, fail_io_at};
+    let parent = TestDir::new("legacy_generation_names");
+    let store = GenerationStore::new(&parent.0);
+    publish(&store, "current", 1.);
+    store.publish_current("current", "data.tdb").unwrap();
+    for (generation, file) in [("dot", "data.tdb."), ("space", "data.tdb ")] {
+        assert_eq!(
+            store
+                .prepare_generation(generation, file)
+                .unwrap_err()
+                .code(),
+            "TDB_INVALID_INPUT"
+        );
+        // 用扩展路径还原旧版已发布代际的物理文件名。
+        let dir = parent.0.join(generation);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.canonicalize().unwrap().join(file);
+        let mut writer = triviumdb::Database::<f32>::open(path.to_str().unwrap(), 2).unwrap();
+        writer
+            .insert(&[0., 1.], serde_json::json!({"legacy":true}))
+            .unwrap();
+        writer.publish_generation_manifest(generation).unwrap();
+        writer.close().unwrap();
+        assert_eq!(
+            store.publish_current(generation, file).unwrap_err().code(),
+            "TDB_INVALID_INPUT"
+        );
+        let mut legacy = store.resolve_current().unwrap();
+        legacy.generation_id = generation.into();
+        legacy.database_file = file.into();
+        std::fs::write(
+            parent.0.join("current.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let reader = store.open_current::<f32>(2).unwrap();
+        assert_eq!(
+            reader.get(1).unwrap().unwrap().payload,
+            serde_json::json!({"legacy":true})
+        );
+        store.publish_current("current", "data.tdb").unwrap();
+        assert!(matches!(
+            store.reclaim_generation(generation),
+            Err(TriviumError::GenerationBusy { .. })
+        ));
+        drop(reader);
+        {
+            let _fault = fail_io_at(IoPoint::GenerationArtifactRemoved);
+            assert!(matches!(
+                store.reclaim_generation(generation),
+                Err(TriviumError::Io(_))
+            ));
+        }
+        assert!(!dir.exists());
+        let reopened = GenerationStore::new(&parent.0);
+        reopened.reclaim_generation(generation).unwrap();
+        assert_eq!(
+            reopened
+                .open_current::<f32>(2)
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .unwrap()
+                .payload["generation"],
+            "current"
+        );
+        reopened.prepare_generation(generation, "new.tdb").unwrap();
+    }
 }
 
 #[cfg(feature = "test-hooks")]

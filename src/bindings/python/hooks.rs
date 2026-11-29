@@ -177,7 +177,7 @@ impl crate::hook::SearchHook for PySearchHookWrapper {
             "on_pre_search",
             ctx,
             |py| Ok(PyList::new(py, query.iter())?.into_any().unbind()),
-            |py, value| value.extract::<Vec<f32>>(py),
+            |py, value| super::vectors::vector::<f32>(value.bind(py), "query_vector", None),
         ) {
             *query = value;
         }

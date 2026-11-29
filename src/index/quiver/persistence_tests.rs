@@ -21,7 +21,10 @@ fn current_unit_index() -> QuIVer {
 fn 当前图快照往返且拒绝截断与额外字节() {
     let root = support::TestDir::new("quiver_persistence");
     let path = root.file("index.quiver");
+    let neighbor = Path::new(&path).with_extension("quiver.tmp");
+    std::fs::write(&neighbor, b"independent artifact").unwrap();
     current_unit_index().save_to_file(Path::new(&path)).unwrap();
+    assert_eq!(std::fs::read(neighbor).unwrap(), b"independent artifact");
     let bytes = std::fs::read(path).unwrap();
     let loaded = QuIVer::load_from_bytes(&bytes).unwrap();
     assert_eq!(

@@ -3,13 +3,14 @@
 """将 VIBE HDF5 数据集转换为 QuIVer 使用的裸二进制格式。"""
 
 import argparse
-import hashlib
 import json
-import os
 import sys
 from pathlib import Path
 
 import numpy as np
+
+from ann_dataset import (PREPARATION_VERSION, atomic_output, exact_groundtruth, matrix_blocks,
+                         sha256, validate_neighbors, verified_files)
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -43,37 +44,6 @@ def parse_args():
     return parser.parse_args()
 
 
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def exact_groundtruth(train, test, top_k=10, query_batch=32, base_batch=100_000):
-    result = np.empty((len(test), top_k), dtype=np.int32)
-    for query_start in range(0, len(test), query_batch):
-        queries = test[query_start:query_start + query_batch]
-        best_scores = np.full((len(queries), top_k), -np.inf, dtype=np.float32)
-        best_ids = np.full((len(queries), top_k), -1, dtype=np.int32)
-        for base_start in range(0, len(train), base_batch):
-            base = train[base_start:base_start + base_batch]
-            scores = queries @ base.T
-            local_k = min(top_k, len(base))
-            local = np.argpartition(-scores, local_k - 1, axis=1)[:, :local_k]
-            local_scores = np.take_along_axis(scores, local, axis=1)
-            local_ids = local.astype(np.int32) + base_start
-            merged_scores = np.concatenate((best_scores, local_scores), axis=1)
-            merged_ids = np.concatenate((best_ids, local_ids), axis=1)
-            keep = np.argpartition(-merged_scores, top_k - 1, axis=1)[:, :top_k]
-            best_scores = np.take_along_axis(merged_scores, keep, axis=1)
-            best_ids = np.take_along_axis(merged_ids, keep, axis=1)
-        order = np.argsort(-best_scores, axis=1)
-        result[query_start:query_start + len(queries)] = np.take_along_axis(best_ids, order, axis=1)
-    return result
-
-
 def validate_arrays(train, test, groundtruth):
     if train.ndim != 2 or test.ndim != 2 or groundtruth.ndim != 2:
         raise ValueError("train、test 和 neighbors 必须是二维数组")
@@ -85,14 +55,12 @@ def validate_arrays(train, test, groundtruth):
         raise ValueError("Ground truth 必须是 Q×10")
     if not np.isfinite(train).all() or not np.isfinite(test).all():
         raise ValueError("向量包含 NaN 或 Inf")
-    if np.any(groundtruth < 0) or np.any(groundtruth >= len(train)):
-        raise ValueError("Ground truth 包含越界 ID")
+    validate_neighbors(groundtruth, len(train))
 
 
 def atomic_write(path, array):
-    temporary = path.with_name(path.name + ".tmp")
-    array.tofile(temporary)
-    os.replace(temporary, path)
+    with atomic_output(path) as output:
+        array.tofile(output)
 
 
 def convert_one(src, prefix, output_dir, max_train, force):
@@ -102,23 +70,43 @@ def convert_one(src, prefix, output_dir, max_train, force):
         "groundtruth": output_dir / f"{prefix}_groundtruth.i32",
     }
     manifest_path = output_dir / f"{prefix}_manifest.json"
-    if not force and all(path.exists() for path in (*paths.values(), manifest_path)):
-        print(f"  [已存在] {prefix} 的完整产物")
-        return
+    if max_train < 10:
+        raise ValueError("训练集至少需要十行 (At least ten training rows required)")
+    source_info = {"type": "vibe-hdf5", "file": src.name, "sha256": sha256(src)}
     with h5py.File(src, "r") as source:
         missing = {"train", "test", "neighbors"} - set(source.keys())
         if missing:
             raise ValueError(f"{src.name} 缺少字段: {', '.join(sorted(missing))}")
         source_train_count = source["train"].shape[0]
         train_count = min(source_train_count, max_train)
+        train_shape, test_shape = source["train"].shape, source["test"].shape
+        if (len(train_shape) != 2 or len(test_shape) != 2 or train_shape[1] != test_shape[1]
+                or min(train_shape[1], test_shape[0]) < 1 or train_count < 10):
+            raise ValueError("训练与查询形状无效 (Invalid training or query shape)")
+        dim, n_test = test_shape[1], test_shape[0]
+        identity = {"preparation_version": PREPARATION_VERSION, "prefix": prefix, "source": source_info, "max_train": max_train, "dim": dim,
+                    "n_train": train_count, "n_test": n_test, "groundtruth_k": 10, "metric": "cosine"}
+        sizes = {"train": train_count * dim * 4, "test": n_test * dim * 4, "groundtruth": n_test * 10 * 4}
+        if not force and manifest_path.is_file():
+            try:
+                cache = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeError):
+                cache = None
+            if (isinstance(cache, dict) and all(cache.get(k) == v for k, v in identity.items())
+                    and verified_files(cache, paths, sizes)):
+                print(f"  [已校验] {prefix} (Verified artifacts)")
+                return
         train = source["train"][:train_count].astype("<f4")
         test = source["test"][:].astype("<f4")
-        neighbors = source["neighbors"][:, :10].astype("<i4")
-    if source_train_count > train_count or np.any(neighbors >= train_count):
+        neighbors = source["neighbors"][:, :10]
+    validate_neighbors(neighbors, source_train_count)
+    if neighbors.shape != (n_test, 10):
+        raise ValueError("参考答案矩阵尺寸不一致 (Inconsistent ground truth shape)")
+    if source_train_count > train_count:
         print(f"  原始 Ground truth 不适用于前 {train_count} 条训练向量，正在重新计算")
-        train_norm = train / np.maximum(np.linalg.norm(train, axis=1, keepdims=True), 1e-12)
-        test_norm = test / np.maximum(np.linalg.norm(test, axis=1, keepdims=True), 1e-12)
-        neighbors = exact_groundtruth(train_norm, test_norm)
+        neighbors = exact_groundtruth(train, test)
+    else:
+        neighbors = neighbors.astype("<i4", copy=False)
     validate_arrays(train, test, neighbors)
     output_dir.mkdir(parents=True, exist_ok=True)
     atomic_write(paths["train"], train)
@@ -127,21 +115,16 @@ def convert_one(src, prefix, output_dir, max_train, force):
     manifest = {
         "schema_version": 1,
         "name": prefix.replace("_", "-"),
-        "prefix": prefix,
-        "source": {"type": "vibe-hdf5", "file": src.name},
-        "metric": "cosine",
-        "normalized": bool(np.allclose(np.linalg.norm(train[:min(len(train), 1000)], axis=1), 1.0, atol=1e-3)),
-        "dim": train.shape[1],
-        "n_train": len(train),
-        "n_test": len(test),
-        "groundtruth_k": 10,
+        **identity,
+        "normalized": all(np.allclose(np.linalg.norm(block.astype(np.float64), axis=1), 1.0,
+                                      rtol=0., atol=1e-3)
+                          for matrix in (train, test) for block in matrix_blocks(matrix)),
         "dtype": {"train": "float32", "test": "float32", "groundtruth": "int32"},
         "byte_order": "little",
         "files": {key: {"name": path.name, "sha256": sha256(path)} for key, path in paths.items()},
     }
-    temporary_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
-    temporary_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary_manifest, manifest_path)
+    with atomic_output(manifest_path) as output:
+        output.write((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
     print(f"  [完成] {prefix}: train={train.shape}, test={test.shape}, GT={neighbors.shape}")
 
 

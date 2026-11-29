@@ -16,6 +16,212 @@ fn number(value: &TqlValue<f32>) -> u64 {
 }
 
 #[test]
+fn 投影重绑定后的对象字段独立于顶层索引() {
+    let root = TestDir::new("projected_index");
+    let path = root.file("data.tdb");
+    let config = Config {
+        dim: 1,
+        auto_build_quiver: false,
+        ..Default::default()
+    };
+    let mut db = Database::<f32>::open_with_config(&path, config).unwrap();
+    for id in 1..=500 {
+        db.insert_with_id(
+            id,
+            &[1.],
+            json!({"g":true, "x":id, "s":if id == 1 {"yes"} else {"no"},
+            "obj":{"x":u8::from(id == 248), "s":if id == 248 {"yes"} else {"no"}, "origin":id}}),
+        )
+        .unwrap();
+    }
+    let verify = |db: &Database<f32>| {
+        for q in [
+            "MATCH (n) WITH n.obj AS n WHERE n.x == 1 RETURN n.origin AS id",
+            "FIND {g:true} AS n WITH n.obj AS n WHERE n.s == 'yes' RETURN n.origin AS id",
+            "MATCH (n) WITH n.obj AS o WITH o AS n WHERE n.x == 1 RETURN n.origin AS id",
+        ] {
+            let rows = db.tql(q).unwrap();
+            assert_eq!(
+                rows.iter().map(|r| number(&r["id"])).collect::<Vec<_>>(),
+                [248],
+                "{q}"
+            );
+        }
+    };
+    verify(&db);
+    db.create_index("x").unwrap();
+    db.create_index("s").unwrap();
+    verify(&db);
+    db.close().unwrap();
+    verify(
+        &Database::<f32>::open_with_config(
+            &path,
+            Config {
+                access_mode: triviumdb::database::AccessMode::ReadOnly,
+                ..config
+            },
+        )
+        .unwrap(),
+    );
+}
+
+#[test]
+fn 扩展保留来源行并跳过空起点() {
+    let root = TestDir::new("expand_source");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 1).unwrap();
+    for id in 1..=5 {
+        db.insert_with_id(id, &[1.], json!({})).unwrap();
+    }
+    for (src, dst, label) in [(3, 1, "v"), (4, 1, "v"), (5, 2, "v"), (2, 1, "w")] {
+        db.link(src, dst, label, 1.).unwrap();
+    }
+    for entry in ["MATCH", "OPTIONAL MATCH"] {
+        for edge in [":v", "e:v"] {
+            let query = format!(
+                "{entry} (origin)-[{edge}]->(s) WITH s AS seed, origin.id AS ctx EXPAND seed [:w*1..1] AS r WITH r,ctx,seed RETURN ctx, seed.id AS seed,r.id AS r ORDER BY ctx"
+            );
+            let rows = db.tql(&query).unwrap();
+            assert_eq!(
+                rows.iter()
+                    .map(|r| ["ctx", "seed", "r"].map(|k| number(&r[k])))
+                    .collect::<Vec<_>>(),
+                [[5, 2, 1]],
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn 图排名在完整匹配集超限前拒绝第十万零一个不同锚点() {
+    use triviumdb::error::QueryErrorStage;
+    let mut mt = MemTable::<f32>::new(1);
+    mt.set_auto_build_quiver(false);
+    for id in 1..=100_002 {
+        mt.insert_with_id(id, &[1.], serde_json::Value::Null)
+            .unwrap();
+    }
+    let q = parse_tql("MATCH (n) RANK n BY VECTOR [1] TOP 1 RETURN n.id").unwrap();
+    // 第 100002 行才会超出行预算；应先命中第 100001 个锚点的排名预算。
+    let error = execute_tql_with_limits(
+        &q,
+        &mt,
+        TqlLimits {
+            max_query_rows: Some(100_001),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error.underlying(), TriviumError::QueryExecution(_)),
+        "{error:?}"
+    );
+    assert_eq!(error.info().stage, Some(QueryErrorStage::Plan));
+}
+
+#[test]
+fn 结构投影和图精排只读取实际返回的正文() {
+    let root = TestDir::new("rank_payloads");
+    let path = root.file("data.tdb");
+    let config = Config {
+        dim: 2,
+        payload_cache_bytes: 0,
+        auto_build_quiver: false,
+        ..Default::default()
+    };
+    let mut db = Database::<f32>::open_with_config(&path, config).unwrap();
+    for id in 1..=4 {
+        db.insert_with_id(id, &[1., 0.], json!({"value":id*10}))
+            .unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::<f32>::open_with_config(&path, config).unwrap();
+    for (q, expected, reads) in [
+        ("MATCH (n) RETURN n.id AS v ORDER BY v", vec![1, 2, 3, 4], 0),
+        (
+            "MATCH (n) RANK n BY VECTOR [1,0] TOP 1 RETURN n.id AS v",
+            vec![1],
+            0,
+        ),
+        (
+            "MATCH (n) RANK n BY VECTOR [1,0] TOP 1 RETURN n.value AS v",
+            vec![10],
+            1,
+        ),
+    ] {
+        let before = db.payload_memory_stats();
+        let rows = db.tql(q).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| number(&r["v"])).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            db.payload_memory_stats().payload_lookups - before.payload_lookups,
+            reads,
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn 字段拼写在修改过滤和返回中保持一致() {
+    let root = TestDir::new("rank_field_case");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(
+        1,
+        &[1., 0.],
+        json!({"Rank":7,"rank":3,"RANK":9,"Matches":5,"matches":1}),
+    )
+    .unwrap();
+    assert_eq!(
+        db.tql_mut("MATCH (n {id:1}) SET n.Rank == 33")
+            .unwrap()
+            .affected,
+        1
+    );
+    assert_eq!(
+        db.get_payload(1).unwrap().unwrap(),
+        json!({"Rank":33,"rank":3,"RANK":9,"Matches":5,"matches":1})
+    );
+    let rows = db
+        .tql("FIND {RANK:9} WHERE _.Rank == 33 RETURN _.Rank AS a, _.rank AS b, _.RANK AS c")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(["a", "b", "c"].map(|k| number(&rows[0][k])), [33, 3, 9]);
+    let rows = db
+        .tql("MATCH (n) WHERE (n) mAtChEs {Matches:5} RETURN n.Matches AS x, n.matches AS y")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(["x", "y"].map(|k| number(&rows[0][k])), [5, 1]);
+}
+
+#[test]
+fn 计算出的节点别名保留所选绑定的排序指标() {
+    let root = TestDir::new("computed_metric");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    for (id, v) in [
+        (1, [1., 0.]),
+        (2, [0., 1.]),
+        (3, [0.6, 0.8]),
+        (4, [-1., 0.]),
+    ] {
+        db.insert_with_id(id, &v, json!({})).unwrap();
+    }
+    for suffix in [
+        "RETURN _.id AS i, COALESCE(null,_,_) AS v ORDER BY similarity(v) ASC",
+        "WITH COALESCE(null,_,_) AS v RETURN v.id AS i ORDER BY similarity(v) ASC",
+    ] {
+        let rows = db
+            .tql(&format!("SEARCH VECTOR [1,0] TOP 4 {suffix} LIMIT 2"))
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| number(&r["i"])).collect::<Vec<_>>(),
+            [4, 2]
+        );
+    }
+}
+
+#[test]
 fn 去重代表行与分页独立于索引访问顺序() {
     let root = TestDir::new("distinct-representative");
     let path = root.file("data.tdb");
@@ -310,6 +516,44 @@ fn 路径栈工作区在展开前受实例预算限制() {
     assert_eq!(rows[0]["b"].id, 55);
 }
 
+#[test]
+fn 管线边别名的自定义字段逐列按实际内容准入() {
+    use triviumdb::query::tql_executor::execute_tql_values_with_limits;
+    let mut mt = chain(1, false);
+    let data = "x".repeat(64 * 1024);
+    mt.upsert_edge(1, 2, "next".into(), 1., json!({"wide":data,"small":3}))
+        .unwrap();
+    let limits = || TqlLimits {
+        memory_limit: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    let query = |key: &str| {
+        parse_tql(&format!("MATCH (a)-[e]->(b) WITH e AS x RETURN x.{key} AS a1,x.{key} AS a2,x.{key} AS a3,x.{key} AS a4,x.{key} AS a5,x.{key} AS a6,x.{key} AS a7,x.{key} AS a8")).unwrap()
+    };
+    let small = execute_tql_values_with_limits(&query("small"), &mt, limits()).unwrap();
+    assert_eq!(small.len(), 1);
+    assert_eq!(small[0].len(), 8);
+    assert!(small[0].values().all(|v| number(v) == 3));
+    let wide = query("wide");
+    assert!(matches!(
+        execute_tql_values_with_limits(&wide, &mt, limits())
+            .unwrap_err()
+            .underlying(),
+        TriviumError::ResourceBudgetExceeded {
+            resource: "query_memory_bytes",
+            ..
+        }
+    ));
+    let rows = execute_tql_values_with_limits(&wide, &mt, Default::default()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 8);
+    assert!(
+        rows[0]
+            .values()
+            .all(|v| matches!(v, TqlValue::String(s) if s == &data))
+    );
+}
+
 fn chain(length: u64, branches: bool) -> MemTable<f32> {
     let mut mt = MemTable::new(1);
     mt.set_auto_build_quiver(false);
@@ -328,6 +572,35 @@ fn chain(length: u64, branches: bool) -> MemTable<f32> {
 }
 
 #[test]
+fn 图精排按完整具名边身份选择代表行() {
+    let root = TestDir::new("ranked_edge_identity");
+    let path = root.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 1).unwrap();
+    for id in 1..=20 {
+        db.insert_with_id(id, &[1.], json!({"selected": id == 2}))
+            .unwrap();
+    }
+    for (source, target, label) in [(2, 1, "a"), (1, 2, "z"), (1, 2, "a")] {
+        db.link(source, target, label, 1.).unwrap();
+    }
+    for phase in 0..3 {
+        if phase == 1 {
+            db.create_index("selected").unwrap();
+        }
+        if phase == 2 {
+            db.close().unwrap();
+            db = Database::open_read_only(&path, 1).unwrap();
+        }
+        for suffix in ["", " LIMIT 1"] {
+            let rows = db.tql(&format!("MATCH (a)-[e]-(b {{selected:true}}) WHERE a.id == 1 RANK a BY VECTOR [1] TOP 1 RETURN e.source AS s,e.target AS t,e.label AS l{suffix}")).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((number(&rows[0]["s"]), number(&rows[0]["t"])), (1, 2));
+            assert!(matches!(&rows[0]["l"], TqlValue::String(label) if label == "a"));
+        }
+    }
+}
+
+#[test]
 fn 轻量计数在重开后保持行重数且不读取正文() {
     let root = TestDir::new("cold_count");
     let path = root.file("data.tdb");
@@ -340,11 +613,12 @@ fn 轻量计数在重开后保持行重数且不读取正文() {
     };
     let mut db = Database::<f32>::open_with_config(&path, config).unwrap();
     for id in 1..=8 {
-        db.insert_with_id(id, &[1.], json!("x".repeat(32768)))
+        db.insert_with_id(id, &[1.], json!({"key":id % 2, "body":"x".repeat(32768)}))
             .unwrap();
     }
     db.link(1, 2, "red", 1.).unwrap();
     db.link(1, 2, "blue", 1.).unwrap();
+    db.create_index("key").unwrap();
     db.close().unwrap();
     let db = Database::<f32>::open_with_config(
         &path,
@@ -358,15 +632,34 @@ fn 轻量计数在重开后保持行重数且不读取正文() {
     for (query, expected) in [
         ("MATCH (n) RETURN COUNT(*) AS total", 8),
         (
+            "MATCH (a)-[e]->(b) WHERE a.id == 1 AND b.id == 2 RETURN COUNT(*) AS total",
+            2,
+        ),
+        (
+            "MATCH (a)-[e]->(b) WHERE a.id == 2 OR NOT (b.id == 2) RETURN COUNT(*) AS total",
+            0,
+        ),
+        (
             "MATCH (a)-[e]->(b) RETURN COUNT(*) AS total ORDER BY total",
             2,
         ),
         ("OPTIONAL MATCH (a)-[e]->(b) RETURN COUNT(*) AS total", 9),
+        ("FIND {key: 0} RETURN COUNT(*) AS total", 4),
+        ("FIND {key: 0} RETURN COUNT(_.id) AS total", 4),
     ] {
         let rows = db.tql(query).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(number(&rows[0]["total"]), expected);
     }
+    let rows = db
+        .tql("FIND {key: 0} RETURN _.id AS id ORDER BY id DESC LIMIT 2 OFFSET 1")
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| number(&row["id"]))
+            .collect::<Vec<_>>(),
+        [6, 4]
+    );
     let after = db.payload_memory_stats();
     assert_eq!(
         (after.payload_lookups, after.payload_parsed_bytes),
@@ -387,6 +680,33 @@ fn 兼容节点接口区分同函数的多个聚合列() {
     for (key, value) in [("Count(*)", 1), ("Count(n.missing)", 0)] {
         assert_eq!(rows[0][key].payload[key], value);
     }
+}
+
+#[test]
+fn 节点兼容投影同时保留实体别名和表达式所有来源() {
+    let root = TestDir::new("node_alias_sources");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 1).unwrap();
+    db.tql_mut("CREATE (RANK {v: 10})-[:rel]->(MATCHES {v: 20})")
+        .unwrap();
+    let query = "MATCH (RANK)-[MATCHES:rel]->(b) RETURN RANK AS person, COUNT(*) AS RANK";
+    let rows = db.tql_nodes(query).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 2);
+    assert_eq!(rows[0]["person"].payload["v"], 10);
+    assert_eq!(rows[0]["RANK"].payload, json!({"RANK": 1}));
+    for expression in ["a.v+b.v", "b.v+a.v", "COALESCE(a.v,b.v)"] {
+        let rows = db
+            .tql_nodes(&format!(
+                "MATCH (a)-[:rel]->(b) RETURN {expression} AS result"
+            ))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0]["a"].id, rows[0]["b"].id), (1, 2));
+    }
+    let rows = db
+        .tql_nodes("MATCH (a)-[:rel]->(b) RETURN a AS b, b AS a")
+        .unwrap();
+    assert_eq!((rows[0]["a"].id, rows[0]["b"].id), (2, 1));
 }
 
 #[test]

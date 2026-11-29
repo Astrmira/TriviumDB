@@ -547,97 +547,20 @@ fn constant_filter(filter: &Filter) -> Option<bool> {
     }
 }
 
+#[path = "bitmap_candidates.rs"]
+pub(crate) mod bitmap;
+
 fn bitmap_filter_candidates<T: VectorType>(
     filter: &Filter,
     mt: &MemTable<T>,
 ) -> Option<(Vec<String>, Vec<NodeId>)> {
-    fn evaluate<T: VectorType>(
-        filter: &Filter,
-        mt: &MemTable<T>,
-        universe: &mut Option<Vec<NodeId>>,
-    ) -> Option<(HashSet<String>, Vec<NodeId>)> {
-        match filter {
-            Filter::Eq(field, value) => Some((
-                HashSet::from([field.clone()]),
-                mt.find_by_bitmap_property_index(field, value)?,
-            )),
-            Filter::In(field, values) if !values.is_empty() => {
-                let mut union = Vec::new();
-                for value in values {
-                    union.extend(mt.find_by_bitmap_property_index(field, value)?);
-                }
-                union.sort_unstable();
-                union.dedup();
-                Some((HashSet::from([field.clone()]), union))
-            }
-            Filter::Ne(field, value) => {
-                let excluded = mt.find_by_bitmap_property_index(field, value)?;
-                let universe = universe.get_or_insert_with(|| mt.all_node_ids());
-                Some((
-                    HashSet::from([field.clone()]),
-                    difference_sorted(universe, &excluded),
-                ))
-            }
-            Filter::Nin(field, values) if !values.is_empty() => {
-                let mut excluded = Vec::new();
-                for value in values {
-                    excluded.extend(mt.find_by_bitmap_property_index(field, value)?);
-                }
-                excluded.sort_unstable();
-                excluded.dedup();
-                let universe = universe.get_or_insert_with(|| mt.all_node_ids());
-                Some((
-                    HashSet::from([field.clone()]),
-                    difference_sorted(universe, &excluded),
-                ))
-            }
-            Filter::And(filters) => {
-                let mut evaluated = filters.iter().map(|filter| evaluate(filter, mt, universe));
-                let (mut fields, mut result) = evaluated.next()??;
-                for candidate in evaluated {
-                    let (candidate_fields, candidate) = candidate?;
-                    fields.extend(candidate_fields);
-                    result =
-                        intersect_sorted([result.as_slice(), candidate.as_slice()].into_iter());
-                }
-                Some((fields, result))
-            }
-            Filter::Or(filters) => {
-                let mut fields = HashSet::new();
-                let mut union = Vec::new();
-                for filter in filters {
-                    let (candidate_fields, candidate) = evaluate(filter, mt, universe)?;
-                    fields.extend(candidate_fields);
-                    union.extend(candidate);
-                }
-                union.sort_unstable();
-                union.dedup();
-                Some((fields, union))
-            }
-            _ => None,
-        }
-    }
-
-    // 只有存在可用 bitmap 的补集运算才需要全集；普通探测不得物化全库。
-    let (fields, candidates) = evaluate(filter, mt, &mut None)?;
-    let mut fields = fields.into_iter().collect::<Vec<_>>();
-    fields.sort();
-    Some((fields, candidates))
-}
-
-fn difference_sorted(left: &[NodeId], right: &[NodeId]) -> Vec<NodeId> {
-    let mut output = Vec::with_capacity(left.len());
-    let (mut left_index, mut right_index) = (0usize, 0usize);
-    while left_index < left.len() {
-        while right_index < right.len() && right[right_index] < left[left_index] {
-            right_index += 1;
-        }
-        if right_index == right.len() || right[right_index] != left[left_index] {
-            output.push(left[left_index]);
-        }
-        left_index += 1;
-    }
-    output
+    let mut fields = std::collections::BTreeSet::new();
+    let expression = bitmap::Expression::compile(filter, mt, &mut |field| {
+        fields.insert(field.to_owned());
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .expect("独立规划使用无误差的字段收集器")?;
+    Some((fields.into_iter().collect(), expression.ids(mt).collect()))
 }
 
 fn filter_equalities(filter: &Filter) -> Vec<(String, serde_json::Value)> {
