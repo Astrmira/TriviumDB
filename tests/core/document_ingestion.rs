@@ -1491,3 +1491,41 @@ fn 缺失来源身份时指向对应输入字段() {
         );
     }
 }
+
+#[test]
+fn 共享文档请求按业务载荷深度准入并完整持久化() {
+    let root = TestDir::new("document_depth");
+    let path = root.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    for depth in [125usize, 126, 127, 150] {
+        let payload = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let command = format!(
+            r#"{{"operation":"put","document":{{"source_id":"d{depth}","source_revision":"1","parser_id":"plain","content":"hello","blocks":[],"root":{{"id":"{depth}","vector":[1,2],"payload":{payload}}}}}}}"#
+        );
+        let result = triviumdb::sdk::documents::request(&mut db, &command);
+        if depth <= 126 {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), "TDB_INVALID_INPUT");
+            assert_eq!(
+                error.info().write.unwrap().outcome,
+                triviumdb::error::WriteOutcome::NotCommitted
+            );
+        }
+    }
+    db.close().unwrap();
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    assert_eq!(db.all_node_ids().unwrap(), [125, 126]);
+    for depth in [125, 126] {
+        let record = db.get_payload(depth).unwrap().unwrap();
+        let mut value = &record["data"];
+        for _ in 0..depth {
+            let children = value.as_array().unwrap();
+            assert_eq!(children.len(), 1);
+            value = &children[0];
+        }
+        assert_eq!(value, &json!(1));
+    }
+    db.close().unwrap();
+}

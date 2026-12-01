@@ -557,10 +557,46 @@ impl<V> ArtNode<V> {
     }
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct ArtMap<V> {
     root: Option<Box<ArtNode<V>>>,
     len: usize,
+}
+
+impl<V: Clone> Clone for ArtMap<V> {
+    fn clone(&self) -> Self {
+        let mut copy = Self::default();
+        for (key, value) in iter_entries(self.root.as_deref(), false, None) {
+            copy.insert(key.to_vec(), value.clone());
+        }
+        copy
+    }
+}
+
+impl<V: std::fmt::Debug> std::fmt::Debug for ArtMap<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(iter_entries(self.root.as_deref(), false, None))
+            .finish()
+    }
+}
+
+impl<V> Drop for ArtMap<V> {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        let mut next = self.root.take();
+        while let Some(mut node) = next {
+            if let Some(branch) = node.branch.take() {
+                pending.extend(
+                    branch
+                        .children
+                        .into_entries()
+                        .into_iter()
+                        .map(|(_, child)| child),
+                );
+            }
+            next = pending.pop();
+        }
+    }
 }
 
 impl<V> Default for ArtMap<V> {
@@ -601,16 +637,15 @@ impl<V> ArtMap<V> {
         get_node(self.root.as_deref()?, key, 0)
     }
 
-    pub(crate) fn prefix_entries(&self, prefix: &[u8]) -> Vec<(&[u8], &V)> {
-        let mut output = Vec::new();
-        if let Some(node) = self
+    pub(crate) fn iter_prefix<'a>(
+        &'a self,
+        prefix: &[u8],
+    ) -> impl Iterator<Item = (&'a [u8], &'a V)> + use<'a, V> {
+        let root = self
             .root
             .as_deref()
-            .and_then(|root| prefix_root(root, prefix))
-        {
-            collect_all(node, false, &mut output, usize::MAX);
-        }
-        output
+            .and_then(|root| prefix_root(root, prefix));
+        iter_entries(root, false, None)
     }
 
     pub(crate) fn visit_prefix<E>(
@@ -618,33 +653,8 @@ impl<V> ArtMap<V> {
         prefix: &[u8],
         mut visit: impl FnMut(&V) -> Result<(), E>,
     ) -> Result<(), E> {
-        let Some(node) = self
-            .root
-            .as_deref()
-            .and_then(|root| prefix_root(root, prefix))
-        else {
-            return Ok(());
-        };
-        if let Some(entry) = &node.terminal {
-            visit(&entry.value)?;
-        }
-        let Some(branch) = &node.branch else {
-            return Ok(());
-        };
-        let mut stack = vec![branch.children.iter(false)];
-        while let Some(children) = stack.last_mut() {
-            if let Some((_, child)) = children.next() {
-                if let Some(entry) = &child.terminal {
-                    visit(&entry.value)?;
-                }
-                if let Some(branch) = &child.branch {
-                    stack.push(branch.children.iter(false));
-                }
-            } else {
-                stack.pop();
-            }
-        }
-        Ok(())
+        self.iter_prefix(prefix)
+            .try_for_each(|(_, value)| visit(value))
     }
 
     pub(crate) fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
@@ -664,63 +674,23 @@ impl<V> ArtMap<V> {
     }
 
     pub(crate) fn entries(&self, descending: bool) -> Vec<(&[u8], &V)> {
-        let mut output = Vec::with_capacity(self.len);
-        if let Some(root) = self.root.as_deref() {
-            collect_all(root, descending, &mut output, usize::MAX);
-        }
-        output
+        iter_entries(self.root.as_deref(), descending, None).collect()
     }
 
-    /// 保持每层一个子游标，调用方在取得足够的合格行后可以直接停止。
     pub(crate) fn iter_values(
         &self,
         descending: bool,
         range: Option<(Vec<u8>, Ordering, bool)>,
     ) -> impl Iterator<Item = &V> {
-        let include = |key: &[u8], range: &Option<(Vec<u8>, Ordering, bool)>| {
-            range.as_ref().is_none_or(|(bound, order, inclusive)| {
-                key.first() == bound.first() && key_matches(key, bound, *order, *inclusive)
-            })
-        };
-        let mut stack = Vec::new();
-        if let Some(root) = self.root.as_deref() {
-            stack.push((root.terminal.as_ref(), root.children(descending)));
-        }
-        std::iter::from_fn(move || {
-            loop {
-                let (terminal, children) = stack.last_mut()?;
-                if !descending
-                    && let Some(entry) = terminal.take()
-                    && include(&entry.key, &range)
-                {
-                    return Some(&entry.value);
-                }
-                if let Some((_, child)) = children.next() {
-                    if range.as_ref().is_some_and(|(bound, order, inclusive)| {
-                        first_key(child).is_some_and(|first| first.first() > bound.first())
-                            || last_key(child).is_some_and(|last| last.first() < bound.first())
-                            || subtree_relation(child, bound, *order, *inclusive) == Some(false)
-                    }) {
-                        continue;
-                    }
-                    stack.push((child.terminal.as_ref(), child.children(descending)));
-                } else if let Some(entry) = terminal.take()
-                    && include(&entry.key, &range)
-                {
-                    return Some(&entry.value);
-                } else {
-                    stack.pop();
-                }
-            }
-        })
+        let range = range.map(|(key, order, inclusive)| {
+            let kind = key.first().copied();
+            (key, order, inclusive, kind)
+        });
+        iter_entries(self.root.as_deref(), descending, range).map(|(_, value)| value)
     }
 
     pub(crate) fn ordered_values(&self, descending: bool, limit: usize) -> Vec<&V> {
-        let mut output = Vec::with_capacity(limit.min(self.len));
-        if let Some(root) = self.root.as_deref() {
-            collect_all_values(root, descending, &mut output, limit);
-        }
-        output
+        self.iter_values(descending, None).take(limit).collect()
     }
 
     #[cfg(test)]
@@ -732,20 +702,14 @@ impl<V> ArtMap<V> {
         descending: bool,
         limit: usize,
     ) -> Vec<&V> {
-        let mut output = Vec::with_capacity(limit.min(self.len));
-        if let Some(root) = self.root.as_deref() {
-            collect_range_values(
-                root,
-                bound,
-                ordering,
-                inclusive,
-                descending,
-                &mut output,
-                limit,
-                None,
-            );
-        }
-        output
+        iter_entries(
+            self.root.as_deref(),
+            descending,
+            Some((bound.to_vec(), ordering, inclusive, None)),
+        )
+        .take(limit)
+        .map(|(_, value)| value)
+        .collect()
     }
     /// 将类型前缀约束下推到树遍历，跨类型子树在候选截断前被排除。
     pub(crate) fn range_values_in_kind(
@@ -757,20 +721,14 @@ impl<V> ArtMap<V> {
         limit: usize,
         kind: u8,
     ) -> Vec<&V> {
-        let mut output = Vec::with_capacity(limit.min(self.len));
-        if let Some(root) = self.root.as_deref() {
-            collect_range_values(
-                root,
-                bound,
-                ordering,
-                inclusive,
-                descending,
-                &mut output,
-                limit,
-                Some(kind),
-            );
-        }
-        output
+        iter_entries(
+            self.root.as_deref(),
+            descending,
+            Some((bound.to_vec(), ordering, inclusive, Some(kind))),
+        )
+        .take(limit)
+        .map(|(_, value)| value)
+        .collect()
     }
 }
 
@@ -778,60 +736,68 @@ fn common_prefix(left: &[u8], right: &[u8]) -> usize {
     left.iter().zip(right).take_while(|(a, b)| a == b).count()
 }
 
-fn insert_node<V>(node: &mut ArtNode<V>, key: Vec<u8>, offset: usize, value: V) -> Option<V> {
-    let path = match (&node.branch, &node.terminal) {
-        (Some(branch), _) => branch.prefix.as_slice(),
-        (None, Some(entry)) => &entry.key[offset..],
-        (None, None) => {
-            *node = ArtNode::leaf(key, value);
-            return None;
-        }
-    };
-    let shared = common_prefix(path, &key[offset..]);
-    let end = offset + shared;
-    if shared == path.len() {
-        if end == key.len() {
-            return node
-                .terminal
-                .replace(Terminal { key, value })
-                .map(|entry| entry.value);
-        }
-        let branch = node.branch.get_or_insert_with(|| {
-            Box::new(Branch {
-                prefix: Prefix::from(&key[offset..end]),
-                children: Children::default(),
-            })
-        });
-        let edge = key[end];
-        return if let Some(child) = branch.children.get_mut(edge) {
-            insert_node(child, key, end + 1, value)
-        } else {
-            branch.children.insert(edge, ArtNode::leaf(key, value));
-            None
+fn insert_node<V>(
+    mut node: &mut ArtNode<V>,
+    key: Vec<u8>,
+    mut offset: usize,
+    value: V,
+) -> Option<V> {
+    loop {
+        let path = match (&node.branch, &node.terminal) {
+            (Some(branch), _) => branch.prefix.as_slice(),
+            (None, Some(entry)) => &entry.key[offset..],
+            (None, None) => {
+                *node = ArtNode::leaf(key, value);
+                return None;
+            }
         };
-    }
+        let shared = common_prefix(path, &key[offset..]);
+        let end = offset + shared;
+        if shared == path.len() {
+            if end == key.len() {
+                return node
+                    .terminal
+                    .replace(Terminal { key, value })
+                    .map(|entry| entry.value);
+            }
+            let branch = node.branch.get_or_insert_with(|| {
+                Box::new(Branch {
+                    prefix: Prefix::from(&key[offset..end]),
+                    children: Children::default(),
+                })
+            });
+            let edge = key[end];
+            if branch.children.get(edge).is_none() {
+                branch.children.insert(edge, ArtNode::leaf(key, value));
+                return None;
+            }
+            node = branch.children.get_mut(edge).expect("已有子节点");
+            offset = end + 1;
+            continue;
+        }
 
-    let old_edge = path[shared];
-    let mut children = Children::default();
-    let mut old_branch = node.branch.take();
-    if let Some(branch) = &mut old_branch {
-        branch.prefix = Prefix::from(&branch.prefix.as_slice()[shared + 1..]);
+        let old_edge = path[shared];
+        let mut children = Children::default();
+        let mut old_branch = node.branch.take();
+        if let Some(branch) = &mut old_branch {
+            branch.prefix = Prefix::from(&branch.prefix.as_slice()[shared + 1..]);
+        }
+        children.insert(
+            old_edge,
+            ArtNode {
+                terminal: node.terminal.take(),
+                branch: old_branch,
+            },
+        );
+        let prefix = Prefix::from(&key[offset..end]);
+        if end == key.len() {
+            node.terminal = Some(Terminal { key, value });
+        } else {
+            children.insert(key[end], ArtNode::leaf(key, value));
+        }
+        node.branch = Some(Box::new(Branch { prefix, children }));
+        return None;
     }
-    children.insert(
-        old_edge,
-        ArtNode {
-            terminal: node.terminal.take(),
-            branch: old_branch,
-        },
-    );
-    let prefix = Prefix::from(&key[offset..end]);
-    if end == key.len() {
-        node.terminal = Some(Terminal { key, value });
-    } else {
-        children.insert(key[end], ArtNode::leaf(key, value));
-    }
-    node.branch = Some(Box::new(Branch { prefix, children }));
-    None
 }
 
 fn get_node<'a, V>(mut node: &'a ArtNode<V>, key: &[u8], mut offset: usize) -> Option<&'a V> {
@@ -873,17 +839,22 @@ fn prefix_root<'a, V>(mut node: &'a ArtNode<V>, prefix: &[u8]) -> Option<&'a Art
         .map(|_| node)
 }
 
-fn get_mut_node<'a, V>(node: &'a mut ArtNode<V>, key: &[u8], offset: usize) -> Option<&'a mut V> {
-    if let Some(branch) = &mut node.branch {
+fn get_mut_node<'a, V>(
+    mut node: &'a mut ArtNode<V>,
+    key: &[u8],
+    mut offset: usize,
+) -> Option<&'a mut V> {
+    while let Some(branch) = &mut node.branch {
         let prefix = branch.prefix.as_slice();
         if !key[offset..].starts_with(prefix) {
             return None;
         }
-        let end = offset + prefix.len();
-        return match key.get(end) {
-            Some(&edge) => get_mut_node(branch.children.get_mut(edge)?, key, end + 1),
-            None => node.terminal.as_mut().map(|entry| &mut entry.value),
+        offset += prefix.len();
+        let Some(&edge) = key.get(offset) else {
+            return node.terminal.as_mut().map(|entry| &mut entry.value);
         };
+        node = branch.children.get_mut(edge)?;
+        offset += 1;
     }
     node.terminal
         .as_mut()
@@ -891,121 +862,73 @@ fn get_mut_node<'a, V>(node: &'a mut ArtNode<V>, key: &[u8], offset: usize) -> O
         .map(|entry| &mut entry.value)
 }
 
-fn remove_node<V>(node: &mut ArtNode<V>, key: &[u8], offset: usize) -> Option<V> {
-    let Some(branch) = &mut node.branch else {
-        return node
-            .terminal
-            .take_if(|entry| entry.matches_suffix(key, offset))
-            .map(|entry| entry.value);
-    };
-    let prefix = branch.prefix.as_slice();
-    if !key[offset..].starts_with(prefix) {
-        return None;
-    }
-    let end = offset + prefix.len();
-    let removed = if let Some(&edge) = key.get(end) {
-        let child = branch.children.get_mut(edge)?;
-        let removed = remove_node(child, key, end + 1)?;
-        if child.terminal.is_none() && child.branch.is_none() {
+fn remove_node<V>(mut node: &mut ArtNode<V>, key: &[u8], mut offset: usize) -> Option<V> {
+    loop {
+        let Some(branch) = &node.branch else {
+            return node
+                .terminal
+                .take_if(|entry| entry.matches_suffix(key, offset))
+                .map(|entry| entry.value);
+        };
+        let prefix = branch.prefix.as_slice();
+        if !key[offset..].starts_with(prefix) {
+            return None;
+        }
+        offset += prefix.len();
+        let removed = if let Some(&edge) = key.get(offset) {
+            offset += 1;
+            if branch.children.get(edge)?.branch.is_some() {
+                node = node.branch.as_mut()?.children.get_mut(edge)?;
+                continue;
+            }
+            let branch = node.branch.as_mut()?;
+            let child = branch.children.get_mut(edge)?;
+            let entry = child
+                .terminal
+                .take_if(|entry| entry.matches_suffix(key, offset))?;
             branch.children.remove(edge);
+            entry.value
+        } else {
+            node.terminal.take()?.value
+        };
+        let branch = node.branch.as_mut()?;
+        if branch.children.is_empty() {
+            node.branch = None;
+        } else if node.terminal.is_none()
+            && let Some((edge, child)) = branch.children.take_only_child()
+        {
+            let mut child = *child;
+            // 叶子已有完整键，只有合并两层分支时才需要拼接压缩路径。
+            if let Some(next) = &mut child.branch {
+                let mut joined = branch.prefix.as_slice().to_vec();
+                joined.push(edge);
+                joined.extend_from_slice(next.prefix.as_slice());
+                next.prefix = Prefix::from(joined.as_slice());
+            }
+            *node = child;
         }
-        removed
-    } else {
-        node.terminal.take()?.value
-    };
-    if branch.children.is_empty() {
-        node.branch = None;
-    } else if node.terminal.is_none()
-        && let Some((edge, child)) = branch.children.take_only_child()
-    {
-        let mut child = *child;
-        // 叶子已有完整键，只有合并两层分支时才需要拼接压缩路径。
-        if let Some(next) = &mut child.branch {
-            let mut joined = branch.prefix.as_slice().to_vec();
-            joined.push(edge);
-            joined.extend_from_slice(next.prefix.as_slice());
-            next.prefix = Prefix::from(joined.as_slice());
-        }
-        *node = child;
-    }
-    Some(removed)
-}
-
-fn collect_all<'a, V>(
-    node: &'a ArtNode<V>,
-    descending: bool,
-    output: &mut Vec<(&'a [u8], &'a V)>,
-    limit: usize,
-) {
-    if output.len() >= limit {
-        return;
-    }
-    if !descending && let Some(terminal) = &node.terminal {
-        output.push((&terminal.key, &terminal.value));
-    }
-    for (_, child) in node.children(descending) {
-        collect_all(child, descending, output, limit);
-        if output.len() >= limit {
-            break;
-        }
-    }
-    if descending
-        && output.len() < limit
-        && let Some(terminal) = &node.terminal
-    {
-        output.push((&terminal.key, &terminal.value));
+        return Some(removed);
     }
 }
 
-fn collect_all_values<'a, V>(
-    node: &'a ArtNode<V>,
-    descending: bool,
-    output: &mut Vec<&'a V>,
-    limit: usize,
-) {
-    if output.len() >= limit {
-        return;
-    }
-    if !descending && let Some(terminal) = &node.terminal {
-        output.push(&terminal.value);
-    }
-    for (_, child) in node.children(descending) {
-        collect_all_values(child, descending, output, limit);
-        if output.len() >= limit {
-            break;
+fn first_key<V>(mut node: &ArtNode<V>) -> Option<&[u8]> {
+    loop {
+        if let Some(entry) = &node.terminal {
+            return Some(&entry.key);
         }
-    }
-    if descending
-        && output.len() < limit
-        && let Some(terminal) = &node.terminal
-    {
-        output.push(&terminal.value);
+        node = node.branch.as_ref()?.children.first()?.1;
     }
 }
 
-fn first_key<V>(node: &ArtNode<V>) -> Option<&[u8]> {
-    node.terminal
-        .as_ref()
-        .map(|terminal| terminal.key.as_slice())
-        .or_else(|| {
-            node.branch
-                .as_ref()?
-                .children
-                .first()
-                .and_then(|(_, child)| first_key(child))
-        })
-}
-
-fn last_key<V>(node: &ArtNode<V>) -> Option<&[u8]> {
-    node.branch
+fn last_key<V>(mut node: &ArtNode<V>) -> Option<&[u8]> {
+    while let Some((_, child)) = node
+        .branch
         .as_ref()
         .and_then(|branch| branch.children.last())
-        .and_then(|(_, child)| last_key(child))
-        .or_else(|| {
-            node.terminal
-                .as_ref()
-                .map(|terminal| terminal.key.as_slice())
-        })
+    {
+        node = child;
+    }
+    node.terminal.as_ref().map(|entry| entry.key.as_slice())
 }
 
 fn key_matches(key: &[u8], bound: &[u8], ordering: Ordering, inclusive: bool) -> bool {
@@ -1021,103 +944,76 @@ fn key_matches(key: &[u8], bound: &[u8], ordering: Ordering, inclusive: bool) ->
     }
 }
 
-fn subtree_relation<V>(
-    node: &ArtNode<V>,
-    bound: &[u8],
-    ordering: Ordering,
-    inclusive: bool,
-) -> Option<bool> {
-    let first = first_key(node)?;
-    let last = last_key(node)?;
-    if key_matches(first, bound, ordering, inclusive)
-        && key_matches(last, bound, ordering, inclusive)
-    {
-        Some(true)
-    } else if !key_matches(first, bound, ordering, inclusive)
-        && !key_matches(last, bound, ordering, inclusive)
-        && ordering != Ordering::Equal
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn collect_range_values<'a, V>(
-    node: &'a ArtNode<V>,
-    bound: &[u8],
-    ordering: Ordering,
-    inclusive: bool,
+/// 每层仅持有一个子游标；完全落在范围内的子树免去后续边界比较。
+fn iter_entries<V>(
+    root: Option<&ArtNode<V>>,
     descending: bool,
-    output: &mut Vec<&'a V>,
-    limit: usize,
-    kind: Option<u8>,
-) {
-    if output.len() >= limit {
-        return;
+    range: Option<(Vec<u8>, Ordering, bool, Option<u8>)>,
+) -> impl Iterator<Item = (&[u8], &V)> {
+    let mut stack = Vec::new();
+    if let Some(root) = root {
+        stack.push((
+            root.terminal.as_ref(),
+            root.children(descending),
+            range.is_none(),
+        ));
     }
-    if node.branch.is_none() {
-        if let Some(entry) = &node.terminal
-            && kind.is_none_or(|kind| entry.key.first() == Some(&kind))
-            && key_matches(&entry.key, bound, ordering, inclusive)
-        {
-            output.push(&entry.value);
-        }
-        return;
-    }
-    let homogeneous = if let Some(kind) = kind {
-        let first = first_key(node).and_then(|key| key.first()).copied();
-        let last = last_key(node).and_then(|key| key.first()).copied();
-        if first.is_some_and(|first| first > kind) || last.is_some_and(|last| last < kind) {
-            return;
-        }
-        first == Some(kind) && last == Some(kind)
-    } else {
-        true
-    };
-    match homogeneous
-        .then(|| subtree_relation(node, bound, ordering, inclusive))
-        .flatten()
-    {
-        Some(true) => {
-            collect_all_values(node, descending, output, limit);
-            return;
-        }
-        Some(false) => return,
-        None => {}
-    }
-    if !descending {
-        if let Some(terminal) = &node.terminal
-            && kind.is_none_or(|kind| terminal.key.first() == Some(&kind))
-            && key_matches(&terminal.key, bound, ordering, inclusive)
-        {
-            output.push(&terminal.value);
-        }
-        for (_, child) in node.children(false) {
-            collect_range_values(
-                child, bound, ordering, inclusive, descending, output, limit, kind,
-            );
-            if output.len() >= limit {
-                break;
+    std::iter::from_fn(move || {
+        loop {
+            let (terminal, children, inside) = stack.last_mut()?;
+            let matches = |entry: &Terminal<V>| {
+                *inside
+                    || range.as_ref().is_none_or(|(bound, op, inclusive, kind)| {
+                        kind.is_none_or(|k| entry.key.first() == Some(&k))
+                            && key_matches(&entry.key, bound, *op, *inclusive)
+                    })
+            };
+            if !descending
+                && let Some(entry) = terminal.take()
+                && matches(entry)
+            {
+                return Some((entry.key.as_slice(), &entry.value));
+            }
+            if let Some((_, child)) = children.next() {
+                let mut child_inside = *inside;
+                if !child_inside
+                    && child.branch.is_some()
+                    && let Some((bound, op, inclusive, kind)) = &range
+                {
+                    let first = first_key(child).expect("分支包含最小键");
+                    let last = last_key(child).expect("分支包含最大键");
+                    if kind.is_some_and(|k| first.first() > Some(&k) || last.first() < Some(&k)) {
+                        continue;
+                    }
+                    let first_matches = key_matches(first, bound, *op, *inclusive);
+                    let last_matches = key_matches(last, bound, *op, *inclusive);
+                    if !first_matches
+                        && !last_matches
+                        && (*op != Ordering::Equal
+                            || bound.as_slice() < first
+                            || bound.as_slice() > last)
+                    {
+                        continue;
+                    }
+                    child_inside = first_matches
+                        && last_matches
+                        && kind
+                            .is_none_or(|k| first.first() == Some(&k) && last.first() == Some(&k));
+                }
+                stack.push((
+                    child.terminal.as_ref(),
+                    child.children(descending),
+                    child_inside,
+                ));
+            } else if let Some(entry) = terminal.take()
+                && matches(entry)
+            {
+                return Some((entry.key.as_slice(), &entry.value));
+            } else {
+                stack.pop();
             }
         }
-    } else {
-        for (_, child) in node.children(true) {
-            collect_range_values(
-                child, bound, ordering, inclusive, descending, output, limit, kind,
-            );
-            if output.len() >= limit {
-                break;
-            }
-        }
-        if output.len() < limit
-            && let Some(terminal) = &node.terminal
-            && kind.is_none_or(|kind| terminal.key.first() == Some(&kind))
-            && key_matches(&terminal.key, bound, ordering, inclusive)
-        {
-            output.push(&terminal.value);
-        }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1127,6 +1023,33 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use std::cmp::Ordering;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn 多层前缀键支持更新分页克隆及逐层释放() {
+        let mut tree = ArtMap::default();
+        for n in 1..=1024 {
+            tree.insert(vec![b'x'; n], n);
+        }
+        let mut copy = tree.clone();
+        drop(tree);
+        let key = vec![b'x'; 1024];
+        *copy.get_mut(&key).unwrap() = 2048;
+        assert_eq!(
+            copy.iter_prefix(&key[..1022])
+                .map(|(_, v)| *v)
+                .collect::<Vec<_>>(),
+            [1022, 1023, 2048]
+        );
+        assert_eq!(
+            copy.range_values(&key[..1021], Ordering::Greater, false, true, 2),
+            [&2048, &1023]
+        );
+        for n in (1..1024).rev() {
+            assert_eq!(copy.remove(&key[..n]), Some(n));
+        }
+        assert_eq!(copy.remove(&key), Some(2048));
+        assert_eq!(copy.len(), 0);
+    }
 
     #[test]
     fn 长公共前缀拆分再合并后仍可按完整二进制键检索() {
@@ -1155,7 +1078,7 @@ mod tests {
                         .filter(|(key, _)| key.starts_with(prefix))
                         .map(|(key, value)| (key.as_slice(), value))
                         .collect();
-                    assert_eq!(tree.prefix_entries(prefix), expected);
+                    assert_eq!(tree.iter_prefix(prefix).collect::<Vec<_>>(), expected);
                 }
             }
         }

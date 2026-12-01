@@ -173,41 +173,7 @@ pub(crate) fn bound(resource: &'static str, value: usize, limit: usize) -> Resul
 }
 /// 单独计算传输外壳的深度，元数据自身的上限仍由写入校验执行。
 pub(crate) fn decode_record<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
-    // 最深外壳包含命令、图、边数组和边对象。
-    const MAX_RECORD_DEPTH: usize = 127 + 4;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for &byte in bytes {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else {
-            match byte {
-                b'"' => quoted = true,
-                b'{' | b'[' => {
-                    depth += 1;
-                    if depth > MAX_RECORD_DEPTH {
-                        return Err(serde::de::Error::custom(
-                            "命名图记录嵌套过深 (Named graph record nesting exceeds limit)",
-                        ));
-                    }
-                }
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-    let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    decoder.disable_recursion_limit();
-    let record = T::deserialize(&mut decoder)?;
-    decoder.end()?;
-    Ok(record)
+    crate::storage::payload_store::decode_envelope(bytes, 4)
 }
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {

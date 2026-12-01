@@ -782,3 +782,54 @@ fn 图算法遵守子图与标签并提供一致的计划属性() {
         );
     }
 }
+
+#[test]
+fn 复合范围分页按节点身份并在截断前复核剩余谓词() {
+    let mut mt = MemTable::<f32>::new(2);
+    for (id, tenant, enabled) in [
+        (1, json!(1.0), true),
+        (2, json!(1), false),
+        (3, json!(1), true),
+        (4, json!(1), true),
+    ] {
+        mt.insert_with_id(
+            id,
+            &[1., 0.],
+            json!({"tenant":tenant,"v":10-id,"enabled":enabled}),
+        )
+        .unwrap();
+    }
+    mt.register_composite_property_index(&["tenant".into(), "v".into()]);
+    let mut parts = vec![
+        Filter::Eq("tenant".into(), json!(1)),
+        Filter::Gte("v".into(), 0.),
+    ];
+    let plan = plan_filter_with_limit(&Filter::And(parts.clone()), Some(1), &mt);
+    assert!(matches!(
+        plan.access_path,
+        AccessPath::CompositePropertyIndex { .. }
+    ));
+    assert_eq!(plan.candidates, [2]);
+    parts.push(Filter::Eq("enabled".into(), json!(true)));
+    assert_eq!(
+        plan_filter_with_limit(&Filter::And(parts), Some(1), &mt).candidates,
+        [3]
+    );
+}
+
+#[test]
+fn 手工构造的空图模式返回规划错误() {
+    let mt = MemTable::<f32>::new(2);
+    let pattern = triviumdb::query::tql_ast::TqlPattern {
+        nodes: vec![],
+        edges: vec![],
+    };
+    for optional in [true, false] {
+        assert_eq!(
+            triviumdb::query::planner::plan_match(&pattern, &mt, optional)
+                .unwrap_err()
+                .code(),
+            "TDB_QUERY_EXECUTION"
+        );
+    }
+}

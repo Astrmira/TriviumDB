@@ -676,6 +676,7 @@ fn execute_tql_context_inner<T: VectorType>(
     }
     if query.explain {
         // EXPLAIN 与执行共用候选规划及行数预算，不能另走忽略 LIMIT 的路径。
+        let mut page_lease = None;
         let find_plan = if query.pipeline.is_empty()
             && let QueryEntry::Find { filter } = &query.entry
         {
@@ -686,14 +687,17 @@ fn execute_tql_context_inner<T: VectorType>(
                 &limits,
                 memtable,
             )?;
-            Some(ordered.unwrap_or_else(|| {
-                plan_find_filter(
+            Some(match ordered {
+                Some(plan) => plan,
+                None => plan_find_filter(
                     query,
                     filter,
                     memtable,
                     row_limit.saturating_add(usize::from(!user_limited)),
-                )
-            }))
+                    &mut page_lease,
+                    |bytes| memory.temporary(bytes),
+                )?,
+            })
         } else {
             None
         };
@@ -3610,12 +3614,15 @@ fn execute_find<T: VectorType>(
     if bitmap.is_none() {
         bitmap_leases.clear();
     }
+    let mut page_lease = None;
     let candidate_ids: Box<dyn Iterator<Item = NodeId> + '_> = if let Some(cursor) = cursor {
         Box::new(cursor)
     } else if let Some(expression) = &bitmap {
         expression.ids(mt)
     } else {
-        let mut plan = plan_find_filter(query, filter, mt, row_limit);
+        let mut plan = plan_find_filter(query, filter, mt, row_limit, &mut page_lease, |bytes| {
+            memory.temporary(bytes)
+        })?;
         record_scan_advice(control, &plan.access_path, Some(filter), false, mt);
         filter_covered = query.predicate.is_none()
             && matches!(
@@ -3734,18 +3741,20 @@ fn execute_find<T: VectorType>(
 
     Ok((results, ordered_output))
 }
-fn plan_find_filter<T: VectorType>(
+fn plan_find_filter<T: VectorType, L>(
     query: &TqlQuery,
     filter: &Filter,
     mt: &MemTable<T>,
     row_limit: usize,
-) -> NodeAccessPlan {
+    page_lease: &mut Option<L>,
+    admit: impl FnMut(usize) -> crate::Result<L>,
+) -> crate::Result<NodeAccessPlan> {
     let candidate_limit = if query.predicate.is_none() {
         row_limit
     } else {
         usize::MAX
     };
-    plan_filter_with_limit(filter, Some(candidate_limit), mt)
+    super::planner::try_plan_filter(filter, Some(candidate_limit), mt, page_lease, admit)
 }
 
 fn find_ordered_field(query: &TqlQuery) -> Option<(&str, bool)> {

@@ -682,7 +682,7 @@ RETURN COUNT(*) AS total, AVG(a.score) AS avg_score
 ```
 
 - `FIND` / `SEARCH` 场景下，`RETURN *` 将节点绑定到隐式变量 `_`
-- 普通 `FIND` 的裸字段名读取 Payload，缺失字段返回 Null。例如 `RETURN name, age, _.id` 分别返回两个业务字段和结构 ID。交换列的位置保留各列的值。
+- 普通 `FIND` 的裸字段名读取 Payload，缺失字段返回 Null。例如 `RETURN name, age, _.id` 分别返回两个业务字段和结构 ID。交换列的位置保留各列的值。与聚合列混用时，Payload 分组键需要显式写成字段路径，例如 `RETURN _.g, COUNT(*) AS n`。
 - `MATCH` 场景下，`RETURN *` 返回模式中具名节点与单跳具名边变量
 
 普通查询、WITH 管线与单跳具名边共用返回处理。计算表达式按实际值参与去重与分组；返回列与输入绑定分别保存，聚合别名可与输入节点变量同名。省略 `AS` 时，列名采用表达式文本，例如 `Count(*)`、`n.x`。
@@ -865,7 +865,7 @@ Python 返回精确 `int`。Node 的整数标量在安全整数范围内返回 `
 
 TQL 数值等值谓词采用相同的索引候选和精确复核语义：整数 `1` 与浮点 `1.0` 数值相等，2^53 以上的相邻整数保持可区分。文档 Filter 与 Hash/Bitmap 的 JSON 类型键继续按其文档值契约工作。
 
-聚合支持 `COUNT/SUM/AVG/MIN/MAX/COLLECT` 与 aggregate `DISTINCT`。RETURN 中非聚合表达式构成隐式分组键，`DISTINCT b.id`、`DISTINCT id(b)` 和 `DISTINCT b.field` 按实际投影值去重。无值聚合中，`COUNT` 返回 `0`，`COLLECT` 返回 `[]`，数值聚合返回 Null。Rust 的 `tql()` 与 Python/Node 动态语言入口均返回统一一等值，`tql_nodes()` 保留给只需要节点绑定的 Rust 调用方，`tql_values()` 是兼容别名。节点结果中，`RETURN a AS person, COUNT(*) AS a` 分别以 `person` 和 `a` 保存实体和聚合结果。多变量表达式保留所有引用的来源节点。
+聚合支持 `COUNT/SUM/AVG/MIN/MAX/COLLECT` 与 aggregate `DISTINCT`。RETURN 中非聚合表达式构成隐式分组键。`FIND` 按 Payload 字段分组时使用显式路径，例如 `RETURN _.g, COUNT(*) AS n`。`DISTINCT b.id`、`DISTINCT id(b)` 和 `DISTINCT b.field` 按实际投影值去重。无值聚合中，`COUNT` 返回 `0`，`COLLECT` 返回 `[]`，数值聚合返回 Null。Rust 的 `tql()` 与 Python/Node 动态语言入口均返回统一一等值，`tql_nodes()` 保留给只需要节点绑定的 Rust 调用方，`tql_values()` 是兼容别名。节点结果中，`RETURN a AS person, COUNT(*) AS a` 分别以 `person` 和 `a` 保存实体和聚合结果。多变量表达式保留所有引用的来源节点。
 
 `COUNT(*)` 统计匹配行，`COUNT(expr)` 统计求值后非 Null 的值。`0`、`false`、空字符串与空容器均为有效值。使用 `RETURN DISTINCT COUNT(n.g) AS total` 可先对 `n.g` 的非 Null 值去重再计数。`DISTINCT COUNT(*)` 在解析阶段返回错误。单跳具名边按实际边产生行，多标签平行边分别参与计数。`FIND` 的隐式节点变量 `_` 可用于 `COUNT(_)`，同名 Payload 字段通过 `_._` 访问。
 

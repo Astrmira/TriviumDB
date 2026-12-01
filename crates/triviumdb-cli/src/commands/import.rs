@@ -36,6 +36,8 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 
 #[derive(Deserialize)]
 struct RecordEdge<'a> {
+    #[serde(default, borrow, alias = "graphId")]
+    graph_id: Option<&'a RawValue>,
     target: u64,
     #[serde(default)]
     label: String,
@@ -98,6 +100,49 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
     max_bytes: usize,
     max_ops: usize,
 ) -> CliResult {
+    let PreparedImport {
+        builder,
+        inserted,
+        linked,
+        edge_records,
+    } = prepare_import(file, integer_literals, max_bytes, max_ops).map_err(preflight_error)?;
+    database.commit_tx(builder)?;
+    super::checkpoint_after_commit(|| database.flush())?;
+    println!(
+        "{} 已导入 {inserted} 个节点、{linked} 条边（处理 {edge_records} 条边记录）/ Imported {inserted} nodes and {linked} edges ({edge_records} edge records processed) <- {input}",
+        "✓".green().bold()
+    );
+    Ok(())
+}
+
+// 核心校验错误携带写入结果；CLI 语法与文件错误沿用命令诊断契约。
+fn preflight_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    match error.downcast::<TriviumError>() {
+        Ok(source) => Box::new(TriviumError::WriteFailure {
+            source,
+            write: triviumdb::error::WriteErrorInfo {
+                phase: triviumdb::error::WritePhase::Validation,
+                outcome: triviumdb::error::WriteOutcome::NotCommitted,
+                transaction_consumed: None,
+            },
+        }),
+        Err(command_error) => command_error,
+    }
+}
+
+struct PreparedImport<T: VectorType> {
+    builder: TxBuilder<T>,
+    inserted: usize,
+    linked: usize,
+    edge_records: usize,
+}
+
+fn prepare_import<T: VectorType>(
+    file: File,
+    integer_literals: bool,
+    max_bytes: usize,
+    max_ops: usize,
+) -> Result<PreparedImport<T>, Box<dyn std::error::Error>> {
     let size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
     let admit = |resource, used: usize, requested: usize, limit: usize| {
         if requested > limit.saturating_sub(used) {
@@ -154,6 +199,11 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
         let mut edges = Vec::with_capacity(record.edges.len());
         for (idx, raw) in record.edges.into_iter().enumerate() {
             let edge: RecordEdge<'_> = parse_object(raw.get(), lineno)?;
+            if edge.graph_id.is_some() {
+                return Err(TriviumError::InvalidInput(format!(
+                    "第 {lineno} 行的 JSONL 边只支持默认图 (JSONL edges on line {lineno} must belong to the default graph)"
+                )).at_field(&format!("edges[{idx}].graph_id")).into());
+            }
             let weight = edge.weight as f32;
             if !weight.is_finite() {
                 return Err(format!("第 {lineno} 行 edges[{idx}].weight 超出有限 f32 范围 (Non-finite f32 edge weight on line {lineno}, edge {idx})").into());
@@ -188,13 +238,12 @@ fn run_typed<T: VectorType + serde::Serialize + serde::de::DeserializeOwned>(
             );
         }
     }
-    database.commit_tx(builder)?;
-    super::checkpoint_after_commit(|| database.flush())?;
-    println!(
-        "{} 已导入 {inserted} 个节点、{linked} 条边（处理 {edge_records} 条边记录）/ Imported {inserted} nodes and {linked} edges ({edge_records} edge records processed) <- {input}",
-        "✓".green().bold()
-    );
-    Ok(())
+    Ok(PreparedImport {
+        builder,
+        inserted,
+        linked,
+        edge_records,
+    })
 }
 
 fn parse_vector<T: VectorType>(

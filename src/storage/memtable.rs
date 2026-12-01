@@ -3910,7 +3910,7 @@ impl<T: VectorType> MemTable<T> {
                 self.pending_text_mutations
                     .push(PendingTextMutation::Keyword(id, keyword.to_owned()));
             } else {
-                self.text_index.add_keyword(id, keyword);
+                self.text_index.add_keyword_for_node(id, keyword);
             }
         }
     }
@@ -3923,7 +3923,7 @@ impl<T: VectorType> MemTable<T> {
                 self.pending_text_mutations
                     .push(PendingTextMutation::Text(id, text.to_owned()));
             } else {
-                self.text_index.add_text(id, text);
+                self.text_index.add_text_for_node(id, text);
             }
         }
     }
@@ -3990,9 +3990,9 @@ impl<T: VectorType> MemTable<T> {
         }
         let mut index = TextIndex::new();
         for document in documents {
-            index.add_text(document.id, &document.text);
+            index.add_text_for_node(document.id, &document.text);
             for keyword in &document.keywords {
-                index.add_keyword(document.id, keyword);
+                index.add_keyword_for_node(document.id, keyword);
             }
         }
         let mut retained = estimate;
@@ -4225,8 +4225,10 @@ impl<T: VectorType> MemTable<T> {
             crate::storage::file_format::read_deferred_text_index(path, self.deferred_text_meta)?;
         for mutation in &self.pending_text_mutations {
             match mutation {
-                PendingTextMutation::Keyword(id, keyword) => index.add_keyword(*id, keyword),
-                PendingTextMutation::Text(id, text) => index.add_text(*id, text),
+                PendingTextMutation::Keyword(id, keyword) => {
+                    index.add_keyword_for_node(*id, keyword)
+                }
+                PendingTextMutation::Text(id, text) => index.add_text_for_node(*id, text),
                 PendingTextMutation::Delete(id) => index.remove_node(*id),
             }
         }
@@ -4259,7 +4261,7 @@ impl<T: VectorType> MemTable<T> {
                     .filter_map(serde_json::Value::as_str)
                     .collect::<Vec<_>>()
                     .join(" ");
-                self.text_index.add_text(id, &text);
+                self.text_index.add_text_for_node(id, &text);
             }
         }
         self.text_index.build();

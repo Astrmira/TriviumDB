@@ -8,6 +8,10 @@
 
 本页记录 0.9.4 之后的开发变更。当前正式版的功能、兼容性与升级步骤见 [0.9.4 双语发布说明](0.9.4.md)。
 
+- CLI 的默认图 JSONL 导入会整批拒绝带命名图身份的边并报告行号。文档 JSON 请求按业务 Payload 检查持久化深度。文档检索升级热索引时保留旧缓存，直到新索引完成构建和候选选择。
+- 文本索引估算计入哈希表桶与共享字符串的分配，清空时归还容量，重载时核对每篇文档的 BM25 词频总和。Rust 的 `TextIndex::add_text`、`add_keyword` 和 `planner::plan_match` 返回 `Result`，直接调用者可用 `?` 传播无效节点身份或图模式错误。
+- 复合范围查询按 NodeId 选页并限制候选缓冲，深层前缀索引采用迭代遍历。最终搜索回调返回后仍执行分数阈值与 `top_k` 上限。
+
 - TQL 的每个 `RANK` 独立应用查询向量、节点变量和 `TOP`。节点型 `COALESCE` 保留图遍历能力，匿名过滤使用当前投影。SA-PPR 按图子集和标签扩散，Leiden 按标签划分社区；`BETWEENNESS` 可直接计算子图中介中心性。`EXPLAIN` 统一报告精度与物化属性。
 - 检索预处理 Hook 可在索引准备前终止请求、切换精确搜索或开启文本召回。召回后编辑的 Payload 在本次检索中保留，`min_score` 同时约束扩散与最终返回分数。扩散偏置和 FISTA 点积使用补偿求和。Rust 的 `dpp_greedy` 和 `nmf_analyze_query` 以 `Result` 报告形状错误，直接调用者可用 `?` 传播。
 - 分批文档上传以 UUID 值识别重试。命名图 JSON 请求、检查点与 WAL 恢复统一支持 127 层元数据。Node Hook 保留方法接收者并允许观察型回调返回 `void`。HTTP 二进制向量请求接受媒体类型的大小写变体。
@@ -22,6 +26,10 @@
 ## English
 
 This page tracks development after 0.9.4. See the [0.9.4 release notes](0.9.4.md) for features, compatibility and upgrade instructions.
+
+- A named graph ID on an edge causes the CLI to reject the entire default-graph JSONL import and report the line number. JSON document commands apply the storage depth limit to the payload itself. A document search keeps the existing hot index available until its replacement has been built and candidate selection succeeds.
+- Text index memory estimates include hash table buckets and shared string allocations. Clearing the index releases its capacity. Reload checks each document length against its BM25 posting frequencies. Rust callers of `TextIndex::add_text`, `add_keyword`, and `planner::plan_match` can propagate invalid node IDs or malformed graph patterns with `?`.
+- Composite range queries select pages by node ID with bounded candidate storage. Deep prefix indexes use iterative traversal. Final search hook output respects both the score threshold and `top_k`.
 
 - Each TQL `RANK` applies its own vector, node binding and `TOP`. Node-valued `COALESCE` supports traversal, and implicit filters use the current projection. SA-PPR honors the graph subset and labels, Leiden uses the selected edge label, and `BETWEENNESS` computes subset betweenness. `EXPLAIN` reports consistent accuracy and materialization properties.
 - Pre-search hooks may abort, request exact search or enable text recall before index preparation. Post-recall payload edits persist within the request. The inclusive `min_score` threshold applies to expanded and final hits. Diffusion bias and FISTA use compensated dot products. The low-level Rust helpers `dpp_greedy` and `nmf_analyze_query` return `Result` for shape errors. Direct callers can propagate errors with `?`.

@@ -546,3 +546,41 @@ fn 批量建边在复制每行标签前检查写计划预算() {
         "{error:?}"
     );
 }
+
+#[test]
+fn 关键词目录覆盖存活分配并在清空时归还桶数组() {
+    let mut index = triviumdb::index::text::TextIndex::new();
+    measured(|| {
+        for word in 0..64 {
+            index.add_keyword(1, &format!("term{word}")).unwrap();
+        }
+        let live = METER.with(|meter| meter.get().1);
+        assert!(live > 0);
+        assert!(index.estimated_memory_bytes() >= live);
+        index.clear();
+        assert_eq!(METER.with(|meter| meter.get().1), 0);
+        assert_eq!(index.estimated_memory_bytes(), 0);
+    });
+}
+
+#[test]
+fn 复合范围单页的分配峰值小于一份完整候选目录() {
+    use triviumdb::filter::Filter;
+    use triviumdb::query::planner::plan_filter_with_limit;
+    use triviumdb::storage::memtable::MemTable;
+    let mut mt = MemTable::<f32>::new(1);
+    mt.set_auto_build_quiver(false);
+    const N: u64 = 4096;
+    for id in 1..=N {
+        mt.insert_with_id(id, &[1.], serde_json::json!({"tenant":"t","v":N-id}))
+            .unwrap();
+    }
+    mt.register_composite_property_index(&["tenant".into(), "v".into()]);
+    let filter = Filter::And(vec![
+        Filter::Eq("tenant".into(), "t".into()),
+        Filter::Gte("v".into(), 0.),
+    ]);
+    let (plan, peak) = measured(|| plan_filter_with_limit(&filter, Some(1), &mt));
+    assert_eq!(plan.candidates, [1]);
+    assert!(peak < N as usize * size_of::<u64>(), "候选分配峰值 {peak}");
+}

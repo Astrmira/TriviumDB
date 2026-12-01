@@ -445,11 +445,11 @@ fn 只读未加载句柄保持全部文件字节不变() {
 #[test]
 fn 关键词幂等且新增词查询自动刷新_同词支持多节点() {
     let mut index = TextIndex::new();
-    index.add_keyword(1, "Alpha");
-    index.add_keyword(1, "ALPHA");
+    index.add_keyword(1, "Alpha").unwrap();
+    index.add_keyword(1, "ALPHA").unwrap();
     assert_eq!(index.search_ac("alpha").unwrap().get(&1), Some(&1.));
-    index.add_keyword(2, "alpha");
-    index.add_keyword(2, "beta");
+    index.add_keyword(2, "alpha").unwrap();
+    index.add_keyword(2, "beta").unwrap();
     assert_eq!(index.search_ac("alpha").unwrap().len(), 2);
     assert_eq!(index.search_ac("beta").unwrap().get(&2), Some(&1.));
     index.remove_node(1);
@@ -489,16 +489,16 @@ fn 正文替换删除后的BM25等同独立词袋reference() {
         (1, vec!["alpha", "alpha", "苏晚"]),
         (2, vec!["beta", "gamma", "林川"]),
     ]);
-    index.add_text(1, "alpha alpha 苏晚");
-    index.add_text(2, "beta gamma 林川");
+    index.add_text(1, "alpha alpha 苏晚").unwrap();
+    index.add_text(2, "beta gamma 林川").unwrap();
     verify(&index, &documents);
-    index.add_text(1, "beta 苏晚");
+    index.add_text(1, "beta 苏晚").unwrap();
     documents.insert(1, vec!["beta", "苏晚"]);
     verify(&index, &documents);
     index.remove_node(2);
     documents.remove(&2);
     verify(&index, &documents);
-    index.add_text(1, "");
+    index.add_text(1, "").unwrap();
     documents.clear();
     verify(&index, &documents);
 }

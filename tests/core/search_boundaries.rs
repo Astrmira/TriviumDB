@@ -1313,3 +1313,31 @@ fn 预处理的配置决定本次文本召回() {
     let hits = db.search_hybrid(Some("needle"), None, &config).unwrap();
     assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1]);
 }
+
+#[test]
+fn 最终回调扩展结果仍服从分数和数量上限() {
+    struct Expand;
+    impl triviumdb::SearchHook for Expand {
+        fn on_post_search(
+            &self,
+            hits: &mut Vec<triviumdb::SearchHit>,
+            _: &mut triviumdb::HookContext,
+        ) {
+            let first = hits[0].clone();
+            hits[0].score = -1.;
+            hits.extend([first.clone(), first]);
+        }
+    }
+    let root = support::TestDir::new("hook_final_page");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(10, &[1., 0.], json!({})).unwrap();
+    db.set_hook(Expand).unwrap();
+    let hits = db.search(&[1., 0.], 1, 0, 0.).unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.id, hit.score))
+            .collect::<Vec<_>>(),
+        [(10, 1.)]
+    );
+    db.close().unwrap();
+}

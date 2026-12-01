@@ -666,6 +666,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     }
 
     expanded.retain(|hit| hit.score >= config.min_score);
+    expanded.truncate(config.top_k);
     let retained = if include_payload {
         cloned_hit_bytes(expanded.iter()).saturating_add(
             (expanded.capacity() - expanded.len()).saturating_mul(size_of::<SearchHit>()),

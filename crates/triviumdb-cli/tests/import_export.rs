@@ -54,7 +54,7 @@ fn 缺失的维护来源不会创建文件且重复边按身份计入回执() {
     );
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     let input = root.path().join("edges.jsonl");
-    let record = json!({"id":1,"vector":[1.0],"edges":[{"target":1,"label":"r","weight":1.0},{"target":1,"label":"r","weight":2.0}]});
+    let record = json!({"id":1,"vector":[1.0],"edges":[{"target":1,"label":"r","weight":1.0,"graph_id":null},{"target":1,"label":"r","weight":2.0}]});
     std::fs::write(&input, record.to_string()).unwrap();
     let result = tdb()
         .args(["import", missing, input.to_str().unwrap(), "--dim", "1"])
@@ -428,6 +428,13 @@ fn 导入预检失败保持节点边与全部持久化文件() {
             "TDB_NODE_ALREADY_EXISTS",
         ),
         (
+            vec![
+                json!({"id":1,"vector":[1,0]}),
+                json!({"id":2,"vector":[0,1],"edges":[{"target":1,"graph_id":"sales"}]}),
+            ],
+            "TDB_INVALID_INPUT",
+        ),
+        (
             vec![json!({"vector":[1,0],"edges":[{"target":999,"label":"missing"}]})],
             "TDB_NODE_NOT_FOUND",
         ),
@@ -454,6 +461,10 @@ fn 导入预检失败保持节点边与全部持久化文件() {
         assert!(output.stdout.is_empty());
         let error: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(error["code"], code);
+        if code == "TDB_INVALID_INPUT" {
+            assert_eq!(error["target"]["field"], "edges[0].graph_id");
+            assert!(error["message"].as_str().unwrap().contains("第 2 行"));
+        }
         assert_eq!(error["write"]["outcome"], "not_committed");
         assert_eq!(files(&path), before);
         let mut db = Database::<f32>::open_read_only(path.to_str().unwrap(), 2).unwrap();

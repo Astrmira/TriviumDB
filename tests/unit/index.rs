@@ -80,9 +80,9 @@ use triviumdb::index::text::TextIndex;
 #[test]
 fn text_bm25_基础检索() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello world");
-    idx.add_text(2, "hello rust programming");
-    idx.add_text(3, "goodbye world");
+    idx.add_text(1, "hello world").unwrap();
+    idx.add_text(2, "hello rust programming").unwrap();
+    idx.add_text(3, "goodbye world").unwrap();
     idx.build();
 
     let results = idx.search_bm25("hello", 1.5, 0.75);
@@ -93,7 +93,7 @@ fn text_bm25_基础检索() {
 #[test]
 fn text_bm25_空查询() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello");
+    idx.add_text(1, "hello").unwrap();
     idx.build();
 
     let results = idx.search_bm25("", 1.5, 0.75);
@@ -103,7 +103,7 @@ fn text_bm25_空查询() {
 #[test]
 fn text_bm25_无匹配() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello world");
+    idx.add_text(1, "hello world").unwrap();
     idx.build();
 
     let results = idx.search_bm25("xyz_no_match", 1.5, 0.75);
@@ -113,8 +113,8 @@ fn text_bm25_无匹配() {
 #[test]
 fn text_bm25_英文按词而非字符片段匹配() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "machine learning retrieval");
-    idx.add_text(2, "marine biology research");
+    idx.add_text(1, "machine learning retrieval").unwrap();
+    idx.add_text(2, "marine biology research").unwrap();
     idx.build();
 
     let results = idx.search_bm25("machine learning", 1.2, 0.75);
@@ -128,8 +128,8 @@ fn text_bm25_英文按词而非字符片段匹配() {
 #[test]
 fn text_bm25_中文保留二元组匹配() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "向量数据库检索");
-    idx.add_text(2, "天气预报服务");
+    idx.add_text(1, "向量数据库检索").unwrap();
+    idx.add_text(2, "天气预报服务").unwrap();
     idx.build();
 
     let results = idx.search_bm25("数据库", 1.2, 0.75);
@@ -140,9 +140,9 @@ fn text_bm25_中文保留二元组匹配() {
 #[test]
 fn text_ac_精准匹配() {
     let mut idx = TextIndex::new();
-    idx.add_keyword(1, "rust");
-    idx.add_keyword(2, "python");
-    idx.add_keyword(1, "database"); // 同一节点多个关键词
+    idx.add_keyword(1, "rust").unwrap();
+    idx.add_keyword(2, "python").unwrap();
+    idx.add_keyword(1, "database").unwrap(); // 同一节点多个关键词
     idx.build();
 
     let results = idx.search_ac("I love rust and database").unwrap();
@@ -153,7 +153,7 @@ fn text_ac_精准匹配() {
 #[test]
 fn text_ac_大小写不敏感() {
     let mut idx = TextIndex::new();
-    idx.add_keyword(1, "RUST");
+    idx.add_keyword(1, "RUST").unwrap();
     idx.build();
 
     let results = idx.search_ac("rust is great").unwrap();
@@ -163,8 +163,8 @@ fn text_ac_大小写不敏感() {
 #[test]
 fn text_clear_重置() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello");
-    idx.add_keyword(1, "hello");
+    idx.add_text(1, "hello").unwrap();
+    idx.add_keyword(1, "hello").unwrap();
     idx.build();
     idx.clear();
     idx.build();

@@ -328,6 +328,22 @@ fn imprecise_numeric_key(key: &[u8]) -> bool {
     };
     f64::from_bits(bits).abs() >= (1u64 << 53) as f64
 }
+fn smallest<K: Ord>(items: impl Iterator<Item = K>, limit: usize) -> Vec<K> {
+    let mut heap = std::collections::BinaryHeap::new();
+    if limit != 0 {
+        for item in items {
+            if heap.len() < limit {
+                heap.push(item);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && item < *worst
+            {
+                *worst = item;
+            }
+        }
+    }
+    heap.into_sorted_vec()
+}
+
 fn exact_range_bound(value: &Value) -> bool {
     value
         .as_f64()
@@ -1222,16 +1238,17 @@ impl PropertyIndexRegistry {
         Ok(Some(definition.0[..matched].to_vec()))
     }
 
-    pub fn composite_range_lookup(
-        &self,
+    pub(crate) fn composite_range_postings<'a>(
+        &'a self,
         equalities: &[(String, Value)],
         range_field: &str,
         op: Ordering,
         inclusive: bool,
         value: &Value,
-        descending: bool,
-        limit: Option<usize>,
-    ) -> Option<(Vec<String>, Vec<NodeId>)> {
+    ) -> Option<(
+        &'a [String],
+        impl Iterator<Item = (&'a [u8], &'a Vec<NodeId>)> + use<'a>,
+    )> {
         if !exact_range_bound(value)
             || equalities
                 .iter()
@@ -1257,13 +1274,12 @@ impl PropertyIndexRegistry {
             })
             .max_by_key(|(definition, _, _)| definition.0.len())?;
         let range_key = ordered_key(value)?;
-        let take = limit.unwrap_or(usize::MAX);
-        let mut matching = index
+        let prefix_len = prefix.len();
+        let matching = index
             .entries
-            .prefix_entries(&prefix)
-            .into_iter()
-            .filter_map(|(key, posting)| {
-                let suffix = &key[prefix.len()..];
+            .iter_prefix(&prefix)
+            .filter_map(move |(key, posting)| {
+                let suffix = &key[prefix_len..];
                 if suffix.len() < 4 {
                     return None;
                 }
@@ -1272,8 +1288,39 @@ impl PropertyIndexRegistry {
                 (encoded.first() == range_key.as_bytes().first()
                     && encoded_key_matches(encoded, range_key.as_bytes(), op, inclusive))
                 .then_some((encoded, posting))
-            })
-            .collect::<Vec<_>>();
+            });
+        Some((&definition.0, matching))
+    }
+
+    pub fn composite_range_lookup(
+        &self,
+        equalities: &[(String, Value)],
+        range_field: &str,
+        op: Ordering,
+        inclusive: bool,
+        value: &Value,
+        descending: bool,
+        limit: Option<usize>,
+    ) -> Option<(Vec<String>, Vec<NodeId>)> {
+        let (fields, postings) =
+            self.composite_range_postings(equalities, range_field, op, inclusive, value)?;
+        if let Some(count) = limit.filter(|&count| count < usize::MAX) {
+            // 公开范围 API 按键值排序，同键内按节点身份升序。
+            let pairs = postings.flat_map(|(key, ids)| ids.iter().map(move |&id| (key, id)));
+            let ids = if descending {
+                smallest(pairs.map(|(key, id)| (std::cmp::Reverse(key), id)), count)
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .collect()
+            } else {
+                smallest(pairs, count)
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .collect()
+            };
+            return Some((fields.to_vec(), ids));
+        }
+        let mut matching = postings.collect::<Vec<_>>();
         matching.sort_by(|left, right| left.0.cmp(right.0));
         if descending {
             matching.reverse();
@@ -1281,9 +1328,8 @@ impl PropertyIndexRegistry {
         let ids = matching
             .into_iter()
             .flat_map(|(_, posting)| posting.iter().copied())
-            .take(take)
             .collect();
-        Some((definition.0.clone(), ids))
+        Some((fields.to_vec(), ids))
     }
 
     pub fn register_ngram<I, P>(&mut self, field: &str, payloads: I) -> Result<()>
@@ -1517,17 +1563,7 @@ impl PropertyIndexRegistry {
             .iter_values(false, Some((key.0, op, inclusive)))
             .flatten()
             .copied();
-        let mut heap = std::collections::BinaryHeap::new();
-        for id in ids {
-            if heap.len() < limit {
-                heap.push(id);
-            } else if let Some(mut worst) = heap.peek_mut()
-                && id < *worst
-            {
-                *worst = id;
-            }
-        }
-        Some(heap.into_sorted_vec())
+        Some(smallest(ids, limit))
     }
 
     pub(crate) fn has_exact_ordered_index(&self, field: &str) -> bool {
