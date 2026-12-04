@@ -16,9 +16,10 @@ use axum::{
     routing::{delete, get, post},
 };
 use engine::{EngineConfig, EngineHandle};
+pub use protocol::ApiError;
 use protocol::{
-    ApiError, BatchGetRequest, BulkEdgeRecord, BulkNodeRecord, ConditionalMutationRequest,
-    DeleteManyRequest, ExecutePreparedRequest, HealthDetailsResponse, HealthResponse, IndexRequest,
+    BatchGetRequest, BulkEdgeRecord, BulkNodeRecord, ConditionalMutationRequest, DeleteManyRequest,
+    ExecutePreparedRequest, HealthDetailsResponse, HealthResponse, IndexRequest,
     IndexedLookupRequest, PrepareRequest, SubstringLookupRequest, TqlRequest, TransactionOperation,
     TransactionRequest, TransactionResponse, projection_columns,
 };

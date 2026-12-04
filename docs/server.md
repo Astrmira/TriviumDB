@@ -96,6 +96,8 @@ cargo build --release -p triviumdb-server
   --dim 1536
 ```
 
+> **更换镜像前检查旧数据卷**：从 0.8.9 升级至 0.9.3 或 0.9.4 时，先停服，保留整卷，用目标版本的[外部迁移工具](migration.md#构建与执行)将旧库迁移到新目录。挂载目标文件组，并把 `--database` 或 `TRIVIUMDB_DATABASE` 指向其中的 `database.tdb`。若仍指向旧库，Server 会以状态码 `1` 退出；可在 `docker logs <容器名>` 中查找 `TDB_MIGRATION_REQUIRED` 及来源、目标格式号。
+
 健康检查：
 
 ```bash

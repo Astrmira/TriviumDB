@@ -2866,3 +2866,56 @@ async fn 超时超出时钟范围时在打开数据库前拒绝启动() {
     assert_eq!(body["target"]["field"], "request_timeout");
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn 旧库启动失败时向运维报告一次性迁移入口和切换路径() {
+    use std::{fs, path::Path, process::Command};
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/release_090/f32/mmap/checkpoint");
+    let dir = tempfile::tempdir().unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+    }
+    for format in ["pretty", "json"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_triviumdb-server"))
+            .arg("--database")
+            .arg(dir.path().join("sample.tdb"))
+            .args([
+                "--dim",
+                "2",
+                "--listen",
+                "127.0.0.1:0",
+                "--log-format",
+                format,
+            ])
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        let first = stderr.lines().next().expect("缺少迁移诊断");
+        if format == "pretty" {
+            assert!(first.starts_with("TDB_MIGRATION_REQUIRED"), "{stderr}");
+            assert!(first.contains("scripts/migrate.py"), "{stderr}");
+        } else {
+            let diagnostic: Value = serde_json::from_str(first).unwrap();
+            assert_eq!(diagnostic["code"], "TDB_MIGRATION_REQUIRED");
+            assert_eq!(diagnostic["details"]["component"], "database");
+            assert_eq!(diagnostic["details"]["found"], 10);
+            assert_eq!(
+                diagnostic["details"]["current"],
+                triviumdb::storage::file_format::CURRENT_VERSION
+            );
+            assert_eq!(
+                diagnostic["details"]["migration_entrypoint"],
+                "scripts/migrate.py"
+            );
+        }
+        assert!(
+            first.contains("TRIVIUMDB_DATABASE") && first.contains("database.tdb"),
+            "{stderr}"
+        );
+    }
+}

@@ -2,7 +2,7 @@ use clap::{Parser, ValueEnum};
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tracing_subscriber::EnvFilter;
 use triviumdb::database::{Config, StorageMode};
-use triviumdb_server::{ServerConfig, build_app_with_shutdown};
+use triviumdb_server::{ApiError, ServerConfig, build_app_with_shutdown};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum LogFormat {
@@ -76,14 +76,35 @@ struct Arguments {
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run().await {
-        eprintln!("服务运行失败 (Server failed): {error:?}");
+    let arguments = Arguments::parse();
+    let log_format = arguments.log_format;
+    if let Err(error) = run(arguments).await {
+        if let Some((detail, details)) = error
+            .downcast_ref::<ApiError>()
+            .and_then(ApiError::migration_diagnostic)
+        {
+            let action = "停服并保留完整数据卷，用目标版本的工具迁移到新目录，再将 --database 或 TRIVIUMDB_DATABASE 指向新目录中的 database.tdb 并重启。(Stop the service, keep the entire data volume, migrate into a new directory with the target release's tool, then point --database or TRIVIUMDB_DATABASE to database.tdb in that directory and restart.)";
+            match log_format {
+                LogFormat::Pretty => eprintln!("TDB_MIGRATION_REQUIRED: {detail}. {action}"),
+                LogFormat::Json => eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "level": "ERROR",
+                        "code": "TDB_MIGRATION_REQUIRED",
+                        "message": detail,
+                        "details": details,
+                        "action": action
+                    })
+                ),
+            }
+        } else {
+            eprintln!("服务运行失败 (Server failed): {error:?}");
+        }
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments = Arguments::parse();
+async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     match arguments.log_format {
         LogFormat::Pretty => tracing_subscriber::fmt().with_env_filter(filter).init(),

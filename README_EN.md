@@ -32,7 +32,7 @@
 
 The **0.9.4** stable release adds single and batch ID-only search, an independent QuIVer rerank budget, and overlapping keyword matches. It also improves TQL bindings, snapshot publication, and WAL recovery. See the [bilingual release notes](docs/changes/0.9.4.md) for installation and upgrade instructions.
 
-The [SDK contract inventory](docs/sdk-contract.md) describes supported interfaces. The [external migration tool](docs/migration.md) upgrades historical disk formats.
+The [SDK contract inventory](docs/sdk-contract.md) describes supported interfaces. **If your deployment uses a 0.8.9 data volume, complete the [one-time migration](docs/migration.md#构建与执行) before switching images.**
 
 See [QuIVer applicability](#quiver-applicability) for vector workload selection and exact-search entry points.
 
@@ -259,7 +259,9 @@ Use as a library dependency:
 cargo add triviumdb@0.9.4
 ```
 
-Current-format databases from 0.9.3 and both 0.9.4 betas open directly. If opening returns `TDB_MIGRATION_REQUIRED`, follow the [external migration guide](docs/migration.md) to create and verify a destination database.
+Current-format databases from 0.9.3 and both 0.9.4 betas open directly.
+
+> **Upgrading from 0.8.9**. Stop the service and keep the entire data volume. Databases written by 0.8.9 use format 9. Releases 0.9.3 and 0.9.4 use format 15. Before switching images, use the target release's migration tool to migrate the old database into a new directory. Point the service at `database.tdb` in that directory and restart. Opening the old database directly returns `TDB_MIGRATION_REQUIRED`. [Migration steps](docs/migration.md#构建与执行)
 
 To add a management frontend to an embedded application, follow [Console host integration](docs/embedded-console.md) to reuse the same instance and file lock. The existing HTML still needs frontend-owned transport adaptation; the resource bundle declares that requirement and its CDN dependencies.
 

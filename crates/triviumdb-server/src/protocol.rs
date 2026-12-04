@@ -376,6 +376,11 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    /// 普通打开遇到旧磁盘格式时，返回内核的迁移说明与格式字段。
+    pub fn migration_diagnostic(&self) -> Option<(&str, &serde_json::Value)> {
+        (self.code == "TDB_MIGRATION_REQUIRED").then_some((&self.detail, &self.details))
+    }
+
     pub(crate) fn is_committed(&self) -> bool {
         self.write
             .is_some_and(|write| write.outcome == triviumdb::error::WriteOutcome::Committed)
