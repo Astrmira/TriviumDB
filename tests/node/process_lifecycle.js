@@ -96,6 +96,12 @@ async function child(mode, directory) {
   }
   if (mode === 'wal-replay' || mode === 'checkpoint-open') {
     sample(db, directory, mode)
+    if (mode === 'checkpoint-open') {
+      const query = Array.from({ length: DIM }, (_, axis) => (axis + 1) / DIM)
+      const { context } = db.searchWithContext(query, { topK: 1, exact: true })
+      assert.equal(context.observations.mmap_vector_bytes, NODES * DIM * Float32Array.BYTES_PER_ELEMENT,
+        '检查点重开应映射全部原始向量')
+    }
     validate(db)
     db.close()
     globalThis.closedDatabase = db
@@ -218,7 +224,7 @@ async function main() {
     await launch('checkpoint-open', wal)
     const checkpoint = JSON.parse(fs.readFileSync(path.join(wal, 'checkpoint-open.json'), 'utf8'))
     assert.equal(replay.estimated, fresh.estimated, 'WAL 恢复后的逻辑堆结构应与原会话相同')
-    assert(checkpoint.estimated < NODES * DIM * 4, '检查点重开应保持原始向量映射')
+    assert(checkpoint.estimated < replay.estimated, '重开映射检查点应比在堆中恢复 WAL 使用更少内存')
     const indexed = path.join(root, 'quiver')
     await launch('quiver-seed', indexed)
     await launch('quiver-open', indexed)
