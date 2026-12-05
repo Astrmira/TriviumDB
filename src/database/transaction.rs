@@ -247,8 +247,10 @@ pub(crate) fn replay_entry<T: VectorType>(
         } => {
             let snapshot = snapshot
                 .map(|raw| {
-                    serde_json::from_str::<crate::named_graph::NamedGraphSnapshot>(&raw)
-                        .map_err(crate::storage::named_graphs::corrupt)
+                    crate::named_graph::decode_record::<crate::named_graph::NamedGraphSnapshot>(
+                        raw.as_bytes(),
+                    )
+                    .map_err(crate::storage::named_graphs::corrupt)
                 })
                 .transpose()?;
             mt.named_graphs
@@ -1132,10 +1134,27 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                     .saturating_add(crate::storage::payload_store::estimate_json_memory(value));
             }
         }
+        let writes = ops.iter().filter_map(|op| match op {
+            TxOp::InsertWithId { id, payload, .. } | TxOp::UpdatePayload { id, payload } => {
+                Some((*id, payload))
+            }
+            _ => None,
+        });
+        estimated_bytes = estimated_bytes.saturating_add(
+            mt.property_indexes()
+                .estimate_ngram_writes(writes, |bytes| mt.reserve_instance_workspace(bytes))?,
+        );
         if let Some(receipt) = &receipt {
             estimated_bytes = estimated_bytes
                 .saturating_add(mt.editing.additional_bytes(receipt).saturating_mul(3));
         }
+        let mut decode_peak = 0;
+        for op in &ops {
+            if let TxOp::Delete { id } = op {
+                decode_peak = decode_peak.max(mt.delete_decode_bytes(*id)?);
+            }
+        }
+        estimated_bytes = estimated_bytes.saturating_add(decode_peak);
         let current_bytes = mt.estimated_memory_bytes();
         if self.memory_limit > 0
             && current_bytes.saturating_add(estimated_bytes) > self.memory_limit
@@ -1156,6 +1175,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             self.memory_limit,
             estimated_bytes.saturating_add(unique_delta.workspace_bytes()),
         )?;
+        let _decode_workspace = self.resource_runtime.reserve_workspace(decode_peak)?;
         mt.reserve_unique_delta(&unique_delta)?;
         drop(unique_changes);
         mt.reserve_text_deletes(delete_count)?;
@@ -1184,7 +1204,11 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                         .transpose()
                         .map_err(|error| TriviumError::InvalidInput(error.to_string()))?;
                     if let Some(raw) = &snapshot {
-                        validate_transaction_json(raw)?;
+                        crate::named_graph::decode_record::<crate::named_graph::NamedGraphSnapshot>(
+                            raw.as_bytes(),
+                        ).map_err(|error| TriviumError::InvalidInput(format!(
+                            "命名图日志无法解码 (Named graph WAL record cannot be decoded): {error}"
+                        )))?;
                     }
                     wal_entries.push(WalEntry::NamedGraph {
                         graph_id: graph_id.clone(),
@@ -1341,7 +1365,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                             .upsert_edge(src, dst, label, weight, metadata)?;
                     }
                     TxOp::Delete { id } => {
-                        application.mt.delete(id)?;
+                        application.mt.delete_reserved(id)?;
                     }
                     TxOp::Unlink { src, dst } => {
                         application.mt.unlink(src, dst)?;

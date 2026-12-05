@@ -850,3 +850,37 @@ fn 整数质心在平均后舍入且零轮保留单节点社区() {
     );
     db.close().unwrap();
 }
+
+#[test]
+fn 平行边各自贡献最短路径并保持子图与全图中心性() {
+    use triviumdb::graph::subset::{subset_betweenness, subset_betweenness_parallel};
+    let mut graph = MemTable::<f32>::new(1);
+    for id in 1..=4 {
+        graph
+            .raw_insert(id, &[1.], serde_json::Value::Null)
+            .unwrap();
+    }
+    for (a, b, label) in [
+        (1, 2, "a"),
+        (1, 2, "b"),
+        (1, 3, "a"),
+        (2, 4, "a"),
+        (3, 4, "a"),
+    ] {
+        graph.link(a, b, label.into(), 1.).unwrap();
+    }
+    let members = graph.active_node_ids().collect();
+    let whole = betweenness_centrality(&graph, None, None);
+    let serial = subset_betweenness(&graph, &members, None, None, 100).unwrap();
+    let parallel = subset_betweenness_parallel(&graph, &members, None, None, 100).unwrap();
+    for scores in [
+        whole,
+        serial.scores.into_iter().collect(),
+        parallel.scores.into_iter().collect(),
+    ] {
+        assert_eq!(scores.len(), 4);
+        for (id, expected) in [(1, 0.), (2, 1. / 9.), (3, 1. / 18.), (4, 0.)] {
+            assert!((scores[&id] - expected).abs() < 1e-14);
+        }
+    }
+}

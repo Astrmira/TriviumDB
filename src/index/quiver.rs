@@ -576,14 +576,27 @@ impl ConcurrentFlatAdj {
     }
 
     fn freeze_into_flat(self, dst: &mut FlatAdj) {
+        self.freeze_checked(dst, || Ok::<_, std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {});
+    }
+    fn freeze_checked<E>(
+        self,
+        dst: &mut FlatAdj,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
         dst.data.clear();
         dst.data.reserve(self.data.len());
-        for cell in self.data.iter() {
-            unsafe {
-                dst.data.push(*cell.get());
+        for chunk in self.data.chunks(4096) {
+            check()?;
+            for cell in chunk {
+                // SAFETY：构图线程已完成，消费 self 后独占对齐的 u32 单元；复制值不转移指针。
+                unsafe {
+                    dst.data.push(*cell.get());
+                }
             }
         }
         dst.stride = self.stride;
+        Ok(())
     }
 }
 
@@ -1688,13 +1701,15 @@ impl QuIVer {
 
         let limit = max_samples.clamp(2, 256);
         let candidate_slots = sample_slots(self, candidate_ids, limit);
-        let all_ids = self
-            .ids
-            .iter()
-            .copied()
-            .filter(|id| self.id_to_internal.contains_key(id))
+        // 按物理槽位分层抽样；采样落在墓碑上时跳过，活跃样本不足则不使用密度统计。
+        let samples = limit.min(self.n);
+        if samples < 2 {
+            return None;
+        }
+        let global_slots = (0..samples)
+            .map(|i| ((i as u128 * (self.n - 1) as u128) / (samples - 1) as u128) as usize)
+            .filter(|slot| !self.tombstones[*slot])
             .collect::<Vec<_>>();
-        let global_slots = sample_slots(self, &all_ids, limit);
         let candidate_mean = mean_adjacent_distance(self, &candidate_slots)?;
         let global_mean = mean_adjacent_distance(self, &global_slots)?;
         if global_mean <= f64::EPSILON {
@@ -2087,7 +2102,8 @@ impl QuIVer {
         ids: &[u64],
         slot_idxs: &[usize],
         store: Bq2Store,
-    ) {
+        control: &crate::query::tql_executor::QueryControl,
+    ) -> crate::Result<()> {
         self.corrected_sm = None;
         self.default_sm = None;
         let n = ids.len();
@@ -2095,13 +2111,16 @@ impl QuIVer {
         assert_eq!(slot_idxs.len(), n);
         assert_eq!(store.len(), n, "Bq2Store 长度必须与 ids 长度一致");
         if n == 0 {
-            return;
+            return Ok(());
         }
 
         // 直接使用外部 store，不做内部编码
         let mut lcg: u64 = 12345;
         let mut levels = Vec::with_capacity(n);
-        for _ in 0..n {
+        for i in 0..n {
+            if i % 256 == 0 {
+                control.check()?;
+            }
             levels.push(self.random_level(&mut lcg) as u8);
         }
 
@@ -2113,6 +2132,9 @@ impl QuIVer {
         self.slot_indices.extend_from_slice(slot_idxs);
         self.id_to_internal.clear();
         for (i, &id) in ids.iter().enumerate() {
+            if i % 256 == 0 {
+                control.check()?;
+            }
             self.id_to_internal.insert(id, i as u32);
         }
         self.tombstones = vec![false; n];
@@ -2147,27 +2169,36 @@ impl QuIVer {
         for round in 0..rounds {
             let start = round * chunk;
             let end = ((round + 1) * chunk).min(n);
-            (start..end).into_par_iter().for_each(|i| {
-                let prof = profile.enabled;
-                let t_bs = if prof { Some(Instant::now()) } else { None };
-                let mut visited = Bitset::new(n);
-                if let Some(t) = t_bs {
-                    profile.add(&profile.bitset_ns, t.elapsed().as_nanos() as u64);
-                }
-                view.connect_node(i as u32, &mut visited);
-            });
+            (start..end)
+                .into_par_iter()
+                .try_for_each(|i| -> crate::Result<()> {
+                    control.check()?;
+                    let prof = profile.enabled;
+                    let t_bs = if prof { Some(Instant::now()) } else { None };
+                    let mut visited = Bitset::new(n);
+                    if let Some(t) = t_bs {
+                        profile.add(&profile.bitset_ns, t.elapsed().as_nanos() as u64);
+                    }
+                    view.connect_node(i as u32, &mut visited);
+                    Ok(())
+                })?;
         }
         // 最终剪枝保留跨签名出口，避免同码近邻占满名额后封闭入口所在的簇。
         (0..n as u32)
             .into_par_iter()
-            .for_each(|node| view.final_prune(node));
+            .try_for_each(|node| -> crate::Result<()> {
+                control.check()?;
+                view.final_prune(node);
+                Ok(())
+            })?;
         profile.report(
             t_build.elapsed().as_secs_f64(),
             rayon::current_num_threads(),
         );
 
-        concurrent_adj.freeze_into_flat(&mut self.layer0);
-        self.repair_layer0_connectivity();
+        concurrent_adj.freeze_checked(&mut self.layer0, || control.check())?;
+        self.repair_connectivity_checked(|| control.check())?;
+        Ok(())
     }
 
     /// 批量并行构图，统一使用有界邻接表、延迟反向剪枝及连通性保护。

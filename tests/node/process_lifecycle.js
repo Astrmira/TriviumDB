@@ -65,7 +65,9 @@ function compileGate(directory) {
     pub extern "C" fn trivium_hook_abi_version() -> u32 { 2 }
     #[no_mangle]
     pub extern "C" fn trivium_hook_invoke_v2(stage: u32, _: *const f32, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
-      if stage == 1 {
+      // 自定义召回在持有查询读锁时执行，此处阻塞才能验证维护写锁延期。
+      const CUSTOM_RECALL: u32 = 2;
+      if stage == CUSTOM_RECALL {
         if std::fs::write(${JSON.stringify(entered)}, b"1").is_err() { return 91; }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !std::path::Path::new(${JSON.stringify(release)}).exists() {
@@ -96,6 +98,12 @@ async function child(mode, directory) {
   }
   if (mode === 'wal-replay' || mode === 'checkpoint-open') {
     sample(db, directory, mode)
+    if (mode === 'checkpoint-open') {
+      const query = Array.from({ length: DIM }, (_, axis) => (axis + 1) / DIM)
+      const { context } = db.searchWithContext(query, { topK: 1, exact: true })
+      assert.equal(context.observations.mmap_vector_bytes, NODES * DIM * Float32Array.BYTES_PER_ELEMENT,
+        '检查点重开应映射全部原始向量')
+    }
     validate(db)
     db.close()
     globalThis.closedDatabase = db
@@ -218,7 +226,7 @@ async function main() {
     await launch('checkpoint-open', wal)
     const checkpoint = JSON.parse(fs.readFileSync(path.join(wal, 'checkpoint-open.json'), 'utf8'))
     assert.equal(replay.estimated, fresh.estimated, 'WAL 恢复后的逻辑堆结构应与原会话相同')
-    assert(checkpoint.estimated < NODES * DIM * 4, '检查点重开应保持原始向量映射')
+    assert(checkpoint.estimated < replay.estimated, '重开映射检查点应比在堆中恢复 WAL 使用更少内存')
     const indexed = path.join(root, 'quiver')
     await launch('quiver-seed', indexed)
     await launch('quiver-open', indexed)

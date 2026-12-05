@@ -24,23 +24,30 @@ pub(crate) fn checkpoint(control: &crate::query::tql_executor::QueryControl) -> 
     control.check()
 }
 
+fn check_dimension(expected: usize, got: usize) -> crate::Result<()> {
+    if expected != got {
+        return Err(crate::TriviumError::DimensionMismatch { expected, got });
+    }
+    Ok(())
+}
+
 /// 有限 f32 分量先扩宽再相乘，保留抵消后的余项。
 #[inline]
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+pub fn dot(a: &[f32], b: &[f32]) -> crate::Result<f32> {
+    check_dimension(a.len(), b.len())?;
     let mut acc = crate::vector::CompensatedDot::default();
     for (&x, &y) in a.iter().zip(b) {
         let product = f64::from(x) * f64::from(y);
         if !product.is_finite() {
-            return a
+            return Ok(a
                 .iter()
                 .zip(b)
                 .map(|(&x, &y)| f64::from(x) * f64::from(y))
-                .sum::<f64>() as f32;
+                .sum::<f64>() as f32);
         }
         acc.add(product);
     }
-    acc.value() as f32
+    Ok(acc.value() as f32)
 }
 
 /// L2 范数
@@ -51,14 +58,16 @@ pub fn l2_norm(v: &[f32]) -> f32 {
 
 /// 向量减法: a - b
 #[inline]
-pub fn vec_sub(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x - y).collect()
+pub fn vec_sub(a: &[f32], b: &[f32]) -> crate::Result<Vec<f32>> {
+    check_dimension(a.len(), b.len())?;
+    Ok(a.iter().zip(b.iter()).map(|(&x, &y)| x - y).collect())
 }
 
 /// 向量加法: a + b
 #[inline]
-pub fn vec_add(a: &[f32], b: &[f32]) -> Vec<f32> {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x + y).collect()
+pub fn vec_add(a: &[f32], b: &[f32]) -> crate::Result<Vec<f32>> {
+    check_dimension(a.len(), b.len())?;
+    Ok(a.iter().zip(b.iter()).map(|(&x, &y)| x + y).collect())
 }
 
 /// 标量乘法: s * v
@@ -67,18 +76,25 @@ pub fn vec_scale(v: &[f32], s: f32) -> Vec<f32> {
     v.iter().map(|&x| x * s).collect()
 }
 
-/// 矩阵-向量乘法: M (m×m) @ v (m,) -> (m,)
+/// 矩阵-向量乘法: M (rows×cols) @ v (cols,) -> (rows,)
 /// M 以行优先 flat array 存储
 #[inline]
-pub fn mat_vec_mul(m_flat: &[f32], rows: usize, cols: usize, v: &[f32]) -> Vec<f32> {
-    debug_assert_eq!(m_flat.len(), rows * cols);
-    debug_assert_eq!(v.len(), cols);
-    (0..rows)
-        .map(|i| {
-            let row = &m_flat[i * cols..(i + 1) * cols];
-            dot(row, v)
-        })
-        .collect()
+pub fn mat_vec_mul(m_flat: &[f32], rows: usize, cols: usize, v: &[f32]) -> crate::Result<Vec<f32>> {
+    let size = rows.checked_mul(cols).ok_or_else(|| {
+        crate::TriviumError::InvalidInput("矩阵尺寸溢出 (Matrix dimensions overflow)".into())
+    })?;
+    check_dimension(size, m_flat.len())?;
+    check_dimension(cols, v.len())?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(rows)
+        .map_err(|e| crate::TriviumError::CapacityAllocationFailed {
+            reason: e.to_string(),
+        })?;
+    for i in 0..rows {
+        result.push(dot(&m_flat[i * cols..(i + 1) * cols], v)?);
+    }
+    Ok(result)
 }
 
 /// soft threshold (近端算子 for L1): sign(x) * max(|x| - t, 0)
@@ -155,10 +171,11 @@ fn fista_wide<E>(
 
     // 先扩宽分量再相乘，使极大和极小的有限输入共用同一个求解过程。
     let wide_dot = |left: &[f32], right: &[f32]| -> f64 {
-        left.iter()
-            .zip(right)
-            .map(|(&x, &y)| f64::from(x) * f64::from(y))
-            .sum()
+        crate::vector::sum_products(
+            left.iter()
+                .zip(right)
+                .map(|(&x, &y)| f64::from(x) * f64::from(y)),
+        )
     };
     let mut gram = vec![0.0; m * m];
     for i in 0..m {
@@ -188,7 +205,8 @@ fn fista_wide<E>(
     for _ in 0..max_iter {
         check()?;
         for (i, row) in gram.chunks_exact(m).enumerate() {
-            let projected: f64 = row.iter().zip(&y).map(|(g, v)| g * v).sum();
+            let projected: f64 =
+                crate::vector::sum_products(row.iter().zip(&y).map(|(g, v)| g * v));
             let step = y[i] + (target[i] - projected) / lip;
             next[i] = (step.abs() - threshold).max(0.0).copysign(step);
         }
@@ -222,15 +240,18 @@ pub fn dpp_greedy(
     scores: &[f32],    // (N,)
     k: usize,
     quality_weight: f32,
-) -> Vec<usize> {
+) -> crate::Result<Vec<usize>> {
+    check_dimension(vecs.len(), scores.len())?;
+    if let Some(first) = vecs.first() {
+        for row in vecs {
+            check_dimension(first.len(), row.len())?;
+        }
+    }
     let scores = scores
         .iter()
         .map(|&score| f64::from(score))
         .collect::<Vec<_>>();
-    dpp_greedy_wide(vecs, &scores, k, quality_weight, || {
-        Ok::<(), std::convert::Infallible>(())
-    })
-    .unwrap_or_else(|never| match never {})
+    dpp_greedy_wide(vecs, &scores, k, quality_weight, || Ok(()))
 }
 
 pub(crate) fn dpp_greedy_wide<E>(
@@ -549,7 +570,17 @@ pub fn nmf_analyze_query(
     h_flat: &[f32], // (k, d)
     k: usize,
     d: usize,
-) -> (f32, usize, f32, Vec<f32>) {
+) -> crate::Result<(f32, usize, f32, Vec<f32>)> {
+    check_dimension(d, query.len())?;
+    let cells = k.checked_mul(d).ok_or_else(|| {
+        crate::TriviumError::InvalidInput("矩阵尺寸溢出 (Matrix dimensions overflow)".into())
+    })?;
+    check_dimension(cells, h_flat.len())?;
+    if d == 0 || k == 0 {
+        return Err(crate::TriviumError::InvalidInput(
+            "主题数与维度必须为正 (Topic count and dimension must be positive)".into(),
+        ));
+    }
     let q_abs: Vec<f64> = query.iter().map(|&x| f64::from(x).abs()).collect();
     let mut raw_scores = vec![0.0f64; k];
     for (ki, score) in raw_scores.iter_mut().enumerate() {
@@ -601,5 +632,5 @@ pub fn nmf_analyze_query(
         f32::from(diff > 0.0)
     };
 
-    (semantic_depth, topic_coverage, novelty, q_topics)
+    Ok((semantic_depth, topic_coverage, novelty, q_topics))
 }

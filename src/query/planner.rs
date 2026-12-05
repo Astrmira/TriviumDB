@@ -109,36 +109,40 @@ pub fn plan_filter_with_limit<T: VectorType>(
     limit: Option<usize>,
     mt: &MemTable<T>,
 ) -> NodeAccessPlan {
+    try_plan_filter(filter, limit, mt, &mut None, |bytes| {
+        mt.reserve_instance_workspace(bytes)
+    })
+    .unwrap_or_else(|_| NodeAccessPlan {
+        // 独立规划只描述访问路径，执行器在扫描时重新准入。
+        access_path: AccessPath::FullNodeScan,
+        estimated_rows: mt.node_count(),
+        candidates: Vec::new(),
+    })
+}
+
+pub(super) fn try_plan_filter<T: VectorType, L>(
+    filter: &Filter,
+    limit: Option<usize>,
+    mt: &MemTable<T>,
+    page_lease: &mut Option<L>,
+    admit: impl FnMut(usize) -> crate::Result<L>,
+) -> crate::Result<NodeAccessPlan> {
     if let Some(plan) = constant_filter_plan(filter, mt, limit.is_none()) {
-        return plan;
+        return Ok(plan);
     }
     if let Filter::Eq(field, value) = filter
         && let Some(candidates) = mt.find_by_property_index_limit(field, value, limit)
     {
-        return NodeAccessPlan {
+        return Ok(NodeAccessPlan {
             access_path: AccessPath::PropertyIndex {
                 field: field.clone(),
             },
             estimated_rows: candidates.len(),
             candidates,
-        };
+        });
     }
-    if let Some((field, op, inclusive, value)) = ordered_range(filter)
-        && let Some((fields, candidates)) = mt.find_by_composite_property_range(
-            &filter_equalities(filter),
-            field,
-            op,
-            inclusive,
-            &value,
-            false,
-            None,
-        )
-    {
-        return NodeAccessPlan {
-            access_path: AccessPath::CompositePropertyIndex { fields },
-            estimated_rows: candidates.len(),
-            candidates,
-        };
+    if let Some(plan) = composite_range_plan(filter, limit, mt, page_lease, admit)? {
+        return Ok(plan);
     }
     if let Some((field, op, inclusive, value)) = ordered_range(filter)
         && let Some(candidates) = if let Some(limit) =
@@ -150,21 +154,98 @@ pub fn plan_filter_with_limit<T: VectorType>(
             mt.find_by_property_range(field, op, inclusive, &value, false, None)
         }
     {
-        return NodeAccessPlan {
+        return Ok(NodeAccessPlan {
             access_path: AccessPath::OrderedPropertyIndex {
                 field: field.to_owned(),
                 descending: false,
             },
             estimated_rows: candidates.len(),
             candidates,
-        };
+        });
     }
     // 保留全部索引路径，只让扫描兜底按需物化，避免先收集整库 ID 再丢弃。
-    plan_filter_impl(filter, mt, limit.is_none())
+    Ok(plan_filter_impl(filter, mt, limit.is_none()))
+}
+
+/// 按实体身份选页。复合键中数值等值会合并整数和浮点表示，残余条件在截断前复核。
+fn composite_range_plan<T: VectorType, L>(
+    filter: &Filter,
+    limit: Option<usize>,
+    mt: &MemTable<T>,
+    page_lease: &mut Option<L>,
+    mut admit: impl FnMut(usize) -> crate::Result<L>,
+) -> crate::Result<Option<NodeAccessPlan>> {
+    let Some((field, op, inclusive, value)) = ordered_range(filter) else {
+        return Ok(None);
+    };
+    let equalities = filter_equalities(filter);
+    let Some((fields, postings)) =
+        mt.property_indexes()
+            .composite_range_postings(&equalities, field, op, inclusive, &value)
+    else {
+        return Ok(None);
+    };
+
+    // 精确覆盖要求所有等值都属于编码前缀，且整棵谓词仅出现一个范围条件。
+    fn covered_ranges(filter: &Filter, prefix: &[String]) -> Option<usize> {
+        match filter {
+            Filter::And(parts) => parts.iter().map(|part| covered_ranges(part, prefix)).sum(),
+            Filter::Eq(key, value) if !value.is_number() && prefix.contains(key) => Some(0),
+            other => ordered_range(other).map(|_| 1),
+        }
+    }
+    let limit = limit.unwrap_or(usize::MAX);
+    let verify =
+        limit < mt.node_count() && covered_ranges(filter, &fields[..fields.len() - 1]) != Some(1);
+    let mut page = std::collections::BinaryHeap::new();
+    if limit > 0 {
+        for (_, posting) in postings {
+            for &id in posting {
+                crate::request::check_current()?;
+                if page.len() == limit && page.peek().is_some_and(|&worst| id >= worst) {
+                    continue;
+                }
+                if verify {
+                    let _decode = admit(mt.payload_query_peak(id)?)?;
+                    if !mt
+                        .try_get_payload(id)?
+                        .is_some_and(|payload| filter.matches(&payload))
+                    {
+                        continue;
+                    }
+                }
+                if page.len() == limit {
+                    *page.peek_mut().expect("页面已有候选") = id;
+                    continue;
+                }
+                if page.len() == page.capacity() {
+                    let growth = page.capacity().max(1).min(limit - page.len());
+                    // 扩容可能同时持有新旧缓冲，取得新凭证后再归还旧容量。
+                    let next = admit((page.len() + growth).saturating_mul(size_of::<NodeId>()))?;
+                    page.try_reserve_exact(growth).map_err(|_| {
+                        crate::TriviumError::CapacityAllocationFailed {
+                            reason:
+                                "复合范围候选分配失败 (Composite range candidate allocation failed)"
+                                    .into(),
+                        }
+                    })?;
+                    *page_lease = Some(next);
+                }
+                page.push(id);
+            }
+        }
+    }
+    Ok(Some(NodeAccessPlan {
+        access_path: AccessPath::CompositePropertyIndex {
+            fields: fields.to_vec(),
+        },
+        estimated_rows: page.len(),
+        candidates: page.into_sorted_vec(),
+    }))
 }
 
 pub fn plan_filter<T: VectorType>(filter: &Filter, mt: &MemTable<T>) -> NodeAccessPlan {
-    constant_filter_plan(filter, mt, true).unwrap_or_else(|| plan_filter_impl(filter, mt, true))
+    plan_filter_with_limit(filter, None, mt)
 }
 
 fn plan_filter_impl<T: VectorType>(
@@ -183,37 +264,6 @@ fn plan_filter_impl<T: VectorType>(
             candidates,
         };
     }
-    if let Some((field, op, inclusive, value)) = ordered_range(filter)
-        && let Some((fields, candidates)) = mt.find_by_composite_property_range(
-            &filter_equalities(filter),
-            field,
-            op,
-            inclusive,
-            &value,
-            false,
-            None,
-        )
-    {
-        return NodeAccessPlan {
-            access_path: AccessPath::CompositePropertyIndex { fields },
-            estimated_rows: candidates.len(),
-            candidates,
-        };
-    }
-    if let Some((field, op, inclusive, value)) = ordered_range(filter)
-        && let Some(candidates) =
-            mt.find_by_property_range(field, op, inclusive, &value, false, None)
-    {
-        return NodeAccessPlan {
-            access_path: AccessPath::OrderedPropertyIndex {
-                field: field.to_owned(),
-                descending: false,
-            },
-            estimated_rows: candidates.len(),
-            candidates,
-        };
-    }
-
     let equalities = filter_equalities(filter);
     if let Some((fields, candidates)) = mt.find_by_composite_property_index(&equalities) {
         return NodeAccessPlan {
@@ -295,7 +345,8 @@ pub fn plan_match<T: VectorType>(
     pattern: &TqlPattern,
     mt: &MemTable<T>,
     optional: bool,
-) -> MatchPlan {
+) -> crate::Result<MatchPlan> {
+    super::tql_executor::validate_pattern(pattern)?;
     let mut plan = plan_match_scan(pattern, mt, optional, true);
     if matches!(
         plan.access_path,
@@ -303,7 +354,7 @@ pub fn plan_match<T: VectorType>(
     ) {
         plan.candidates = mt.all_node_ids();
     }
-    plan
+    Ok(plan)
 }
 
 pub(crate) fn plan_match_scan<T: VectorType>(

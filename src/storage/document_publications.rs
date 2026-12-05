@@ -86,6 +86,7 @@ pub(crate) struct Upload {
 #[derive(Clone, Default)]
 pub(crate) struct PublicationStore {
     pub uploads: rpds::RedBlackTreeMapSync<String, Arc<Upload>>,
+    legacy_ids: rpds::RedBlackTreeMapSync<uuid::Uuid, rpds::RedBlackTreeSetSync<String>>,
     by_document: rpds::RedBlackTreeMapSync<u64, rpds::RedBlackTreeSetSync<String>>,
     pending: usize,
     bytes: usize,
@@ -190,16 +191,36 @@ impl PublicationStore {
         }
         Ok(maximum)
     }
+    pub(crate) fn find_upload(&self, id: &str) -> Result<Option<&Upload>> {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| conflict("upload_id"))?;
+        let canonical = uuid.to_string();
+        let exact = self.uploads.get(&canonical);
+        let Some(legacy) = self.legacy_ids.get(&uuid) else {
+            return Ok(exact.map(Arc::as_ref));
+        };
+        if exact.is_some() || legacy.size() != 1 {
+            return Err(conflict("upload_id"));
+        }
+        Ok(legacy
+            .iter()
+            .next()
+            .and_then(|key| self.uploads.get(key))
+            .map(Arc::as_ref))
+    }
     pub fn get(&self, id: &str) -> Result<&Upload> {
-        uuid::Uuid::parse_str(id).map_err(|_| conflict("upload_id"))?;
-        self.uploads
-            .get(id)
-            .map(AsRef::as_ref)
-            .ok_or_else(|| missing(id))
+        self.find_upload(id)?.ok_or_else(|| missing(id))
     }
     fn remove(&mut self, id: &str) {
         if let Some(upload) = self.uploads.get(id).cloned() {
             self.uploads.remove_mut(id);
+            if let Ok(uuid) = uuid::Uuid::parse_str(id)
+                && let Some(keys) = self.legacy_ids.get_mut(&uuid)
+            {
+                keys.remove_mut(id);
+                if keys.is_empty() {
+                    self.legacy_ids.remove_mut(&uuid);
+                }
+            }
             self.bytes = self.bytes.saturating_sub(upload.bytes);
             self.pending = self.pending.saturating_sub(usize::from(!upload.published));
             if let Some(ids) = self.by_document.get_mut(&upload.header.document_id) {
@@ -290,7 +311,8 @@ impl PublicationStore {
     fn apply<T: VectorType>(&mut self, record: &Change, dim: usize) -> Result<()> {
         match record {
             Change::Begin { header, root } => {
-                uuid::Uuid::parse_str(&header.upload_id).map_err(|_| conflict("upload_id"))?;
+                let uuid =
+                    uuid::Uuid::parse_str(&header.upload_id).map_err(|_| conflict("upload_id"))?;
                 uuid::Uuid::parse_str(&header.revision).map_err(|_| conflict("revision"))?;
                 crate::document::valid_id(header.document_id, "root.id")?;
                 crate::document::source::validate_hash(&header.content_hash, "content_hash")?;
@@ -332,6 +354,11 @@ impl PublicationStore {
                     .saturating_mul(4)
                     .saturating_add(4096);
                 let bytes = metadata_bytes.saturating_add(root.as_ref().map_or(0, String::len));
+                if header.upload_id != uuid.to_string() {
+                    let mut keys = self.legacy_ids.get(&uuid).cloned().unwrap_or_default();
+                    keys.insert_mut(header.upload_id.clone());
+                    self.legacy_ids.insert_mut(uuid, keys);
+                }
                 self.pending += 1;
                 let mut ids = self
                     .by_document
@@ -366,7 +393,10 @@ impl PublicationStore {
                 chunk,
                 nodes,
             } => {
-                let upload = self.get(upload_id)?;
+                let upload = self
+                    .uploads
+                    .get(upload_id)
+                    .ok_or_else(|| missing(upload_id))?;
                 if upload.published || *sequence != upload.chunks.len() {
                     return Err(conflict("sequence"));
                 }
@@ -423,7 +453,10 @@ impl PublicationStore {
                 self.bytes = self.bytes.saturating_add(bytes);
             }
             Change::Publish { upload_id, batches } => {
-                let upload = self.get(upload_id)?;
+                let upload = self
+                    .uploads
+                    .get(upload_id)
+                    .ok_or_else(|| missing(upload_id))?;
                 if *batches != upload.chunks.len() {
                     return Err(conflict("sequence"));
                 }

@@ -133,26 +133,12 @@ pub(crate) fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
 
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
-        let directory = std::fs::OpenOptions::new()
-            .read(true)
+        // FlushFileBuffers 需要 GENERIC_WRITE；使用只读句柄会产生访问拒绝。
+        std::fs::OpenOptions::new()
+            .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(parent)?;
-        match directory.sync_all() {
-            Ok(()) => Ok(()),
-            // Windows 上对目录句柄调用 FlushFileBuffers 可能返回
-            // InvalidInput / Unsupported / PermissionDenied，均视为不支持而静默跳过
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::InvalidInput
-                        | std::io::ErrorKind::Unsupported
-                        | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+            .open(parent)?
+            .sync_all()
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -186,7 +172,7 @@ pub(crate) fn write_atomic_file(
 /// 确保目录元数据（dentry）落盘，防止断电后出现新旧文件并存。
 ///
 /// - Unix：`fsync` 父目录
-/// - Windows：`FlushFileBuffers`（通过 `sync_all`），不支持时静默跳过
+/// - Windows：允许仍持有旧映射的读者继续访问，随后使用可写目录句柄同步
 pub(crate) fn robust_rename_and_sync(from: &Path, to: &Path) -> std::io::Result<()> {
     robust_rename(from, to)?;
     sync_parent_directory(to)
@@ -203,6 +189,12 @@ pub(crate) fn robust_rename(from: &Path, to: &Path) -> std::io::Result<()> {
     {
         retry_rename(|| std::fs::rename(from, to))
     }
+}
+
+/// 提交 WAL 或检查点标记，并确认目录项已同步。
+pub(crate) fn publish_marker_and_sync(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_publication_entry(from, to)?;
+    sync_parent_directory(to)
 }
 
 /// 发布指针与日志的目录项在 Windows 上通过同卷写穿透移动提交。

@@ -84,18 +84,18 @@ fn 多样性选择保留尺度与前缀且大投影的主题平分() {
     use triviumdb::cognitive::{dpp_greedy, nmf_analyze_query};
     for s in [1.0, 1e-14, 1e30] {
         assert_eq!(
-            dpp_greedy(&[vec![s, 0.], vec![s, 0.], vec![0., s]], &[1.; 3], 2, 1.),
+            dpp_greedy(&[vec![s, 0.], vec![s, 0.], vec![0., s]], &[1.; 3], 2, 1.).unwrap(),
             [0, 2]
         );
     }
     for (k, expected) in [(1, vec![1]), (2, vec![1, 0]), (4, vec![1, 0])] {
         assert_eq!(
-            dpp_greedy(&[vec![1., 0.], vec![0., 1.]], &[0.1, 1.], k, 1.),
+            dpp_greedy(&[vec![1., 0.], vec![0., 1.]], &[0.1, 1.], k, 1.).unwrap(),
             expected
         );
     }
     let (depth, coverage, novelty, topics) =
-        nmf_analyze_query(&[1e30, 1e30], &[1e15, 0., 0., 1e15], 2, 2);
+        nmf_analyze_query(&[1e30, 1e30], &[1e15, 0., 0., 1e15], 2, 2).unwrap();
     assert_eq!(
         (depth, coverage, novelty, topics),
         (0., 2, 1., vec![0.5, 0.5])
@@ -325,7 +325,7 @@ fn 残差准入包含宽锚点与查询工作区() {
 fn 零向量仅贡献DPP正则项() {
     use triviumdb::cognitive::dpp_greedy;
     assert_eq!(
-        dpp_greedy(&[vec![0.], vec![0.], vec![1.]], &[1.; 3], 2, 1.),
+        dpp_greedy(&[vec![0.], vec![0.], vec![1.]], &[1.; 3], 2, 1.).unwrap(),
         [2, 0]
     );
 }
@@ -344,5 +344,59 @@ fn NMF拒绝缺项多项和溢出形状() {
                 .code(),
             "TDB_INVALID_INPUT"
         );
+    }
+}
+
+#[test]
+fn 认知工作区先校验矩阵形状() {
+    use triviumdb::cognitive::{dpp_greedy, nmf_analyze_query};
+    assert!(dpp_greedy(&[vec![1.]], &[1., 2.], 2, 1.).is_err());
+    assert!(dpp_greedy(&[vec![1.], vec![1., 2.]], &[1., 1.], 2, 1.).is_err());
+    assert!(nmf_analyze_query(&[1.], &[1.], 2, 1).is_err());
+    assert!(nmf_analyze_query(&[1.], &[1.], usize::MAX, 2).is_err());
+}
+
+#[test]
+fn 抵消项的坐标顺序保持残差权重与扩散分数() {
+    let h = 2f32.powi(60);
+    for v in [[h, 1., -h], [h, -h, 1.]] {
+        let (weights, _, _) = triviumdb::cognitive::fista_solve(&[1.; 3], &[v.to_vec()], 0., 16);
+        let expected = 2f32.powi(-121);
+        assert!((weights[0] / expected - 1.).abs() < 1e-5);
+        let dir = TestDir::new("compensated-diffusion");
+        let mut db = Database::<f32>::open(&dir.file("data.tdb"), 3).unwrap();
+        db.insert_with_id(1, &[1.; 3], json!({})).unwrap();
+        db.insert_with_id(2, &v, json!({})).unwrap();
+        db.link(1, 2, "r", 1.).unwrap();
+        // 定向召回只提供一个种子，使扩散分数可独立计算。
+        struct Recall;
+        impl SearchHook for Recall {
+            fn on_custom_recall(
+                &self,
+                _: &[f32],
+                _: &SearchConfig,
+                _: &mut HookContext,
+            ) -> Option<Vec<SearchHit>> {
+                Some(vec![SearchHit {
+                    id: 1,
+                    score: 1.,
+                    payload: json!(null),
+                }])
+            }
+        }
+        db.set_hook(Recall).unwrap();
+        let mut config = SearchConfig {
+            top_k: 2,
+            expand_depth: 1,
+            min_score: 0.,
+            diffusion_bias: Some(vec![1.; 3]),
+            ..Default::default()
+        };
+        let hits = db.search_advanced(&[1.; 3], &config).unwrap();
+        let score = hits.iter().find(|h| h.id == 2).unwrap().score;
+        assert!((score - 0.64045745).abs() < 1e-6, "{score}");
+        config.min_score = 0.9;
+        let hits = db.search_advanced(&[1.; 3], &config).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1]);
     }
 }

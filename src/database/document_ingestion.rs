@@ -27,7 +27,7 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
 
     pub fn begin_document_upload(
         &mut self,
-        input: DocumentUploadBegin<T>,
+        mut input: DocumentUploadBegin<T>,
     ) -> Result<DocumentUploadStatus> {
         Self::write_operation(|write| {
             let _operation = self.enter_operation()?;
@@ -39,18 +39,26 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
             let _workspace = self
                 .resource_runtime
                 .reserve_workspace(size.saturating_mul(64))?;
-            let fingerprint = content_hash(
-                &serde_json::to_string(&input).map_err(super::documents::stored_error)?,
-            );
-            {
+            let fingerprint = {
                 let mt = read_or_recover(&self.memtable);
-                if let Some(upload) = mt.document_publications.uploads.get(&input.upload_id) {
+                let existing = mt.document_publications.find_upload(&input.upload_id)?;
+                input.upload_id = match existing {
+                    Some(upload) => upload.header.upload_id.clone(),
+                    None => uuid::Uuid::parse_str(&input.upload_id)
+                        .map_err(|_| stored::conflict("upload_id"))?
+                        .to_string(),
+                };
+                let fingerprint = content_hash(
+                    &serde_json::to_string(&input).map_err(super::documents::stored_error)?,
+                );
+                if let Some(upload) = existing {
                     if upload.header.fingerprint != fingerprint {
                         return Err(stored::conflict("upload_id"));
                     }
                     return Ok(upload.status(visible(&mt, upload)?));
                 }
-            }
+                fingerprint
+            };
             self.check_document_target(
                 input.root.id,
                 &input.source_id,
@@ -100,7 +108,7 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
             let fingerprint = content_hash(
                 &serde_json::to_string(&batch).map_err(super::documents::stored_error)?,
             );
-            {
+            let stored_id = {
                 let mt = read_or_recover(&self.memtable);
                 let upload = mt.document_publications.get(upload_id)?;
                 if let Some(previous) = upload.fingerprints.get(batch.sequence) {
@@ -112,7 +120,8 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
                 if upload.published || batch.sequence != upload.chunks.len() {
                     return Err(stored::conflict("sequence"));
                 }
-            }
+                upload.header.upload_id.clone()
+            };
             let mut blocks = Vec::with_capacity(batch.blocks.len());
             let mut nodes = Vec::new();
             for block in batch.blocks {
@@ -132,7 +141,7 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
             self.commit_document_record(
                 write,
                 Record::Append {
-                    upload_id: upload_id.into(),
+                    upload_id: stored_id,
                     sequence: batch.sequence,
                     fingerprint,
                     chunk: Chunk {
@@ -267,9 +276,9 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
                 Some(snapshot),
                 upload.header.expected_revision.as_deref(),
                 Some((
-                    upload_id.into(),
+                    upload.header.upload_id.clone(),
                     Record::Publish {
-                        upload_id: upload_id.into(),
+                        upload_id: upload.header.upload_id.clone(),
                         batches: upload.chunks.len(),
                     },
                 )),
@@ -282,17 +291,18 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
             let _operation = self.enter_operation()?;
             self.check_transaction_admission()?;
             write.phase = crate::error::WritePhase::Validation;
-            {
+            let stored_id = {
                 let mt = read_or_recover(&self.memtable);
                 let upload = mt.document_publications.get(upload_id)?;
                 if visible(&mt, upload)? {
                     return Err(stored::conflict("upload_id"));
                 }
-            }
+                upload.header.upload_id.clone()
+            };
             self.commit_document_record(
                 write,
                 Record::Forget {
-                    upload_id: upload_id.into(),
+                    upload_id: stored_id,
                 },
             )
         })

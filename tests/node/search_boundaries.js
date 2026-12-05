@@ -183,6 +183,15 @@ module.exports = async function runSearchBoundaries(root, TriviumDB) {
     db.insertWithId(1, [1, 0], { value: 'kept' })
     db.insertWithId(2, [0, 1], { value: 'second' })
     assert.deepEqual(search().map(hit => hit.id), [1, 2])
+    class Observer {
+      #calls = 0
+      onPreSearch() { this.#calls++ }
+      get calls() { return this.#calls }
+    }
+    const observer = new Observer()
+    db.setHook(observer)
+    assert.deepEqual(search().map(hit => hit.id), [1, 2])
+    assert.equal(observer.calls, 1)
     for (const stage of hitStages) {
       let calls = 0
       db.setHook({ [stage]() { calls++; return null } })

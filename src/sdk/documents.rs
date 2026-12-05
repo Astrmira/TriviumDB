@@ -101,11 +101,14 @@ pub fn request<T: VectorType + Serialize + DeserializeOwned>(
     struct Header {
         operation: String,
     }
+    // 命令、文档、块数组、块对象、节点对象共五层，业务 Payload 独立校验。
+    const ENVELOPE_DEPTH: usize = 5;
+    // 先读取操作名以保留写入准入与错误回执；具体字段随后按业务深度解码。
     let header: Header = serde_json::from_str(request_json).map_err(|error| {
-        TriviumError::InvalidInput(format!(
-            "文档请求JSON无效 (Invalid document request JSON): {error}"
-        ))
-        .at_field("request_json")
+        crate::document::invalid(
+            "request_json",
+            &format!("文档请求JSON无效 (Invalid document request JSON): {error}"),
+        )
     })?;
     let is_write = matches!(
         header.operation.as_str(),
@@ -125,7 +128,11 @@ pub fn request<T: VectorType + Serialize + DeserializeOwned>(
     }
     let result = (|| {
         if is_write || matches!(header.operation.as_str(), "search_vector" | "search_hybrid") {
-            let value: serde_json::Value = serde_json::from_str(request_json).map_err(|error| {
+            let value: serde_json::Value = crate::storage::payload_store::decode_envelope(
+                request_json.as_bytes(),
+                ENVELOPE_DEPTH,
+            )
+            .map_err(|error| {
                 crate::document::invalid(
                     "request_json",
                     &format!("文档请求JSON无效 (Invalid document request JSON): {error}"),
@@ -156,12 +163,14 @@ pub fn request<T: VectorType + Serialize + DeserializeOwned>(
                 }
             }
         }
-        let command: Command<T> = serde_json::from_str(request_json).map_err(|error| {
-            TriviumError::InvalidInput(format!(
-                "文档请求JSON无效 (Invalid document request JSON): {error}"
-            ))
-            .at_field("request_json")
-        })?;
+        let command: Command<T> =
+            crate::storage::payload_store::decode_envelope(request_json.as_bytes(), ENVELOPE_DEPTH)
+                .map_err(|error| {
+                    TriviumError::InvalidInput(format!(
+                        "文档请求JSON无效 (Invalid document request JSON): {error}"
+                    ))
+                    .at_field("request_json")
+                })?;
         match command {
             Command::Parse { input } => encode(db, &db.parse_document(&input)?),
             Command::PutParsed {

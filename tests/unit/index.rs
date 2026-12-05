@@ -80,44 +80,65 @@ use triviumdb::index::text::TextIndex;
 #[test]
 fn text_bm25_基础检索() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello world");
-    idx.add_text(2, "hello rust programming");
-    idx.add_text(3, "goodbye world");
+    idx.add_text(1, "hello world").unwrap();
+    idx.add_text(2, "hello rust programming").unwrap();
+    idx.add_text(3, "goodbye world").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("hello", 1.5, 0.75);
+    let results = idx.search_bm25("hello", 1.5, 0.75).unwrap();
     assert!(results.contains_key(&1), "含 hello 的文档应被召回");
     assert!(results.contains_key(&2), "含 hello 的文档应被召回");
 }
 
 #[test]
+fn bm25参数在空查询和实际召回前统一校验() {
+    let mut index = TextIndex::new();
+    index.add_text(1, "hello world").unwrap();
+    index.build();
+    for query in ["", "hello"] {
+        for (k1, b) in [
+            (f32::NAN, 0.75),
+            (f32::INFINITY, 0.),
+            (0., 1.),
+            (1., f32::NAN),
+            (1., 1.1),
+        ] {
+            assert_eq!(
+                index.search_bm25(query, k1, b).unwrap_err().code(),
+                "TDB_INVALID_INPUT"
+            );
+        }
+    }
+}
+
+#[test]
 fn text_bm25_空查询() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello");
+    idx.add_text(1, "hello").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("", 1.5, 0.75);
+    let results = idx.search_bm25("", 1.5, 0.75).unwrap();
     assert!(results.is_empty());
 }
 
 #[test]
 fn text_bm25_无匹配() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello world");
+    idx.add_text(1, "hello world").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("xyz_no_match", 1.5, 0.75);
+    let results = idx.search_bm25("xyz_no_match", 1.5, 0.75).unwrap();
     assert!(results.is_empty() || results.values().all(|&v| v <= 0.0));
 }
 
 #[test]
 fn text_bm25_英文按词而非字符片段匹配() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "machine learning retrieval");
-    idx.add_text(2, "marine biology research");
+    idx.add_text(1, "machine learning retrieval").unwrap();
+    idx.add_text(2, "marine biology research").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("machine learning", 1.2, 0.75);
+    let results = idx.search_bm25("machine learning", 1.2, 0.75).unwrap();
     assert!(results.contains_key(&1));
     assert!(
         !results.contains_key(&2),
@@ -128,11 +149,11 @@ fn text_bm25_英文按词而非字符片段匹配() {
 #[test]
 fn text_bm25_中文保留二元组匹配() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "向量数据库检索");
-    idx.add_text(2, "天气预报服务");
+    idx.add_text(1, "向量数据库检索").unwrap();
+    idx.add_text(2, "天气预报服务").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("数据库", 1.2, 0.75);
+    let results = idx.search_bm25("数据库", 1.2, 0.75).unwrap();
     assert!(results.contains_key(&1));
     assert!(!results.contains_key(&2));
 }
@@ -140,9 +161,9 @@ fn text_bm25_中文保留二元组匹配() {
 #[test]
 fn text_ac_精准匹配() {
     let mut idx = TextIndex::new();
-    idx.add_keyword(1, "rust");
-    idx.add_keyword(2, "python");
-    idx.add_keyword(1, "database"); // 同一节点多个关键词
+    idx.add_keyword(1, "rust").unwrap();
+    idx.add_keyword(2, "python").unwrap();
+    idx.add_keyword(1, "database").unwrap(); // 同一节点多个关键词
     idx.build();
 
     let results = idx.search_ac("I love rust and database").unwrap();
@@ -153,7 +174,7 @@ fn text_ac_精准匹配() {
 #[test]
 fn text_ac_大小写不敏感() {
     let mut idx = TextIndex::new();
-    idx.add_keyword(1, "RUST");
+    idx.add_keyword(1, "RUST").unwrap();
     idx.build();
 
     let results = idx.search_ac("rust is great").unwrap();
@@ -163,13 +184,13 @@ fn text_ac_大小写不敏感() {
 #[test]
 fn text_clear_重置() {
     let mut idx = TextIndex::new();
-    idx.add_text(1, "hello");
-    idx.add_keyword(1, "hello");
+    idx.add_text(1, "hello").unwrap();
+    idx.add_keyword(1, "hello").unwrap();
     idx.build();
     idx.clear();
     idx.build();
 
-    assert!(idx.search_bm25("hello", 1.5, 0.75).is_empty());
+    assert!(idx.search_bm25("hello", 1.5, 0.75).unwrap().is_empty());
     assert!(idx.search_ac("hello").unwrap().is_empty());
 }
 
@@ -177,7 +198,7 @@ fn text_clear_重置() {
 fn text_空索引不panic() {
     let mut idx = TextIndex::new();
     idx.build();
-    assert!(idx.search_bm25("anything", 1.5, 0.75).is_empty());
+    assert!(idx.search_bm25("anything", 1.5, 0.75).unwrap().is_empty());
     assert!(idx.search_ac("anything").unwrap().is_empty());
 }
 

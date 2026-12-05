@@ -164,6 +164,7 @@ pub enum GraphAlgorithmKind {
     Degree,
     LabelPropagation,
     Leiden,
+    Betweenness,
     SaPpr,
     Scc,
     KCore,
@@ -208,6 +209,16 @@ pub(crate) struct PipelineNodeScope<'a> {
     nodes: std::collections::BTreeSet<&'a str>,
 }
 
+pub(crate) fn is_node_projection(expr: &TqlExpr, known: &impl Fn(&str) -> bool) -> bool {
+    match expr {
+        TqlExpr::Variable(name) => known(name),
+        TqlExpr::Coalesce(items) => {
+            !items.is_empty() && items.iter().all(|item| is_node_projection(item, known))
+        }
+        _ => false,
+    }
+}
+
 impl<'a> PipelineNodeScope<'a> {
     pub fn new(entry: &'a QueryEntry) -> Self {
         let mut nodes = std::collections::BTreeSet::from(["_"]);
@@ -234,7 +245,10 @@ impl<'a> PipelineNodeScope<'a> {
                 .iter()
                 .filter_map(|item| match &item.expr {
                     TqlExpr::Variable(var) if self.nodes.contains(var.as_str()) => {
-                        Some((item.alias.as_str(), var.as_str()))
+                        Some((item.alias.as_str(), Some(var.as_str())))
+                    }
+                    expr if is_node_projection(expr, &|var| self.nodes.contains(var)) => {
+                        Some((item.alias.as_str(), None))
                     }
                     _ => None,
                 })
@@ -242,7 +256,11 @@ impl<'a> PipelineNodeScope<'a> {
             self.current = projected
                 .iter()
                 .find(|(alias, _)| Some(*alias) == preferred)
-                .or_else(|| projected.iter().find(|(_, var)| Some(*var) == self.current))
+                .or_else(|| {
+                    projected
+                        .iter()
+                        .find(|(_, var)| var.is_some() && *var == self.current)
+                })
                 .or_else(|| projected.first())
                 .map(|(alias, _)| *alias);
             self.nodes = projected.into_iter().map(|(alias, _)| alias).collect();

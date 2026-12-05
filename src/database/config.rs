@@ -138,7 +138,7 @@ pub struct SearchConfig {
     // --- 高级认知选项 (完全 Opt-in) ---
     /// 启用物理神经不应期（Fatigue），强制避免对高频节点的死循环访问，提供极强的长期多样性
     pub enable_refractory_fatigue: bool,
-    /// 启用时，将使用 `1.0 / (1.0 + log10(in_degree))` 对泛化扩散节点施加反向惩罚
+    /// 启用时，将使用 `1.0 / max(1, in_degree)^0.55` 对泛化扩散节点施加反向惩罚
     pub enable_inverse_inhibition: bool,
     /// 当 > 0 时，作为侧向抑制起保护作用，自动截断扩散网络 (如传入 5000)
     pub lateral_inhibition_threshold: usize,

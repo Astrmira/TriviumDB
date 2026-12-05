@@ -593,6 +593,7 @@ fn 普通词频缓存按需升级位置表且冷热缓存采用相同位置预�
         "document_positions"
     );
     assert_eq!(db.resource_stats().reserved_workspace_bytes, 0);
+    assert_eq!(db.index_memory_stats().hot_bytes, before);
     assert_eq!(db.search_documents(&plain).unwrap(), expected);
     assert_eq!(db.search_documents(&detailed).unwrap(), precise);
     db.close().unwrap();

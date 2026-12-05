@@ -662,3 +662,174 @@ fn 单跳分页按需扫描且失败谓词释放端点额度() {
     assert_eq!(rows.len(), 1);
     assert!(matches!(rows[0]["n"], TqlValue::Int(0)));
 }
+
+fn binding_graph(dir: &tempfile::TempDir) -> Database<f32> {
+    let mut db = Database::open(dir.path().join("bindings.tdb").to_str().unwrap(), 2).unwrap();
+    for (id, k) in [(1, 10), (2, 20), (3, 30), (4, 10)] {
+        db.insert_with_id(id, &[id as f32, 1.], json!({"x":id,"k":k,"tag":"yes"}))
+            .unwrap();
+    }
+    for (a, b, label) in [(1, 2, "r"), (1, 3, "s"), (2, 3, "r")] {
+        db.link(a, b, label, 1.).unwrap();
+    }
+    db
+}
+
+#[test]
+fn 显式排名使用指定绑定及本阶段的向量和行数() {
+    use triviumdb::query::tql_executor::TqlValue;
+    let dir = tempfile::tempdir().unwrap();
+    let db = binding_graph(&dir);
+    for (vector, id) in [("[1,1]", 1), ("[4,1]", 4)] {
+        let q = format!(
+            "FIND {{tag:\"yes\"}} WITH _ AS a RANK a BY VECTOR [4,1] TOP 4 RANK a BY VECTOR {vector} TOP 1 RETURN a.id AS i"
+        );
+        let rows = db.tql(&q).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0]["i"],TqlValue::Int(n) if n==id));
+    }
+    let q = "FIND {x:1} WITH _ AS a EXPAND a [:r|s*1..1] AS b RANK a BY VECTOR [3,1] TOP 1 RETURN a.id AS source,b.id AS target,similarity(a) AS sa,similarity(b) AS sb";
+    let rows = db.tql(q).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0]["source"], TqlValue::Int(1)));
+    assert!(matches!(rows[0]["target"], TqlValue::Int(2)));
+    assert!(matches!(rows[0]["sb"], TqlValue::Null));
+    assert!(matches!(rows[0]["sa"],TqlValue::Float(s) if (s-4.0/20f64.sqrt()).abs()<1e-6));
+    for filter in ["", "WHERE b.id > 0"] {
+        let q = format!(
+            "FIND {{x:1}} WITH COALESCE(_,_) AS seed EXPAND seed [:r|s*1..1] AS b {filter} RANK b BY VECTOR [3,1] TOP 1 RETURN b.id AS i"
+        );
+        let rows = db.tql(&q).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0]["i"], TqlValue::Int(3)));
+    }
+}
+
+#[test]
+fn 匿名文档过滤与显式空绑定一致() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = binding_graph(&dir);
+    for indexed in [false, true] {
+        if indexed {
+            db.create_index("k").unwrap();
+        }
+        for predicate in ["{k:10}", "z MATCHES {k:10}"] {
+            let q = format!(
+                "OPTIONAL MATCH (a)-[e:r]->(b) WITH b AS z WHERE {predicate} RETURN z.id AS i"
+            );
+            assert!(db.tql(&q).unwrap().is_empty(), "{q}");
+        }
+    }
+}
+
+#[test]
+fn 图算法遵守子图与标签并提供一致的计划属性() {
+    use triviumdb::query::tql_executor::TqlValue;
+    let dir = tempfile::tempdir().unwrap();
+    let db = binding_graph(&dir);
+    let rows=db.tql("FIND {x:1} WITH _ AS seed SA_PPR seed MODE INDUCED LABEL nowhere AS z RETURN z.id AS i").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0]["i"], TqlValue::Int(1)));
+    for (mode, expected) in [
+        ("INDUCED", vec![3]),
+        ("EXPAND HOPS 1 INCOMING LABELS [r]", vec![2, 3]),
+        ("BOUNDARY HOPS 1 INCOMING LABELS [r]", vec![3]),
+    ] {
+        let q = format!(
+            "FIND {{x:3}} WITH _ AS seed SA_PPR seed MODE {mode} LABEL r AS z RETURN z.id AS i ORDER BY z.id"
+        );
+        let rows = db.tql(&q).unwrap();
+        let ids = rows
+            .iter()
+            .map(|r| match r["i"] {
+                TqlValue::Int(id) => id,
+                _ => panic!("节点类型错误"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{q}");
+    }
+    let rows=db.tql("FIND {tag:\"yes\"} WITH _ AS g LEIDEN g MODE INDUCED LABEL nowhere AS z RETURN z.id AS i,community(z) AS c ORDER BY z.id").unwrap();
+    let ids = rows
+        .iter()
+        .map(|r| match r["i"] {
+            TqlValue::Int(id) => id,
+            _ => panic!("节点类型错误"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [1, 2, 3, 4]);
+    let groups = rows
+        .iter()
+        .map(|r| match r["c"] {
+            TqlValue::Int(id) => id,
+            _ => panic!("社区类型错误"),
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(groups.len(), 4);
+    let rows=db.tql("FIND {tag:\"yes\"} WITH _ AS g BETWEENNESS g MODE INDUCED LABEL r AS z RETURN z.id AS i,graph_score(z) AS s ORDER BY z.id").unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(matches!(rows[1]["s"],TqlValue::Float(s) if s>0.));
+    let plan = plan(
+        &db,
+        "EXPLAIN SEARCH VECTOR [1,0] TOP 4 AS seed WITH seed DIVERSIFY seed TOP 2 QUALITY_WEIGHT 1 AS z RETURN z.id AS i",
+    );
+    let stages = plan["pipeline_stages"].as_array().unwrap();
+    assert!(stages.iter().any(|s| s["operator"] == "dpp_diversify"));
+    for stage in stages {
+        assert_eq!(stage["exact"], stage["properties"]["exactness"] == "exact");
+        assert_eq!(
+            stage["materialized"],
+            stage["properties"]["materialization"] == "materialized"
+        );
+    }
+}
+
+#[test]
+fn 复合范围分页按节点身份并在截断前复核剩余谓词() {
+    let mut mt = MemTable::<f32>::new(2);
+    for (id, tenant, enabled) in [
+        (1, json!(1.0), true),
+        (2, json!(1), false),
+        (3, json!(1), true),
+        (4, json!(1), true),
+    ] {
+        mt.insert_with_id(
+            id,
+            &[1., 0.],
+            json!({"tenant":tenant,"v":10-id,"enabled":enabled}),
+        )
+        .unwrap();
+    }
+    mt.register_composite_property_index(&["tenant".into(), "v".into()]);
+    let mut parts = vec![
+        Filter::Eq("tenant".into(), json!(1)),
+        Filter::Gte("v".into(), 0.),
+    ];
+    let plan = plan_filter_with_limit(&Filter::And(parts.clone()), Some(1), &mt);
+    assert!(matches!(
+        plan.access_path,
+        AccessPath::CompositePropertyIndex { .. }
+    ));
+    assert_eq!(plan.candidates, [2]);
+    parts.push(Filter::Eq("enabled".into(), json!(true)));
+    assert_eq!(
+        plan_filter_with_limit(&Filter::And(parts), Some(1), &mt).candidates,
+        [3]
+    );
+}
+
+#[test]
+fn 手工构造的空图模式返回规划错误() {
+    let mt = MemTable::<f32>::new(2);
+    let pattern = triviumdb::query::tql_ast::TqlPattern {
+        nodes: vec![],
+        edges: vec![],
+    };
+    for optional in [true, false] {
+        assert_eq!(
+            triviumdb::query::planner::plan_match(&pattern, &mt, optional)
+                .unwrap_err()
+                .code(),
+            "TDB_QUERY_EXECUTION"
+        );
+    }
+}

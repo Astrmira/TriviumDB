@@ -39,10 +39,17 @@ impl QuIVer {
 
     /// 构图收尾时只连接不可达区域；已经全可达的图保持逐边不变。
     pub(super) fn repair_layer0_connectivity(&mut self) -> usize {
+        self.repair_connectivity_checked(|| Ok::<_, std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+    pub(super) fn repair_connectivity_checked<E>(
+        &mut self,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<usize, E> {
         self.connectivity_parents.clear();
         self.connectivity_parents.resize(self.n, EMPTY_NB);
         if self.n == 0 {
-            return 0;
+            return Ok(0);
         }
 
         let mut seen = Bitset::new(self.n);
@@ -55,6 +62,7 @@ impl QuIVer {
         loop {
             let mut leaf = self.entry_point;
             while let Some(node) = stack.pop() {
+                check()?;
                 leaf = node;
                 for &neighbor in self.layer0.neighbors(node) {
                     if !seen.test(neighbor as usize) {
@@ -65,6 +73,9 @@ impl QuIVer {
                 }
             }
             while cursor < self.n && seen.test(cursor) {
+                if cursor % 256 == 0 {
+                    check()?;
+                }
                 cursor += 1;
             }
             if cursor == self.n {
@@ -84,7 +95,7 @@ impl QuIVer {
             stack.push(cursor as u32);
             bridges += 1;
         }
-        bridges
+        Ok(bridges)
     }
 
     /// 加载只恢复运行期父节点缓存，不修改邻接表；断连索引交由现有流程重建。

@@ -67,13 +67,15 @@ pub fn request<T: VectorType + Serialize + DeserializeOwned>(
         ))
         .at_field("request_json")
     };
-    let header: Header = serde_json::from_str(request_json).map_err(decode_error)?;
+    let header: Header =
+        crate::named_graph::decode_record(request_json.as_bytes()).map_err(decode_error)?;
     let write = matches!(header.operation.as_str(), "put" | "edit" | "delete");
     let mut execute = || -> Result<String> {
         if write {
             db.check_transaction_admission()?;
         }
-        let command: Command = serde_json::from_str(request_json).map_err(decode_error)?;
+        let command: Command =
+            crate::named_graph::decode_record(request_json.as_bytes()).map_err(decode_error)?;
         match command {
             Command::Put {
                 graph,
