@@ -65,7 +65,9 @@ function compileGate(directory) {
     pub extern "C" fn trivium_hook_abi_version() -> u32 { 2 }
     #[no_mangle]
     pub extern "C" fn trivium_hook_invoke_v2(stage: u32, _: *const f32, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
-      if stage == 1 {
+      // 自定义召回在持有查询读锁时执行，此处阻塞才能验证维护写锁延期。
+      const CUSTOM_RECALL: u32 = 2;
+      if stage == CUSTOM_RECALL {
         if std::fs::write(${JSON.stringify(entered)}, b"1").is_err() { return 91; }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !std::path::Path::new(${JSON.stringify(release)}).exists() {
