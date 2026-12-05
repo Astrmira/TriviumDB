@@ -1,6 +1,6 @@
 # TriviumDB API 完整参考
 
-> 本文记录 `0.9.4` 的 Rust、Python（PyO3）和 Node.js（napi-rs）公共 API。版本说明见 [0.9.4 变更](changes/0.9.4.md)，后续开发见[未发布变更](changes/unreleased.md)。许可为 Apache-2.0。
+> 本文记录 `0.9.5` 的 Rust、Python（PyO3）和 Node.js（napi-rs）公共 API。版本说明见 [0.9.5 变更](changes/0.9.5.md)，后续开发见[未发布变更](changes/unreleased.md)。许可为 Apache-2.0。
 
 应用支持范围见 [SDK 正式接口清单](sdk-contract.md)。历史数据库由[外部迁移入口](migration.md)转换到当前文件组。普通打开通过 `TDB_MIGRATION_REQUIRED` 提供结构化指引。
 
@@ -727,7 +727,7 @@ const paths = db.reachable(1, {
 })
 ```
 
-`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。预算分别限制访问节点、结果条数、扫描边和前沿大小。Rust 的 `Error` 策略在下一项结果将超限时返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，其中 `dimension="results"` 标识结果条数超限。`Partial` 策略保留已完成结果，并在详细结果上设置 `truncated=true`。Python 和 Node 的 `reachable` 使用完整结果策略，详细接口和子图接口使用部分结果策略。
+`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。预算分别限制访问节点、结果条数、扫描边和前沿大小。Rust 详细遍历的 `Error` 策略在下一项结果将超限时返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，其中 `dimension="results"` 标识结果条数超限。`Partial` 策略保留已完成结果，详细遍历与串行、并行紧凑遍历均设置 `truncated=true`。Python 和 Node 的 `reachable` 使用完整结果策略，详细接口和子图接口使用部分结果策略。
 
 Rust 的 `shortest_path_detailed(source, target, max_depth, label)` 沿默认图出边查找一条最短路径，结果带有逐跳边标签、权重与元数据。存在的源节点到自身返回零跳路径。
 
@@ -796,7 +796,7 @@ const hits = db.searchGraphFirst(
 
 TriviumDB 核心杀手锏：引入稀疏文本表示（BM25/AC自动机）与稠密向量（Dense Vector）构成双路融合召回锚定，再在第二阶段进行图谱激活扩散。这极大弥补了纯向量检索容易导致的专有名词幻觉（Hallucination）。
 
-AC 统计所有登记关键词在查询中的出现次数，包括重叠出现的词。例如，查询 `New York` 同时召回登记 `York` 和 `New York` 的节点。固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
+AC 统计所有登记关键词在查询中的出现次数，包括重叠出现的词。例如，查询 `New York` 同时召回登记 `York` 和 `New York` 的节点。固定混合检索的稀疏分数为 AC 关键词命中次数与 BM25 分数之和，再与向量排名进行 RRF 融合，`text_boost` 控制稀疏排名的融合权重。设为零时跳过文本召回，保留稠密候选和原始向量分数。需要独立配置关键词权重时，可使用 TQL 的 `TEXT HYBRID ... AC_WEIGHT ...`；`TEXT AC` 与 `TEXT BM25` 分别提供独立文本召回。
 
 **Python：**
 ```python
@@ -847,7 +847,7 @@ for hit in &results {
 | `min_score` | `float` | `0.0` | 相似度下限，包含边界值；需要负余弦结果时显式设置负值 |
 | `exact` | `bool` | `False` | Python 关键字参数，选择基于数据库存储向量的全量精确召回 |
 
-Rust `SearchConfig` 与 Python／Node 的普通、批量、分组、上下文、高级及混合搜索默认阈值统一为 `0.0`。显式设置的阈值按调用参数执行。Rust 普通 `search` 的 `min_score` 为必填参数。
+Rust `SearchConfig` 与 Python／Node 的普通、批量、分组、上下文、高级及混合搜索默认阈值统一为 `0.0`。固定检索管线同时用该下限筛选召回种子和返回命中，图扩散与重排后的分数也需达到下限。Rust 普通 `search` 的 `min_score` 为必填参数。
 
 精确召回复用现有检索管线，继续执行 Payload 过滤、稳定排序、Top-K 和配置中的图扩散、文本融合及 Hook。纯向量精确 Top-K 使用 `expand_depth=0` 并关闭高级处理。精确召回从原始向量事实读取，已有压缩重排配置下也使用数据库存储的向量精度。
 
@@ -1072,7 +1072,7 @@ let results = db.search_advanced(&query_vec, &config)?;
 | `enable_dpp` | `bool` | `false` | 启用 DPP 多样性采样 |
 | `dpp_quality_weight` | `f32` | `1.0` | DPP 质量权重幂次 |
 | `enable_text_hybrid_search`| `bool`| `false`| 是否开启 BM25/AC 双路混合搜索 |
-| `text_boost` | `f32` | `1.5` | 加权 RRF 中的稀疏排名权重；不再与余弦分数直接相加 |
+| `text_boost` | `f32` | `1.5` | 加权 RRF 中的稀疏排名权重，零表示关闭文本召回 |
 | `hybrid_alpha` | `number` | `0.7` | 混合检索中向量权重 (0~1)，(1-alpha) 为稀疏文本权重 |
 | `custom_query_text` | `str`| `None` | (可选) 手动传入用于文本匹配的原始文本 |
 | `force_brute_force` | `bool` | `false`| 强制使用暴力搜索，禁用 QuIVer 图索引（用于基准测试和需要精确结果的场景） |
@@ -1764,6 +1764,8 @@ print(f"当前内存占用: {usage_bytes / 1024 / 1024:.1f} MB")
 
 ### index_text — 建立全文稀疏索引
 对指定节点的长文本内容提取 BM25 特征，用于后续的混合检索召回。需在节点 insert 后调用；节点不存在时返回错误。
+
+直接使用 Rust 文本索引时，`index.search_bm25(query, k1, b)?` 返回按 NodeId 索引的分数。参数 `k1` 须为有限正数，`b` 须在闭区间 `[0, 1]` 内。
 
 重复调用会替换该节点的旧正文与词频，空字符串会清除其 BM25 内容；显式注册的关键词保持不变。多字段或多段正文应拼接后一次登记。Payload 与单独登记的正文分别更新。中文使用字符二元分词，两字名字可参与检索。
 

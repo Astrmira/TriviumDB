@@ -44,8 +44,7 @@ pub(crate) fn build_workspace_view<T: VectorType>(
     max_bytes: usize,
     require_nonnegative_weights: bool,
 ) -> Result<GraphWorkspace> {
-    let control = crate::request::control().unwrap_or_default();
-    control.check()?;
+    let control = super::subset::validate_members(mt, nodes)?;
     // 四张 B 树都拥有键、向量头和分支。每个树节点最多 11 个键和 12 个子指针，
     // 除根以外至少含 5 个键，按最疏的内部节点为所有层预留空间。
     let map_node_bytes = 11 * size_of::<(NodeId, Vec<NodeId>)>() + 16 * size_of::<usize>();
@@ -824,11 +823,8 @@ pub(crate) fn harmonic_centrality_with_work(
         )?;
         let score: f64 = distances
             .into_iter()
-            .map(|(id, cost)| (id, cost.value()))
-            .filter(|&(target, distance)| {
-                target != source && distance.is_finite() && distance > 0.0
-            })
-            .map(|(_, distance)| 1.0 / distance)
+            .filter(|(target, _)| *target != source)
+            .filter_map(|(_, cost)| cost.reciprocal())
             .sum();
         if !score.is_finite() {
             return Err(TriviumError::QueryExecution(

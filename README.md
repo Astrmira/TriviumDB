@@ -30,9 +30,9 @@
 
 **中文** | [**English**](README_EN.md)
 
-当前正式版本 **0.9.4** 支持单条与批量 ID 检索、独立配置 QuIVer 精排预算和重叠关键词召回，并改进 TQL 绑定、快照发布与 WAL 恢复。安装与升级步骤见[双语发布说明](docs/changes/0.9.4.md)。
+当前正式版本 **0.9.5** 修复了 Mmap 向量另存与刷盘、TQL 多阶段排名和图作用域问题，降低了有序与复合属性索引的内存占用，并改进了旧数据卷的迁移提示。安装、兼容性与升级步骤见[双语发布说明](docs/changes/0.9.5.md)。
 
-SDK 的支持范围见 [SDK 正式接口清单](docs/sdk-contract.md)，历史磁盘格式通过[外部迁移工具](docs/migration.md)升级。
+SDK 的支持范围见 [SDK 正式接口清单](docs/sdk-contract.md)。**使用 0.8.9 数据卷的部署须在更换镜像前完成[一次性迁移](docs/migration.md#构建与执行)。**
 
 向量检索的数据选型与精确检索入口见 [QuIVer 适用范围](#quiver-适用范围)。
 
@@ -161,13 +161,13 @@ flowchart TD
 推荐使用超快的 [uv](https://github.com/astral-sh/uv) （只需毫秒级）：
 
 ```bash
-uv pip install "triviumdb==0.9.4"
+uv pip install "triviumdb==0.9.5"
 ```
 
 或者使用传统 pip：
 
 ```bash
-pip install "triviumdb==0.9.4"
+pip install "triviumdb==0.9.5"
 ```
 
 ### 🌐 Node.js / 前端用户
@@ -175,9 +175,9 @@ pip install "triviumdb==0.9.4"
 跨平台包已自带 `*.node` 预编译拓展，并含有完整的 TypeScript 补全：
 
 ```bash
-npm install triviumdb@0.9.4
+npm install triviumdb@0.9.5
 # 或者
-pnpm add triviumdb@0.9.4
+pnpm add triviumdb@0.9.5
 ```
 
 ### 🦀 Rust 原生用户
@@ -185,10 +185,12 @@ pnpm add triviumdb@0.9.4
 直接把我们当成 Library 依赖：
 
 ```bash
-cargo add triviumdb@0.9.4
+cargo add triviumdb@0.9.5
 ```
 
-0.9.3 和 0.9.4 两个 beta 的当前格式数据库可直接打开。若返回 `TDB_MIGRATION_REQUIRED`，请按[外部迁移指南](docs/migration.md)创建并核验目标库。
+0.9.5 可直接打开 0.9.3 和 0.9.4 写出的当前格式数据库。
+
+> **从 0.8.9 升级**：先停服并保留完整数据卷。0.8.9 写出的库使用格式 9，0.9.5 使用格式 15。更换镜像前，用目标版本的工具把旧库迁移到新目录。将服务的数据库路径切到新目录中的 `database.tdb` 后再启动。直接打开旧库会返回 `TDB_MIGRATION_REQUIRED`。[外部迁移步骤](docs/migration.md#构建与执行)
 
 需要为嵌入式应用提供管理前端时，按[Console 宿主接入](docs/embedded-console.md)复用同一实例和文件锁；现有 HTML 仍需前端传输适配，资源包会标明这一条件及 CDN 依赖。
 

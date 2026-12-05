@@ -1033,59 +1033,44 @@ pub(crate) fn search_locked<T: VectorType>(
     reserve(mt, memory_limit, &mut workspace, request_work)?;
     let tokens = query_tokens(query)?;
     let filters = filters::Prepared::new(query)?;
-    let (selection, documents, units, field_corpora) = if query.use_cache {
-        let mut cache = lock_or_recover(&mt.document_index);
-        if cache.as_ref().is_none_or(|index| {
-            (query.uses_positions() && index.positions.is_none())
-                || (!query.fields.is_empty() && index.field_text.is_none())
-                || (!query.members.is_empty() && index.members.is_none())
-        }) {
-            // 升级派生缓存时持有同一互斥锁，旧缓存先归还额度。
-            *cache = None;
-            mt.document_index_bytes.store(0, Ordering::Release);
-            let built = build_index(mt, query, memory_limit, &mut workspace)?;
-            let bytes = built.heap_bytes();
-            reserve(
-                mt,
-                memory_limit,
-                &mut workspace,
-                bytes.saturating_add(request_work),
-            )?;
-            mt.document_index_bytes.store(bytes, Ordering::Release);
-            reserve(mt, memory_limit, &mut workspace, request_work)?;
-            *cache = Some(built);
-        }
-        let index = cache
-            .as_ref()
+    let (selection, documents, units, field_corpora) = {
+        let cache = query.use_cache.then(|| lock_or_recover(&mt.document_index));
+        let ready = cache.as_deref().and_then(Option::as_ref).filter(|index| {
+            (!query.uses_positions() || index.positions.is_some())
+                && (query.fields.is_empty() || index.field_text.is_some())
+                && (query.members.is_empty() || index.members.is_some())
+        });
+        // 旧缓存留在常驻账本，新索引在构建和选择期间占用请求工作区。
+        let staged = if ready.is_none() {
+            Some(build_index(mt, query, memory_limit, &mut workspace)?)
+        } else {
+            None
+        };
+        let staged_bytes = staged.as_ref().map_or(0, DocumentTextIndex::heap_bytes);
+        let index = ready
+            .or(staged.as_ref())
             .ok_or_else(|| stored_error("文档索引未就绪 (Document index is not ready)"))?;
-        let selection = SearchWorkspace {
+        let selected = SearchWorkspace {
             mt,
             workspace: &mut workspace,
             memory_limit,
             filters: &filters,
         }
-        .select(index, query, &tokens, 0, recall.as_ref())?;
-        (
-            selection,
+        .select(index, query, &tokens, staged_bytes, recall.as_ref())?;
+        let result = (
+            selected,
             index.documents.len(),
             index.text(query.level).document_count(),
             filters::field_corpora(index, query),
-        )
-    } else {
-        let index = build_index(mt, query, memory_limit, &mut workspace)?;
-        let selection = SearchWorkspace {
-            mt,
-            workspace: &mut workspace,
-            memory_limit,
-            filters: &filters,
+        );
+        if let (Some(mut cache), Some(built)) = (cache, staged) {
+            *cache = Some(built);
+            mt.document_index_bytes
+                .store(staged_bytes, Ordering::Release);
+            let retained = workspace.bytes() - staged_bytes;
+            workspace.resize_result(retained, 0, 0)?;
         }
-        .select(&index, query, &tokens, index.heap_bytes(), recall.as_ref())?;
-        (
-            selection,
-            index.documents.len(),
-            index.text(query.level).document_count(),
-            filters::field_corpora(&index, query),
-        )
+        result
     };
     let SearchSelection {
         rows: selected,

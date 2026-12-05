@@ -412,6 +412,10 @@ name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "heck"
@@ -1101,7 +1105,7 @@ checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 
 [[package]]
 name = "triviumdb"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "aho-corasick",
  "bincode",
@@ -1110,6 +1114,7 @@ dependencies = [
  "crc32fast",
  "fs2",
  "half",
+ "hashbrown 0.16.1",
  "html5gum",
  "io-uring",
  "libc",

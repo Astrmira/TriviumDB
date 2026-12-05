@@ -1,6 +1,6 @@
 # TriviumDB Hook 开发指南
 
-> 本文介绍 `0.9.4` 的 `search*` 检索管线 Hook，覆盖 Rust、Python、Node.js 与 FFI 插件。TQL 的 Cascades/NodeSet 管线通过查询算子和 EXPLAIN 扩展。版本记录见[变更说明](changes/0.9.4.md)。
+> 本文介绍 `0.9.5` 的 `search*` 检索管线 Hook，覆盖 Rust、Python、Node.js 与 FFI 插件。TQL 的 Cascades/NodeSet 管线通过查询算子和 EXPLAIN 扩展。版本记录见[变更说明](changes/0.9.5.md)。
 
 ---
 
@@ -89,6 +89,8 @@ TriviumDB v0.6.0 引入的 Hook 系统提供了 **6 个管线关键阶段的自�
       │
   返回结果 + HookContext
 ```
+
+最终回调可以调整命中内容和顺序。回调返回后，内核按 `score >= min_score` 保留命中，再按回调给出的顺序取前 `top_k` 条。
 
 ---
 

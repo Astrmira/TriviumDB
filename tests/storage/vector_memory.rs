@@ -243,7 +243,14 @@ fn 映射几何溢出及零维在分配前拒绝() {
     let dir = TestDir::new();
     let path = dir.file("invalid.vec");
     std::fs::write(&path, [0u8; 8]).unwrap();
-    for (dim, count) in [(usize::MAX, 2), (2, usize::MAX), (0, 1), (3, 1)] {
+    for (dim, count) in [
+        (usize::MAX, 2),
+        (2, usize::MAX),
+        (0, 1),
+        (3, 1),
+        (1, 1),
+        (1, 0),
+    ] {
         assert!(matches!(
             VecPool::<f32>::open(std::path::Path::new(&path), dim, count),
             Err(triviumdb::TriviumError::CorruptedFile(_))
@@ -362,4 +369,34 @@ fn 向量池拒绝错误维度后记录边界保持完整() {
     assert_eq!(pool.total_count(), 1);
     assert_eq!(pool.get(0), Some(&[2., 3.][..]));
     assert_eq!(pool.get(usize::MAX), None);
+}
+
+#[test]
+fn 向量另存到不同文件组后逐槽重开() {
+    use triviumdb::database::MissingIndexPolicy;
+    let dir = TestDir::new();
+    let mut table = MemTable::<f32>::new(1);
+    let first = table.insert(&[10.], json!({"k":1})).unwrap();
+    let second = table.insert(&[20.], json!({"k":2})).unwrap();
+    let paths = ["source.tdb", "copy.tdb", "extended.tdb"].map(|name| dir.file(name));
+    for path in &paths[..2] {
+        file_format::save(&mut table, path, StorageMode::Mmap).unwrap();
+    }
+    let added = table.insert(&[30.], json!({"k":3})).unwrap();
+    file_format::save(&mut table, &paths[2], StorageMode::Mmap).unwrap();
+    drop(table);
+    for (i, path) in paths.iter().enumerate() {
+        let restored = file_format::load::<f32>(
+            path,
+            StorageMode::Mmap,
+            true,
+            false,
+            MissingIndexPolicy::Fallback,
+            false,
+        )
+        .unwrap();
+        assert_eq!(restored.get_vector(first), Some(&[10.][..]));
+        assert_eq!(restored.get_vector(second), Some(&[20.][..]));
+        assert_eq!(restored.get_vector(added), (i == 2).then_some(&[30.][..]));
+    }
 }

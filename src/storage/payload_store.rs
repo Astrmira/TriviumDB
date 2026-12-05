@@ -628,10 +628,52 @@ fn validate_json(raw: &[u8]) -> Result<()> {
         })
 }
 
+pub(crate) const MAX_JSON_DEPTH: usize = 127;
+
+/// 先按字节限制整个信封深度，再按业务字段自己的上限准入。
+pub(crate) fn decode_envelope<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    envelope_depth: usize,
+) -> serde_json::Result<T> {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = false;
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > MAX_JSON_DEPTH + envelope_depth {
+                        return Err(serde::de::Error::custom(
+                            "JSON 请求嵌套过深 (JSON request nesting exceeds limit)",
+                        ));
+                    }
+                }
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    decoder.disable_recursion_limit();
+    let record = T::deserialize(&mut decoder)?;
+    decoder.end()?;
+    Ok(record)
+}
+
 fn validate_depth(value: &serde_json::Value, depth: usize) -> Result<()> {
     match value {
         serde_json::Value::Array(values) => {
-            if depth >= 127 {
+            if depth >= MAX_JSON_DEPTH {
                 return Err(TriviumError::InvalidInput(
                     "JSON 容器嵌套超过 127 层 (JSON container nesting exceeds 127 levels)".into(),
                 ));
@@ -641,7 +683,7 @@ fn validate_depth(value: &serde_json::Value, depth: usize) -> Result<()> {
             }
         }
         serde_json::Value::Object(values) => {
-            if depth >= 127 {
+            if depth >= MAX_JSON_DEPTH {
                 return Err(TriviumError::InvalidInput(
                     "JSON 容器嵌套超过 127 层 (JSON container nesting exceeds 127 levels)".into(),
                 ));

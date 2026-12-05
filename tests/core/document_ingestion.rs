@@ -375,10 +375,13 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
         let old:DocumentWrite<f32>=serde_json::from_value(json!({"source_id":"note.txt","source_revision":"file-1","parser_id":"manual","content":"old","root":{"id":"10","vector":[0,1]},"blocks":[]})).unwrap();
         let old = db.put_document(old, None).unwrap();
         let id = "3dc0b6d9-0543-42e8-a292-5e466d67d1ab";
-        let start = begin(id, "10", "new 猫", json!(old.revision));
+        let start = begin(&id.to_uppercase(), "10", "new 猫", json!(old.revision));
         let first = request(&mut db, start.clone());
         assert_eq!(first["next_sequence"], 0);
-        assert_eq!(request(&mut db, start), first);
+        assert_eq!(
+            request(&mut db, begin(id, "10", "new 猫", json!(old.revision))),
+            first
+        );
         let batch = json!({"operation":"append_upload","upload_id":id,"batch":{"sequence":0,"content":"new ","blocks":[{"key":"p","kind":"paragraph","start_byte":0,"end_byte":7,"node":{"id":"20","vector":[1,1],"payload":{"chunk":1}}}]}});
         let ack = request(&mut db, batch.clone());
         assert_eq!(ack["next_sequence"], 1);
@@ -392,7 +395,12 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
         db.flush().unwrap();
         db.close().unwrap();
         let mut db = Database::<f32>::open_with_config(&path, config(mode)).unwrap();
-        assert_eq!(db.document_upload_status(id).unwrap().next_sequence, 1);
+        assert_eq!(
+            db.document_upload_status(&id.to_uppercase())
+                .unwrap()
+                .next_sequence,
+            1
+        );
         assert_eq!(db.get_document(10).unwrap().unwrap(), old);
         request(
             &mut db,
@@ -400,7 +408,7 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
         );
         let published = request(
             &mut db,
-            json!({"operation":"publish_upload","upload_id":id}),
+            json!({"operation":"publish_upload","upload_id":id.to_uppercase()}),
         );
         assert_eq!(published["content"], "new 猫");
         assert_eq!(db.all_node_ids().unwrap(), [10, 20]);
@@ -420,7 +428,11 @@ fn 分批候选跨重开幂等发布并保留旧版本可见性() {
             serde_json::to_value(db.get_document(10).unwrap()).unwrap(),
             published
         );
-        assert!(db.document_upload_status(id).unwrap().visible);
+        assert!(
+            db.document_upload_status(&id.to_uppercase())
+                .unwrap()
+                .visible
+        );
         db.delete(10).unwrap();
         assert!(db.list_document_uploads(None).unwrap().is_empty());
         db.flush().unwrap();
@@ -1478,4 +1490,42 @@ fn 缺失来源身份时指向对应输入字段() {
             json!({"field": field})
         );
     }
+}
+
+#[test]
+fn 共享文档请求按业务载荷深度准入并完整持久化() {
+    let root = TestDir::new("document_depth");
+    let path = root.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    for depth in [125usize, 126, 127, 150] {
+        let payload = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let command = format!(
+            r#"{{"operation":"put","document":{{"source_id":"d{depth}","source_revision":"1","parser_id":"plain","content":"hello","blocks":[],"root":{{"id":"{depth}","vector":[1,2],"payload":{payload}}}}}}}"#
+        );
+        let result = triviumdb::sdk::documents::request(&mut db, &command);
+        if depth <= 126 {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), "TDB_INVALID_INPUT");
+            assert_eq!(
+                error.info().write.unwrap().outcome,
+                triviumdb::error::WriteOutcome::NotCommitted
+            );
+        }
+    }
+    db.close().unwrap();
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    assert_eq!(db.all_node_ids().unwrap(), [125, 126]);
+    for depth in [125, 126] {
+        let record = db.get_payload(depth).unwrap().unwrap();
+        let mut value = &record["data"];
+        for _ in 0..depth {
+            let children = value.as_array().unwrap();
+            assert_eq!(children.len(), 1);
+            value = &children[0];
+        }
+        assert_eq!(value, &json!(1));
+    }
+    db.close().unwrap();
 }

@@ -111,6 +111,7 @@ pub struct CompactReachabilityOutput {
     pub results: Vec<ReachabilityHit>,
     pub visited_nodes: usize,
     pub traversed_edges: usize,
+    pub truncated: bool,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SubgraphNode {
@@ -447,7 +448,8 @@ pub(crate) fn traverse_compact_with_edge_budget<T: VectorType>(
     let mut traversed_edges = 0usize;
     let mut layer = 0;
     let mut next_width = 0usize;
-    while let Some((current, depth)) = queue.pop_front() {
+    let mut truncated = false;
+    'walk: while let Some((current, depth)) = queue.pop_front() {
         if depth != layer {
             layer = depth;
             next_width = 0;
@@ -456,7 +458,8 @@ pub(crate) fn traverse_compact_with_edge_budget<T: VectorType>(
         if depth >= config.max_depth {
             continue;
         }
-        let (targets, _targets_lease, scanned) = collect_targets(db, current, config, scans)?;
+        let (targets, _targets_lease, scanned, edge_limit) =
+            collect_targets(db, current, config, scans)?;
         traversed_edges += scanned;
         for target in targets {
             crate::graph::budget::check_control(&control)?;
@@ -467,11 +470,21 @@ pub(crate) fn traverse_compact_with_edge_budget<T: VectorType>(
             {
                 continue;
             }
-            if best_depth.len() >= config.max_visited_nodes {
-                return Err(TriviumError::QueryExecution(
-                    "图扩展访问节点数超过预算 (Graph expansion visited-node budget exceeded)"
-                        .into(),
-                ));
+            let exhausted = if best_depth.len() >= config.max_visited_nodes {
+                Some("图扩展访问节点数超过预算 (Graph expansion visited-node budget exceeded)")
+            } else if next_width >= config.max_frontier_size {
+                Some("图扩展前沿超过预算 (Graph expansion frontier budget exceeded)")
+            } else if next_depth >= config.min_depth && results.len() >= config.max_results {
+                Some("图扩展结果数超过预算 (Graph expansion result budget exceeded)")
+            } else {
+                None
+            };
+            if let Some(reason) = exhausted {
+                if config.exhaustion_policy == BudgetExhaustionPolicy::Error {
+                    return Err(TriviumError::QueryExecution(reason.into()));
+                }
+                truncated = true;
+                break 'walk;
             }
             db.facts().resize_instance_workspace(
                 &mut workspace,
@@ -479,23 +492,17 @@ pub(crate) fn traverse_compact_with_edge_budget<T: VectorType>(
             )?;
             best_depth.insert(target, next_depth);
             if next_depth >= config.min_depth {
-                if results.len() >= config.max_results {
-                    return Err(TriviumError::QueryExecution(
-                        "图扩展结果数超过预算 (Graph expansion result budget exceeded)".into(),
-                    ));
-                }
                 results.push(ReachabilityHit {
                     target_id: target,
                     depth: next_depth,
                 });
             }
-            if next_width >= config.max_frontier_size {
-                return Err(TriviumError::QueryExecution(
-                    "图扩展前沿超过预算 (Graph expansion frontier budget exceeded)".into(),
-                ));
-            }
             next_width += 1;
             queue.push_back((target, next_depth));
+        }
+        if edge_limit {
+            truncated = true;
+            break;
         }
     }
     results.sort_unstable_by_key(|hit| (hit.depth, hit.target_id));
@@ -503,6 +510,7 @@ pub(crate) fn traverse_compact_with_edge_budget<T: VectorType>(
         results,
         visited_nodes: best_depth.len(),
         traversed_edges,
+        truncated,
     })
 }
 
@@ -519,7 +527,7 @@ fn collect_target_slots<T: VectorType>(
 ) -> Result<usize> {
     let control = crate::request::control().unwrap_or_default();
     control.check()?;
-    let (targets, _targets_lease, scanned) = collect_targets(db, current, config, scans)?;
+    let (targets, _targets_lease, scanned, _) = collect_targets(db, current, config, scans)?;
     for target in &targets {
         crate::graph::budget::check_control(&control)?;
         if let Some(slot) = db.internal_slot_of(*target) {
@@ -547,6 +555,10 @@ pub(crate) fn traverse_compact_parallel_view<T: VectorType>(
     let control = crate::request::control().unwrap_or_default();
     control.check()?;
     validate(db, source_id, config)?;
+    // 部分结果必须是确定的 BFS 前缀，共享边额度不能由并行任务的调度顺序分配。
+    if config.exhaustion_policy == BudgetExhaustionPolicy::Partial {
+        return traverse_compact_view(db, source_id, config);
+    }
     let slot_count = db.internal_slot_count();
     let word_count = slot_count.div_ceil(64);
     let mut workspace = db
@@ -570,12 +582,17 @@ pub(crate) fn traverse_compact_parallel_view<T: VectorType>(
     let scans = EdgeScanBudget::new(config.max_edges);
     for depth in 0..config.max_depth {
         crate::graph::budget::check_control(&control)?;
-        let workers = rayon::current_num_threads().min(frontier.len()).max(1);
+        let chunk_size = if frontier.len() < 1_024 {
+            frontier.len()
+        } else {
+            frontier.len().div_ceil(rayon::current_num_threads())
+        };
+        let workers = frontier.len().div_ceil(chunk_size);
         db.facts().resize_instance_workspace(
             &mut workspace,
             state_bytes(visited_count, false, word_count, workers)?,
         )?;
-        let partials = if frontier.len() < 1_024 || workers == 1 {
+        let partials = if workers == 1 {
             let mut bitmap = vec![0u64; word_count];
             let mut edges = 0usize;
             for &slot in &frontier {
@@ -592,7 +609,6 @@ pub(crate) fn traverse_compact_parallel_view<T: VectorType>(
             }
             vec![(bitmap, edges)]
         } else {
-            let chunk_size = frontier.len().div_ceil(workers);
             frontier
                 .par_chunks(chunk_size)
                 .map(|chunk| {
@@ -658,7 +674,7 @@ pub(crate) fn traverse_compact_parallel_view<T: VectorType>(
                             .saturating_add(1),
                         false,
                         word_count,
-                        workers,
+                        0,
                     )?,
                 )?;
                 next_frontier.push(slot);
@@ -690,6 +706,7 @@ pub(crate) fn traverse_compact_parallel_view<T: VectorType>(
         results,
         visited_nodes: visited_count,
         traversed_edges,
+        truncated: false,
     })
 }
 
@@ -698,7 +715,7 @@ fn collect_targets<T: VectorType>(
     current: NodeId,
     config: &ReachabilityConfig,
     scans: &EdgeScanBudget,
-) -> Result<(Vec<NodeId>, crate::resources::RequestWorkspace, usize)> {
+) -> Result<(Vec<NodeId>, crate::resources::RequestWorkspace, usize, bool)> {
     let control = crate::request::control().unwrap_or_default();
     control.check()?;
     let CollectedSteps {
@@ -707,7 +724,7 @@ fn collect_targets<T: VectorType>(
         scanned,
         truncated,
     } = collect_steps(db, current, config, scans, None)?;
-    if truncated {
+    if truncated && config.exhaustion_policy == BudgetExhaustionPolicy::Error {
         return Err(TriviumError::QueryExecution(
             "图扩展检查边数超过预算 (Graph expansion examined-edge budget exceeded)".into(),
         ));
@@ -721,7 +738,7 @@ fn collect_targets<T: VectorType>(
     let mut targets = steps.iter().map(|step| step.to).collect::<Vec<_>>();
     targets.sort_unstable();
     targets.dedup();
-    Ok((targets, lease, scanned))
+    Ok((targets, lease, scanned, truncated))
 }
 
 pub fn query_subgraph<T: VectorType>(
@@ -974,6 +991,46 @@ mod admission_tests {
     use super::*;
     use crate::{ResourceLimits, ResourceRuntime};
     use serde_json::json;
+
+    #[test]
+    fn 小前沿在不同线程池中使用相同的遍历工作区() {
+        let mut db = MemTable::<f32>::new(1);
+        for id in 1..=8192 {
+            db.insert_with_id(id, &[1.], json!(null)).unwrap();
+        }
+        for target in 2..=9 {
+            db.link(1, target, "r".into(), 1.).unwrap();
+        }
+        let mut peaks = Vec::new();
+        for threads in [1, 8] {
+            let runtime = ResourceRuntime::new(ResourceLimits::default()).unwrap();
+            db.attach_resources(runtime.clone(), runtime.reserve_database(0).unwrap());
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let config = ReachabilityConfig {
+                max_depth: 2,
+                ..Default::default()
+            };
+            let output = pool
+                .install(|| traverse_compact_parallel(&db, 1, &config))
+                .unwrap();
+            assert_eq!(
+                output
+                    .results
+                    .iter()
+                    .map(|h| (h.target_id, h.depth))
+                    .collect::<Vec<_>>(),
+                (2..=9).map(|id| (id, 1)).collect::<Vec<_>>()
+            );
+            assert!(!output.truncated);
+            assert_eq!(runtime.stats().reserved_workspace_bytes, 0);
+            peaks.push(runtime.stats().peak_reserved_bytes);
+        }
+        assert!(peaks[0] > 0);
+        assert_eq!(peaks[0], peaks[1]);
+    }
 
     #[test]
     fn 所有可达性物理入口拒绝零共享余额并准确归还工作区() {

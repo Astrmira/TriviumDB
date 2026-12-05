@@ -260,7 +260,8 @@ pub(crate) fn restore<T: crate::VectorType>(
             .get(..len)
             .ok_or_else(|| corrupt("truncated record"))?;
         mt.check_load_allocation(len.saturating_mul(64))?;
-        let snapshot: NamedGraphSnapshot = serde_json::from_slice(record).map_err(corrupt)?;
+        let snapshot: NamedGraphSnapshot =
+            crate::named_graph::decode_record(record).map_err(corrupt)?;
         for id in &snapshot.graph.members {
             if !mt.contains(*id) {
                 return Err(corrupt("missing member"));

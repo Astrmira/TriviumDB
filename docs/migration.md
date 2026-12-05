@@ -1,6 +1,6 @@
 # 外部迁移工具
 
-> 本文说明 `0.9.4` 的外部迁移流程。`scripts/migrate.py` 调用独立的 `triviumdb-migrate` 原生执行器，在副本中恢复旧数据，核对完整事实后发布新目录。版本变更见[发布说明](changes/0.9.4.md)。
+> 本文说明 `0.9.5` 的外部迁移流程。`scripts/migrate.py` 调用独立的 `triviumdb-migrate` 原生执行器，在副本中恢复旧数据，核对完整事实后发布新目录。版本变更见[发布说明](changes/0.9.5.md)。
 
 ---
 
@@ -35,6 +35,8 @@
 
 ## 构建与执行
 
+> **0.8.9 数据卷升级至 0.9.5**：0.8.9 写出的主库格式为 9，目标格式为 15。先停掉访问旧卷的所有实例，保留主文件、WAL 与同目录的配套文件。下面以旧卷挂载在 `/data`、源库为 `/data/old.tdb` 为例。
+
 从与目标内核相同的源码检出构建迁移工具，保留该检出的独立锁文件：
 
 ```bash
@@ -42,6 +44,8 @@ cargo build --locked --manifest-path crates/triviumdb-migrate/Cargo.toml --targe
 python scripts/migrate.py --source /data/old.tdb --destination /data/current --check
 python scripts/migrate.py --source /data/old.tdb --destination /data/current --execute
 ```
+
+`--execute` 成功后，挂载包含目标文件组的目录。若容器内仍使用上述路径，将 `--database` 或 `TRIVIUMDB_DATABASE` 设为 `/data/current/database.tdb`，按原向量维度启动；嵌入式应用将同一路径传给 SDK。此次迁移完成后，后续重启直接使用目标库。
 
 Windows 可以使用带引号的绝对路径，目标父目录须已存在。脚本按 `--tool`、PATH、仓库 `target/migration/release`、`target/migration/debug` 查找执行器，调用前核对协议身份。默认操作为 `--check`。独立构建目录保存迁移器与来源后端的构建制品。
 

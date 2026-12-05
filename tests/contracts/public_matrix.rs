@@ -4,7 +4,6 @@
 //! Python/Node 绑定测试使用相同操作语义；此处验证稳定错误类别、ID、分页、索引和 Hook 契约。
 
 use serde_json::json;
-use std::collections::BTreeSet;
 use triviumdb::database::{AccessMode, Config, Database, StorageMode};
 use triviumdb::error::TriviumError;
 use triviumdb::hook::{HookContext, SearchHook};
@@ -122,9 +121,11 @@ fn 结构化错误契约覆盖维度_节点_只读_查询预算和API迁移() {
     cleanup(&path);
 }
 
-struct InvalidRecall;
+struct CustomRecall {
+    first_score: f32,
+}
 
-impl SearchHook for InvalidRecall {
+impl SearchHook for CustomRecall {
     fn on_custom_recall(
         &self,
         _query: &[f32],
@@ -139,7 +140,7 @@ impl SearchHook for InvalidRecall {
             },
             SearchHit {
                 id: 1,
-                score: f32::NAN,
+                score: self.first_score,
                 payload: json!({}),
             },
             SearchHit {
@@ -161,17 +162,19 @@ fn Hook非法命中不得越过最终公共结果契约() {
             .insert_with_id(id, &[1.0, 0.0], json!({"id": id}))
             .unwrap();
     }
-    database.set_hook(InvalidRecall).unwrap();
-    let result = database.search(&[1.0, 0.0], 10, 0, -1.0);
-    match result {
-        Ok(hits) => {
-            let ids = hits.into_iter().map(|hit| hit.id).collect::<BTreeSet<_>>();
-            assert!(!ids.contains(&0));
-        }
-        Err(error) => assert!(matches!(
-            error,
-            TriviumError::InvalidInput(_) | TriviumError::QueryExecution(_)
-        )),
-    }
+    database
+        .set_hook(CustomRecall { first_score: 0.75 })
+        .unwrap();
+    let hits = database.search(&[1.0, 0.0], 10, 0, -1.0).unwrap();
+    assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1, 2]);
+
+    database
+        .set_hook(CustomRecall {
+            first_score: f32::NAN,
+        })
+        .unwrap();
+    let error = database.search(&[1.0, 0.0], 10, 0, -1.0).unwrap_err();
+    assert_eq!(error.code(), "TDB_HOOK_EXECUTION");
+    drop(database);
     cleanup(&path);
 }

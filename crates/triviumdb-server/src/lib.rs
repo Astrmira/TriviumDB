@@ -16,9 +16,10 @@ use axum::{
     routing::{delete, get, post},
 };
 use engine::{EngineConfig, EngineHandle};
+pub use protocol::ApiError;
 use protocol::{
-    ApiError, BatchGetRequest, BulkEdgeRecord, BulkNodeRecord, ConditionalMutationRequest,
-    DeleteManyRequest, ExecutePreparedRequest, HealthDetailsResponse, HealthResponse, IndexRequest,
+    BatchGetRequest, BulkEdgeRecord, BulkNodeRecord, ConditionalMutationRequest, DeleteManyRequest,
+    ExecutePreparedRequest, HealthDetailsResponse, HealthResponse, IndexRequest,
     IndexedLookupRequest, PrepareRequest, SubstringLookupRequest, TqlRequest, TransactionOperation,
     TransactionRequest, TransactionResponse, projection_columns,
 };
@@ -755,10 +756,10 @@ async fn search_vector(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    if headers
+    if !headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        != Some("application/vnd.triviumdb.vector+f32")
+        .is_some_and(|media| media.eq_ignore_ascii_case("application/vnd.triviumdb.vector+f32"))
     {
         return Err(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -1188,29 +1189,39 @@ async fn get_node(
         .get_node(id, request_deadline(Instant::now(), state.request_timeout)?)
         .await?;
     let node_etag = result.version.node_etag(id, result.node_version);
-    let edge_versions = result
-        .edge_versions
-        .into_iter()
-        .map(|(target, label, etag)| {
-            serde_json::json!({
-                "targetId": target.to_string(),
-                "label": label,
-                "etag": etag,
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Version {
+        target_id: String,
+        label: String,
+        etag: String,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct NodeResponse<'a> {
+        node: protocol::WireNode<'a>,
+        generation: String,
+        version: &'a str,
+        edge_versions: Vec<Version>,
+    }
+    let body = NodeResponse {
+        node: protocol::WireNode(&result.node),
+        generation: result.version.global_etag(),
+        version: &node_etag,
+        edge_versions: result
+            .edge_versions
+            .into_iter()
+            .map(|(id, label, etag)| Version {
+                target_id: id.to_string(),
+                label,
+                etag,
             })
-        })
-        .collect::<Vec<_>>();
-    let mut response = Json(serde_json::json!({
-        "node": protocol::WireNode(&result.node),
-        "generation": result.version.global_etag(),
-        "version": node_etag,
-        "edgeVersions": edge_versions,
-    }))
-    .into_response();
-    insert_etag(
-        response.headers_mut(),
+            .collect(),
+    };
+    json_bytes_response(
+        encode_bounded_json(&body, MAX_RESPONSE_BYTES)?,
         &result.version.node_representation_etag(&node_etag),
-    )?;
-    Ok(response)
+    )
 }
 
 fn reachability_direction(
@@ -1293,16 +1304,39 @@ async fn get_neighbors(
             retained.contains(&edge.source_id) && retained.contains(&edge.target_id)
         });
     }
-    Ok(Json(serde_json::json!({
-        "nodes": result.nodes.into_iter().map(|node| serde_json::json!({
-            "type": "node", "id": node.id.to_string(), "payload": protocol::SafeJson(&node.payload)
-        })).collect::<Vec<_>>(),
-        "edges": result.edges.into_iter().map(encode_graph_edge).collect::<Vec<_>>(),
-        "visitedNodes": result.visited_nodes,
-        "traversedEdges": result.traversed_edges,
-        "truncated": result.truncated,
-        "generation": version.global_etag(),
-    })))
+    #[derive(serde::Serialize)]
+    struct Neighbor<'a> {
+        r#type: &'static str,
+        id: String,
+        payload: protocol::SafeJson<'a>,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Neighbors<'a> {
+        nodes: Vec<Neighbor<'a>>,
+        edges: Vec<GraphEdgeResponse<'a>>,
+        visited_nodes: usize,
+        traversed_edges: usize,
+        truncated: bool,
+        generation: String,
+    }
+    let body = Neighbors {
+        nodes: result
+            .nodes
+            .iter()
+            .map(|n| Neighbor {
+                r#type: "node",
+                id: n.id.to_string(),
+                payload: protocol::SafeJson(&n.payload),
+            })
+            .collect(),
+        edges: result.edges.iter().map(encode_graph_edge).collect(),
+        visited_nodes: result.visited_nodes,
+        traversed_edges: result.traversed_edges,
+        truncated: result.truncated,
+        generation: version.global_etag(),
+    };
+    bounded_response(&body)
 }
 
 async fn get_edges(
@@ -1326,15 +1360,24 @@ async fn get_edges(
             request_deadline(Instant::now(), state.request_timeout)?,
         )
         .await?;
-    let edges = edges.into_iter().map(encode_graph_edge).collect::<Vec<_>>();
-    Ok(Json(serde_json::json!({
-        "edges": edges,
-        "total": total,
-        "offset": query.offset,
-        "limit": query.limit,
-        "hasMore": query.offset.saturating_add(edges.len()) < total,
-        "generation": version.global_etag(),
-    })))
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct EdgePage<'a> {
+        edges: Vec<GraphEdgeResponse<'a>>,
+        total: usize,
+        offset: usize,
+        limit: usize,
+        has_more: bool,
+        generation: String,
+    }
+    bounded_response(&EdgePage {
+        edges: edges.iter().map(encode_graph_edge).collect(),
+        total,
+        offset: query.offset,
+        limit: query.limit,
+        has_more: query.offset.saturating_add(edges.len()) < total,
+        generation: version.global_etag(),
+    })
 }
 
 async fn batch_get_nodes(
@@ -1377,39 +1420,75 @@ async fn get_paths(
             request_deadline(Instant::now(), state.request_timeout)?,
         )
         .await?;
+    #[derive(serde::Serialize)]
+    struct PathRow<'a> {
+        nodes: Vec<String>,
+        edges: Vec<GraphEdgeResponse<'a>>,
+    }
+    #[derive(serde::Serialize)]
+    struct Paths<'a> {
+        paths: Vec<PathRow<'a>>,
+        truncated: bool,
+        generation: String,
+    }
     let paths = result
         .results
-        .into_iter()
-        .map(|result| {
-            serde_json::json!({
-                "nodes": result.path.into_iter().map(|id| id.to_string()).collect::<Vec<_>>(),
-                "edges": result.steps.into_iter().map(|step| serde_json::json!({
-                    "type": "edge",
-                    "source": step.edge_source.to_string(),
-                    "target": step.edge_target.to_string(),
-                    "label": step.label,
-                    "weight": step.weight,
-                    "metadata": protocol::SafeJson(&step.metadata),
-                })).collect::<Vec<_>>(),
-            })
+        .iter()
+        .map(|path| PathRow {
+            nodes: path.path.iter().map(u64::to_string).collect(),
+            edges: path
+                .steps
+                .iter()
+                .map(|step| GraphEdgeResponse {
+                    r#type: "edge",
+                    source: step.edge_source.to_string(),
+                    target: step.edge_target.to_string(),
+                    label: &step.label,
+                    weight: step.weight,
+                    metadata: protocol::SafeJson(&step.metadata),
+                })
+                .collect(),
         })
-        .collect::<Vec<_>>();
-    Ok(Json(serde_json::json!({
-        "paths": paths,
-        "truncated": result.truncated,
-        "generation": version.global_etag(),
-    })))
+        .collect();
+    bounded_response(&Paths {
+        paths,
+        truncated: result.truncated,
+        generation: version.global_etag(),
+    })
 }
 
-fn encode_graph_edge(edge: triviumdb::graph::reachability::SubgraphEdge) -> serde_json::Value {
-    serde_json::json!({
-        "type": "edge",
-        "source": edge.source_id.to_string(),
-        "target": edge.target_id.to_string(),
-        "label": edge.label,
-        "weight": edge.weight,
-        "metadata": protocol::SafeJson(&edge.metadata),
-    })
+#[derive(serde::Serialize)]
+struct GraphEdgeResponse<'a> {
+    r#type: &'static str,
+    source: String,
+    target: String,
+    label: &'a str,
+    weight: f32,
+    metadata: protocol::SafeJson<'a>,
+}
+fn encode_graph_edge(edge: &triviumdb::graph::reachability::SubgraphEdge) -> GraphEdgeResponse<'_> {
+    GraphEdgeResponse {
+        r#type: "edge",
+        source: edge.source_id.to_string(),
+        target: edge.target_id.to_string(),
+        label: &edge.label,
+        weight: edge.weight,
+        metadata: protocol::SafeJson(&edge.metadata),
+    }
+}
+
+fn bounded_response(value: &impl serde::Serialize) -> Result<Response, ApiError> {
+    Ok((
+        [(header::CONTENT_TYPE, "application/json")],
+        encode_bounded_json(value, MAX_RESPONSE_BYTES)?,
+    )
+        .into_response())
+}
+
+#[derive(serde::Serialize)]
+struct LookupIds<T> {
+    count: usize,
+    ids: Vec<T>,
 }
 
 async fn indexed_lookup(
@@ -1424,7 +1503,10 @@ async fn indexed_lookup(
             request_deadline(Instant::now(), state.request_timeout)?,
         )
         .await?;
-    Ok(Json(serde_json::json!({ "ids": ids, "count": ids.len() })))
+    bounded_response(&LookupIds {
+        count: ids.len(),
+        ids,
+    })
 }
 
 async fn substring_lookup(
@@ -1439,7 +1521,10 @@ async fn substring_lookup(
             request_deadline(Instant::now(), state.request_timeout)?,
         )
         .await?;
-    Ok(Json(serde_json::json!({ "ids": ids, "count": ids.len() })))
+    bounded_response(&LookupIds {
+        count: ids.len(),
+        ids,
+    })
 }
 
 async fn compare_and_set_payload_field(

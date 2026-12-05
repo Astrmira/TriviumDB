@@ -1,6 +1,6 @@
 # TriviumDB Server（HTTP 服务端版）
 
-> 本文说明 `0.9.4` 源码中的 nightly Server，覆盖 HTTP 协议、并发调度、部署与关闭。服务端使用 Rust、Axum 和 Tokio，许可为 Apache-2.0。版本记录见[变更说明](changes/0.9.4.md)。
+> 本文说明 `0.9.5` 源码中的 nightly Server，覆盖 HTTP 协议、并发调度、部署与关闭。服务端使用 Rust、Axum 和 Tokio，许可为 Apache-2.0。版本记录见[变更说明](changes/0.9.5.md)。
 
 ---
 
@@ -95,6 +95,8 @@ cargo build --release -p triviumdb-server
   --listen 0.0.0.0:8080 \
   --dim 1536
 ```
+
+> **更换镜像前检查旧数据卷**：从 0.8.9 升级至 0.9.5 时，先停服，保留整卷，用目标版本的[外部迁移工具](migration.md#构建与执行)将旧库迁移到新目录。挂载目标文件组，并把 `--database` 或 `TRIVIUMDB_DATABASE` 指向其中的 `database.tdb`。若仍指向旧库，Server 会以状态码 `1` 退出；可在 `docker logs <容器名>` 中查找 `TDB_MIGRATION_REQUIRED` 及来源、目标格式号。
 
 健康检查：
 

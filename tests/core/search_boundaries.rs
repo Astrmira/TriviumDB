@@ -6,6 +6,38 @@ use triviumdb::database::{Config, SearchConfig, StorageMode};
 use triviumdb::index::quiver::{BqNavigationScorer, QuIVer, QuIVerConfig, QuIVerSearchConfig};
 use triviumdb::{Database, VectorType};
 
+#[test]
+fn 混合搜索的零文本权重保留稠密分数与集合() {
+    let root = support::TestDir::new("zero-text-weight");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(1, &[1., 0.], json!(null)).unwrap();
+    db.insert_with_id(2, &[-1., 0.], json!(null)).unwrap();
+    db.index_text(2, "alpha").unwrap();
+    let cfg = SearchConfig {
+        top_k: 2,
+        expand_depth: 0,
+        min_score: 0.,
+        text_boost: 0.,
+        enable_text_hybrid_search: true,
+        ..Default::default()
+    };
+    for text in ["alpha", "unregistered"] {
+        for hits in [
+            db.search_hybrid(Some(text), Some(&[1., 0.]), &cfg).unwrap(),
+            db.search_hybrid_with_context(Some(text), Some(&[1., 0.]), &cfg)
+                .unwrap()
+                .0,
+        ] {
+            assert_eq!(
+                hits.into_iter()
+                    .map(|hit| (hit.id, hit.score))
+                    .collect::<Vec<_>>(),
+                [(1, 1.)]
+            );
+        }
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn 固定混合召回在词项倒排记录中取消并可重试() {
@@ -486,7 +518,8 @@ fn 失败的有状态查询保留下一次扩散分数() {
     let search = SearchConfig {
         top_k: 2,
         expand_depth: 1,
-        min_score: 0.8,
+        // 排除零相似度种子，同时保留再次扩散后两个正分数。
+        min_score: 0.01,
         force_brute_force: true,
         enable_refractory_fatigue: true,
         ..Default::default()
@@ -1253,4 +1286,84 @@ fn 实例预算在检索解码和解析身份复制前生效() {
             .len(),
         65536
     );
+}
+
+#[test]
+fn 预处理的配置决定本次文本召回() {
+    use triviumdb::{HookContext, SearchConfig, SearchHook};
+    struct EnableText;
+    impl SearchHook for EnableText {
+        fn on_pre_search(&self, _: &mut Vec<f32>, cfg: &mut SearchConfig, _: &mut HookContext) {
+            cfg.text_boost = 1.;
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        triviumdb::Database::<f32>::open(dir.path().join("text.tdb").to_str().unwrap(), 2).unwrap();
+    db.insert_with_id(1, &[1., 0.], serde_json::json!({}))
+        .unwrap();
+    db.index_text(1, "needle").unwrap();
+    db.set_hook(EnableText).unwrap();
+    let config = SearchConfig {
+        text_boost: 0.,
+        expand_depth: 0,
+        enable_text_hybrid_search: true,
+        ..Default::default()
+    };
+    let hits = db.search_hybrid(Some("needle"), None, &config).unwrap();
+    assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn 最终回调非有限分数按回调错误返回() {
+    struct Override(f32);
+    impl triviumdb::SearchHook for Override {
+        fn on_post_search(
+            &self,
+            hits: &mut Vec<triviumdb::SearchHit>,
+            _: &mut triviumdb::HookContext,
+        ) {
+            hits[0].score = self.0;
+        }
+    }
+    let root = support::TestDir::new("hook_nonfinite");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 1).unwrap();
+    db.insert_with_id(10, &[1.], json!({})).unwrap();
+    for score in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        db.set_hook(Override(score)).unwrap();
+        assert_eq!(
+            db.search(&[1.], 1, 0, 0.).unwrap_err().code(),
+            "TDB_HOOK_EXECUTION"
+        );
+    }
+    db.clear_hook();
+    assert_eq!(db.search(&[1.], 1, 0, 0.).unwrap()[0].id, 10);
+}
+
+#[test]
+fn 最终回调扩展结果仍服从分数和数量上限() {
+    struct Expand;
+    impl triviumdb::SearchHook for Expand {
+        fn on_post_search(
+            &self,
+            hits: &mut Vec<triviumdb::SearchHit>,
+            _: &mut triviumdb::HookContext,
+        ) {
+            let first = hits[0].clone();
+            hits[0].score = -1.;
+            hits.extend([first.clone(), first]);
+        }
+    }
+    let root = support::TestDir::new("hook_final_page");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 2).unwrap();
+    db.insert_with_id(10, &[1., 0.], json!({})).unwrap();
+    db.set_hook(Expand).unwrap();
+    let hits = db.search(&[1., 0.], 1, 0, 0.).unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit.id, hit.score))
+            .collect::<Vec<_>>(),
+        [(10, 1.)]
+    );
+    db.close().unwrap();
 }

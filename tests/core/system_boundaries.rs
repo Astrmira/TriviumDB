@@ -67,7 +67,8 @@ fn 冷正文的条件更新及两类索引复核在解码前检查配额() {
         let mut db = Database::<f32>::open_with_config(&path, config).unwrap();
         let baseline = db.estimated_memory();
         db.set_memory_limit(baseline + 1024 * 1024).unwrap();
-        for operation in 0..3 {
+        let before = std::fs::read(format!("{path}.wal")).unwrap();
+        for operation in 0..5 {
             let error = match operation {
                 0 => db
                     .compare_and_set_payload_field(1, "flag", &json!(true), json!(false))
@@ -75,11 +76,18 @@ fn 冷正文的条件更新及两类索引复核在解码前检查配额() {
                 1 => db
                     .indexed_lookup(&[("flag".into(), json!(true))], 1)
                     .unwrap_err(),
-                _ => db.substring_lookup("name", "ound", 1).unwrap_err(),
+                2 => db.substring_lookup("name", "ound", 1).unwrap_err(),
+                3 => db.delete(1).unwrap_err(),
+                _ => {
+                    let mut tx = db.begin_tx();
+                    tx.delete(1);
+                    tx.commit().unwrap_err()
+                }
             };
             assert_eq!(error.code(), "TDB_CAPACITY_RESERVATION_REJECTED");
             assert_eq!(db.estimated_memory(), baseline);
         }
+        assert_eq!(std::fs::read(format!("{path}.wal")).unwrap(), before);
         // 此额度足以解码 1.25 MiB 正文，但不足以同时保留缓存、更新副本和序列化缓冲。
         let wal = std::fs::read(format!("{path}.wal")).unwrap();
         db.set_memory_limit(baseline + 4 * 1024 * 1024).unwrap();
@@ -97,6 +105,38 @@ fn 冷正文的条件更新及两类索引复核在解码前检查配额() {
             [1]
         );
     }
+}
+
+#[test]
+fn 低选择性索引仅为实际交集分配结果空间() {
+    let root = TestDir::new("streamed-equality");
+    let path = root.file("data.tdb");
+    let cfg = Config {
+        dim: 1,
+        memory_limit: 12 * 1024 * 1024,
+        auto_build_quiver: false,
+        payload_cache_bytes: 0,
+        ..Default::default()
+    };
+    let mut db = Database::<f32>::open_with_runtime(&path, cfg, limited()).unwrap();
+    let mut tx = db.begin_tx();
+    for id in 1..=2049 {
+        tx.insert_with_id(id, &[1.], json!({"left":id <= 1025, "right":id >= 1025}));
+    }
+    tx.commit().unwrap();
+    db.create_index("left").unwrap();
+    db.create_bitmap_index("right").unwrap();
+    db.close().unwrap();
+
+    let mut db = Database::<f32>::open_with_runtime(&path, cfg, limited()).unwrap();
+    // 每份完整命中列表都超过 8 KiB；交集只含 1025。
+    db.set_memory_limit(db.estimated_memory() + 4096).unwrap();
+    let fields = [("left".into(), json!(true)), ("right".into(), json!(true))];
+    assert_eq!(db.indexed_lookup(&fields, 1).unwrap(), [1025]);
+    assert_eq!(
+        db.indexed_lookup(&fields[..1], 1).unwrap_err().code(),
+        "TDB_QUERY_BUDGET"
+    );
 }
 
 #[test]

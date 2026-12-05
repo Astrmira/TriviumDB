@@ -344,6 +344,65 @@ fn payload增长在各更新入口遵守预算且失败保持原值和wal() {
 }
 
 #[test]
+fn 各写入口在追加wal前准入不同子串的索引增长() {
+    let root = support::TestDir::new("ngram_write_admission");
+    let text: String = (0..1500)
+        .map(|i| char::from_u32(0x4e00 + i).unwrap())
+        .collect();
+    for mode in [StorageMode::Rom, StorageMode::Mmap] {
+        let path = root.file(&format!("{mode:?}.tdb"));
+        let cfg = config(mode, 0);
+        let mut db = Database::<f32>::open_with_config(&path, cfg).unwrap();
+        db.insert_with_id(1, &[1., 0.], json!({"s":"abc"})).unwrap();
+        db.create_ngram_index("s").unwrap();
+        // 此额度容得下新字符串与编码副本，但容不下 1498 个各不相同的索引键。
+        db.set_memory_limit(db.estimated_memory() + 48_000).unwrap();
+        let wal = std::fs::read(format!("{path}.wal")).unwrap();
+        for operation in [
+            "insert",
+            "insert_id",
+            "update",
+            "patch",
+            "cas",
+            "upsert",
+            "tx",
+        ] {
+            let payload = json!({"s": text});
+            let result = match operation {
+                "insert" => db.insert(&[0., 1.], payload).map(|_| ()),
+                "insert_id" => db.insert_with_id(2, &[0., 1.], payload),
+                "update" => db.update_payload(1, payload),
+                "patch" => db.patch_payload(1, json!({"$set":payload})),
+                "cas" => db.compare_and_set_payload_field(1, "s", &json!("abc"), json!(text)),
+                "upsert" => db.upsert_with_id(1, &[0., 1.], payload),
+                _ => {
+                    let mut tx = TxBuilder::new();
+                    tx.update_payload(1, payload);
+                    tx.update_payload(1, json!({"s":"abc"}));
+                    db.commit_tx(tx).map(|_| ())
+                }
+            };
+            assert_eq!(
+                result.unwrap_err().code(),
+                "TDB_CAPACITY_RESERVATION_REJECTED",
+                "{operation}"
+            );
+            assert_eq!(std::fs::read(format!("{path}.wal")).unwrap(), wal);
+            assert_eq!(db.node_count().unwrap(), 1);
+            assert_eq!(db.get_payload(1).unwrap(), Some(json!({"s":"abc"})));
+            assert_eq!(db.substring_lookup("s", "abc", 1).unwrap(), [1]);
+        }
+        db.set_memory_limit(0).unwrap();
+        db.update_payload(1, json!({"s": text})).unwrap();
+        db.close().unwrap();
+        let mut reopened = Database::<f32>::open_with_config(&path, cfg).unwrap();
+        assert_eq!(reopened.get_payload(1).unwrap(), Some(json!({"s": text})));
+        assert_eq!(reopened.substring_lookup("s", &text[..9], 1).unwrap(), [1]);
+        reopened.close().unwrap();
+    }
+}
+
+#[test]
 fn inc精确整数跨符号边界和小数持久化() {
     let root = support::TestDir::new("inc_exact");
     let path = root.file("numbers.tdb");

@@ -1716,6 +1716,19 @@ async fn 导入按媒体类型对象形态和单份事实深度准入() {
             .status(),
         StatusCode::NOT_FOUND
     );
+    for (id, depth, status) in [(9, 127, StatusCode::OK), (10, 128, StatusCode::BAD_REQUEST)] {
+        let operation = row(id, depth).replacen('{', r#"{"op":"insert","#, 1);
+        let body = format!(r#"{{"operations":[{operation}]}}"#);
+        let res = raw_request(
+            app.clone(),
+            "POST",
+            "/v1/transactions",
+            body.into_bytes(),
+            &[("content-type", "application/json")],
+        )
+        .await;
+        assert_eq!(res.status(), status);
+    }
     let response = raw_request(app.clone(), "POST", path, row(1, 127).into_bytes(), &media).await;
     assert_eq!(response.status(), StatusCode::OK);
     let response = request(app, "GET", "/v1/nodes/1", None, &[]).await;
@@ -2237,7 +2250,7 @@ async fn ndjson导入失败保持事务原子性() {
 }
 
 #[tokio::test]
-async fn 向量和批量节点响应按编码后字节数拒绝超限结果() {
+async fn 节点图与检索响应按编码后字节数拒绝超限结果() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("response-limit.tdb");
     let config = Config {
@@ -2253,6 +2266,11 @@ async fn 向量和批量节点响应按编码后字节数拒绝超限结果() {
         for id in 1..=3 {
             db.insert_with_id(id, &[1., 0.], payload.clone()).unwrap();
         }
+        // 单节点和图分页也使用相同的编码上限，边元数据须计入实际输出。
+        for (target, label) in [(2, "a"), (2, "b"), (3, "c")] {
+            db.upsert_edge(1, target, label, 1., payload.clone())
+                .unwrap();
+        }
         db.close().unwrap();
     }
     let (app, shutdown) = triviumdb_server::build_app_with_shutdown(ServerConfig {
@@ -2264,6 +2282,9 @@ async fn 向量和批量节点响应按编码后字节数拒绝超限结果() {
     .unwrap();
     let vector = [1.0f32.to_le_bytes(), 0.0f32.to_le_bytes()].concat();
     for response in [
+        request(app.clone(), "GET", "/v1/nodes/1", None, &[]).await,
+        request(app.clone(), "GET", "/v1/nodes/1/neighbors", None, &[]).await,
+        request(app.clone(), "GET", "/v1/nodes/1/edges", None, &[]).await,
         raw_request(
             app.clone(),
             "POST",
@@ -2311,7 +2332,7 @@ async fn 二进制f32向量检索与边界校验() {
         "POST",
         "/v1/search/vector?top_k=2&min_score=0.9&force_brute_force=true",
         bytes,
-        &[("content-type", "application/vnd.triviumdb.vector+f32")],
+        &[("content-type", "Application/Vnd.Triviumdb.Vector+F32")],
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2844,4 +2865,57 @@ async fn 超时超出时钟范围时在打开数据库前拒绝启动() {
     assert_eq!(body["code"], "TDB_INVALID_INPUT");
     assert_eq!(body["target"]["field"], "request_timeout");
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn 旧库启动失败时向运维报告一次性迁移入口和切换路径() {
+    use std::{fs, path::Path, process::Command};
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/release_090/f32/mmap/checkpoint");
+    let dir = tempfile::tempdir().unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+    }
+    for format in ["pretty", "json"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_triviumdb-server"))
+            .arg("--database")
+            .arg(dir.path().join("sample.tdb"))
+            .args([
+                "--dim",
+                "2",
+                "--listen",
+                "127.0.0.1:0",
+                "--log-format",
+                format,
+            ])
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        let first = stderr.lines().next().expect("缺少迁移诊断");
+        if format == "pretty" {
+            assert!(first.starts_with("TDB_MIGRATION_REQUIRED"), "{stderr}");
+            assert!(first.contains("scripts/migrate.py"), "{stderr}");
+        } else {
+            let diagnostic: Value = serde_json::from_str(first).unwrap();
+            assert_eq!(diagnostic["code"], "TDB_MIGRATION_REQUIRED");
+            assert_eq!(diagnostic["details"]["component"], "database");
+            assert_eq!(diagnostic["details"]["found"], 10);
+            assert_eq!(
+                diagnostic["details"]["current"],
+                triviumdb::storage::file_format::CURRENT_VERSION
+            );
+            assert_eq!(
+                diagnostic["details"]["migration_entrypoint"],
+                "scripts/migrate.py"
+            );
+        }
+        assert!(
+            first.contains("TRIVIUMDB_DATABASE") && first.contains("database.tdb"),
+            "{stderr}"
+        );
+    }
 }

@@ -94,6 +94,37 @@ pub(crate) fn write_or_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     })
 }
 
+fn push_property_match<T: VectorType>(
+    mt: &MemTable<T>,
+    workspace: &mut crate::resources::RequestWorkspace,
+    result: &mut Vec<NodeId>,
+    id: NodeId,
+    max_results: usize,
+) -> Result<()> {
+    if result.len() == max_results {
+        return Err(TriviumError::QueryRowBudgetExceeded {
+            budget: max_results,
+        });
+    }
+    if result.len() == result.capacity() {
+        let growth = result.capacity().max(4).min(max_results - result.len());
+        let next = workspace
+            .bytes()
+            .saturating_add(growth.saturating_mul(size_of::<NodeId>()));
+        // 扩容复制期间旧缓冲和新缓冲可能同时存活。
+        let old_bytes = result.capacity().saturating_mul(size_of::<NodeId>());
+        mt.resize_instance_workspace(workspace, next.saturating_add(old_bytes))?;
+        result
+            .try_reserve_exact(growth)
+            .map_err(|e| TriviumError::CapacityAllocationFailed {
+                reason: e.to_string(),
+            })?;
+        mt.resize_instance_workspace(workspace, next)?;
+    }
+    result.push(id);
+    Ok(())
+}
+
 fn verified_property_matches<T: VectorType>(
     mt: &MemTable<T>,
     candidates: impl IntoIterator<Item = NodeId>,
@@ -101,15 +132,11 @@ fn verified_property_matches<T: VectorType>(
     matches: impl Fn(&serde_json::Value) -> bool,
 ) -> Result<Vec<NodeId>> {
     let mut ids = Vec::new();
+    let mut workspace = mt.reserve_instance_workspace(0)?;
     for id in candidates {
         crate::request::check_current()?;
         if mt.payload_matches(id, &matches)? {
-            if ids.len() == max_results {
-                return Err(TriviumError::QueryRowBudgetExceeded {
-                    budget: max_results,
-                });
-            }
-            ids.push(id);
+            push_property_match(mt, &mut workspace, &mut ids, id, max_results)?;
         }
     }
     ids.sort_unstable();
@@ -448,15 +475,18 @@ impl<T: VectorType> PreparedQuiverBuild<T> {
             let pool = self
                 .resource_runtime
                 .pool(self.resource_runtime.parallelism())?;
-            let index = pool.install_task(Some(self._operation_guard.resource_task.id()), || {
-                MemTable::<T>::build_quiver_snapshot(self.snapshot, &self.config)
-            });
+            let control = crate::request::control().unwrap_or_default();
+            let index = pool
+                .install_task(Some(self._operation_guard.resource_task.id()), || {
+                    MemTable::<T>::build_quiver_snapshot(self.snapshot, &self.config, &control)
+                })?;
             #[cfg(feature = "test-hooks")]
             crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeQuiverPublish);
             let mut mt = write_or_recover(&self.memtable);
             mt.ensure_readable()?;
             let wal = lock_or_recover(&self.wal);
             wal.ensure_writable()?;
+            control.check()?;
             let published = mt.publish_quiver_if_current(source_generation, index);
             self.build_guard
                 .flight
@@ -525,7 +555,7 @@ impl<T: VectorType> QuiverBuildHandle<T> {
                 };
                 let workspace =
                     mt.reserve_instance_workspace(mt.quiver_build_peak_bytes(&config))?;
-                (mt.quiver_build_snapshot(), workspace, build_guard)
+                (mt.quiver_build_snapshot()?, workspace, build_guard)
             };
             let Some(snapshot) = snapshot else {
                 return Ok(None);
@@ -798,18 +828,6 @@ impl<T: VectorType> SearchHandle<T> {
             return Ok((Vec::new(), response));
         }
         let response = Mutex::new(response);
-        if !search_config.force_brute_force {
-            quiver_runtime::prepare_configured_rerank(
-                &self.memtable,
-                &self.wal,
-                &self.db_path,
-                self.storage_mode,
-                self.access_mode,
-                memory_limit,
-                false,
-            )?;
-        }
-
         let request = crate::request::current();
         let search_one = |query: &Vec<T>| -> Result<Vec<R>> {
             let _context = request
@@ -821,6 +839,17 @@ impl<T: VectorType> SearchHandle<T> {
                 &self.memtable,
                 &self.quiver_builds,
                 memory_limit,
+                || {
+                    quiver_runtime::prepare_configured_rerank(
+                        &self.memtable,
+                        &self.wal,
+                        &self.db_path,
+                        self.storage_mode,
+                        self.access_mode,
+                        memory_limit,
+                        false,
+                    )
+                },
                 &self.hook(),
                 None,
                 Some(query),
@@ -1620,20 +1649,22 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                     }
                 };
                 let workspace = mt.reserve_instance_workspace(mt.quiver_build_peak_bytes(&cfg))?;
-                (build_guard, workspace, mt.quiver_build_snapshot())
+                (build_guard, workspace, mt.quiver_build_snapshot()?)
             };
             if let Some(snapshot) = snapshot {
                 let source_generation = snapshot.generation;
+                let control = crate::request::control().unwrap_or_default();
                 let index = self
                     .resource_runtime
                     .pool(self.resource_runtime.parallelism())?
-                    .install(|| MemTable::<T>::build_quiver_snapshot(snapshot, &cfg));
+                    .install(|| MemTable::<T>::build_quiver_snapshot(snapshot, &cfg, &control))?;
                 #[cfg(feature = "test-hooks")]
                 crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeQuiverPublish);
                 let mut mt = write_or_recover(&self.memtable);
                 mt.ensure_readable()?;
                 let wal = lock_or_recover(&self.wal);
                 wal.ensure_writable()?;
+                control.check()?;
                 let published = mt.publish_quiver_if_current(source_generation, index);
                 build_guard
                     .flight
@@ -2039,10 +2070,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 mt.ensure_additional_memory(
                     self.memory_limit,
                     mt.estimate_reserve_bytes(1)?
-                        .saturating_add(payload_str.len().saturating_mul(2))
-                        .saturating_add(crate::storage::payload_store::estimate_json_memory(
-                            &payload,
-                        ))
+                        .saturating_add(mt.payload_write_bytes(&payload, payload_str.len(), id)?)
                         .saturating_add(vector.len().saturating_mul(std::mem::size_of::<T>()))
                         .saturating_add(256),
                 )?;
@@ -2098,10 +2126,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 mt.ensure_additional_memory(
                     self.memory_limit,
                     mt.estimate_reserve_bytes(1)?
-                        .saturating_add(payload_str.len().saturating_mul(2))
-                        .saturating_add(crate::storage::payload_store::estimate_json_memory(
-                            &payload,
-                        ))
+                        .saturating_add(mt.payload_write_bytes(&payload, payload_str.len(), id)?)
                         .saturating_add(vector.len().saturating_mul(std::mem::size_of::<T>()))
                         .saturating_add(256),
                 )?;
@@ -2369,9 +2394,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             })?;
             object.insert(field.to_owned(), replacement);
             let encoded = crate::storage::payload_store::json_encoded_len(&payload)?;
-            let additional = encoded.saturating_mul(2).saturating_add(
-                crate::storage::payload_store::estimate_json_memory(&payload),
-            );
+            let additional = mt.payload_write_bytes(&payload, encoded, id)?;
             // 解码可能新增常驻缓存。即使写阶段所需凭证更小，也要以当前常驻量重新准入。
             let current_bytes = mt
                 .estimated_memory_bytes()
@@ -2484,15 +2507,16 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 let bytes = mt
                     .named_graphs
                     .projection_bytes()
-                    .saturating_add(mt.document_publications.deletion_workspace(id));
-                mt.ensure_additional_memory(self.memory_limit, bytes)?;
-                let _workspace = self.resource_runtime.reserve_workspace(bytes)?;
+                    .saturating_add(mt.document_publications.deletion_workspace(id))
+                    .saturating_add(mt.delete_decode_bytes(id)?);
+                let _workspace = mt.reserve_request_workspace(self.memory_limit, bytes)?;
+                let payload = mt.deletion_payload(id)?;
                 let mut named = mt.named_graphs.clone();
                 named.delete_node(id)?;
                 let mut documents = mt.document_publications.clone();
                 documents.delete_node(id);
                 self.apply_wal_entry(&mut mt, WalEntry::Delete::<T> { id }, write, |mt| {
-                    mt.delete(id)?;
+                    mt.delete_with_payload(id, payload)?;
                     mt.named_graphs = named;
                     mt.document_publications = documents;
                     Ok(())
@@ -2563,6 +2587,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             {
                 let mut mt = write_or_recover(&self.memtable);
                 mt.validate_update_payload(id)?;
+                mt.ensure_additional_memory(
+                    self.memory_limit,
+                    mt.payload_write_bytes(&payload, payload_str.len(), id)?,
+                )?;
                 mt.validate_unique_changes([(id, Some(&payload))])?;
                 self.apply_wal_entry(
                     &mut mt,
@@ -2617,6 +2645,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             {
                 let mut mt = write_or_recover(&self.memtable);
                 mt.validate_update_payload(id)?;
+                mt.ensure_additional_memory(
+                    self.memory_limit,
+                    mt.payload_write_bytes(&final_payload, payload_str.len(), id)?,
+                )?;
                 mt.validate_unique_changes([(id, Some(&final_payload))])?;
                 self.apply_wal_entry(
                     &mut mt,
@@ -3038,23 +3070,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             .map(|hits| hits.into_iter().map(|hit| hit.id).collect())
     }
 
-    fn prepare_hybrid_search(
-        &self,
-        config: &SearchConfig,
-        query: Option<&[T]>,
-        alpha: Option<f64>,
-    ) -> Result<()> {
-        let dim = read_or_recover(&self.memtable).dim();
-        pipeline::validate_config::<T>(config, dim)?;
-        if let Some(query) = query {
-            crate::vector::validate_query_vector(query, dim)?;
-            if alpha != Some(0.0) && !config.force_brute_force {
-                self.prepare_quiver_rerank(false)?;
-            }
-        }
-        Ok(())
-    }
-
     /// 带 Hook 上下文的混合检索（完整版）
     ///
     /// 与 `search_hybrid` 相同，但额外返回 `HookContext`，
@@ -3067,7 +3082,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<(Vec<SearchHit>, HookContext)> {
         self.require_reader_determinism(config)?;
         let _operation = self.enter_operation()?;
-        self.prepare_hybrid_search(config, query_vector, None)?;
         #[cfg(feature = "test-hooks")]
         if config.enable_refractory_fatigue {
             crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeStatefulSearchLock);
@@ -3084,6 +3098,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             &self.memtable,
             &self.quiver_builds,
             self.memory_limit,
+            || self.prepare_quiver_rerank(false),
             &self.hook(),
             query_text,
             query_vector,
@@ -3143,7 +3158,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<Vec<SearchHit>> {
         self.require_reader_determinism(config)?;
         let _operation = self.enter_operation()?;
-        self.prepare_hybrid_search(config, query_vector, alpha)?;
         #[cfg(feature = "test-hooks")]
         if config.enable_refractory_fatigue {
             crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::BeforeStatefulSearchLock);
@@ -3159,6 +3173,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             &self.memtable,
             &self.quiver_builds,
             self.memory_limit,
+            || self.prepare_quiver_rerank(false),
             &self.hook(),
             query_text,
             query_vector,
@@ -3178,7 +3193,6 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
     ) -> Result<crate::node::GroupedSearchResult> {
         self.require_reader_determinism(config)?;
         let _operation = self.enter_operation()?;
-        self.prepare_hybrid_search(config, query_vector, None)?;
         let _stateful_guard = config
             .enable_refractory_fatigue
             .then(|| lock_or_recover(&self.stateful_search));
@@ -3186,6 +3200,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             &self.memtable,
             &self.quiver_builds,
             self.memory_limit,
+            || self.prepare_quiver_rerank(false),
             &self.hook(),
             query_text,
             query_vector,
@@ -3424,31 +3439,55 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             ).at_field("max_results"));
         }
         let mt = read_or_recover(&self.memtable);
-        let filter = if equalities.len() == 1 {
-            crate::filter::Filter::Eq(equalities[0].0.clone(), equalities[0].1.clone())
-        } else {
-            crate::filter::Filter::And(
-                equalities
-                    .iter()
-                    .map(|(field, value)| crate::filter::Filter::Eq(field.clone(), value.clone()))
-                    .collect(),
-            )
-        };
-        let plan =
-            crate::query::planner::plan_filter_with_limit(&filter, Some(max_results + 1), &mt);
-        if matches!(
-            plan.access_path,
-            crate::query::planner::AccessPath::FullNodeScan
-                | crate::query::planner::AccessPath::ColdPayloadScan
-        ) {
-            return Err(TriviumError::InvalidInput(
-                "等值查询没有可用属性索引，已拒绝全扫描 (No usable property index; full scan rejected)"
-                    .into(),
-            ));
+        mt.ensure_readable()?;
+        use crate::index::property::PropertyPosting;
+        let indexes = mt.property_indexes();
+        let bytes = equalities
+            .len()
+            .saturating_mul(size_of::<PropertyPosting>());
+        let mut workspace = mt.reserve_instance_workspace(bytes)?;
+        let mut postings = Vec::with_capacity(equalities.len());
+        for (field, value) in equalities {
+            crate::request::check_current()?;
+            if let Some(posting) = mt.property_posting(field, value) {
+                postings.push(posting);
+            } else if let Some(bitmap) = indexes.bitmap_posting(field, value) {
+                let Some(bitmap) = bitmap else {
+                    return Ok(Vec::new());
+                };
+                postings.push(PropertyPosting::Bitmap(bitmap));
+            }
         }
-        verified_property_matches(&mt, plan.candidates, max_results, |payload| {
-            filter.matches(payload)
-        })
+        postings.sort_unstable_by_key(PropertyPosting::len);
+        let mut result = Vec::new();
+        let mut verify = |id| -> Result<()> {
+            crate::request::check_current()?;
+            if mt.payload_matches(id, |payload| {
+                equalities.iter().all(|(k, v)| payload.get(k) == Some(v))
+            })? {
+                push_property_match(&mt, &mut workspace, &mut result, id, max_results)?;
+            }
+            Ok(())
+        };
+        if let Some((first, rest)) = postings.split_first() {
+            'candidates: for id in first.ids() {
+                crate::request::check_current()?;
+                for posting in rest {
+                    crate::request::check_current()?;
+                    if !posting.contains(id) {
+                        continue 'candidates;
+                    }
+                }
+                verify(id)?;
+            }
+        } else if indexes
+            .visit_composite_ids(equalities, &mut verify)?
+            .is_none()
+        {
+            return Err(TriviumError::InvalidInput("等值查询没有可用属性索引，已拒绝全扫描 (No usable property index; full scan rejected)".into()));
+        }
+        result.sort_unstable();
+        Ok(result)
     }
 
     pub fn create_ngram_index(&mut self, field: &str) -> Result<()> {
@@ -3500,6 +3539,9 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             ).at_field("max_results"));
         }
         let mt = read_or_recover(&self.memtable);
+        mt.ensure_readable()?;
+        let _cursors =
+            mt.reserve_instance_workspace(crate::index::property::ngram_cursor_bytes(needle)?)?;
         let candidates = mt.property_indexes()
             .ngram_candidates(field, needle)?
             .ok_or_else(|| {

@@ -565,6 +565,71 @@ fn 串行和分层并行遍历按单层宽度准入() {
 }
 
 #[test]
+fn 紧凑遍历按四类部分预算返回已准入的前缀() {
+    use triviumdb::graph::reachability::{traverse_compact, traverse_compact_parallel};
+    let mut mt = MemTable::<f32>::new(1);
+    for id in 1..=3 {
+        mt.insert_with_id(id, &[1.], json!(null)).unwrap();
+    }
+    for target in [2, 3] {
+        mt.link(1, target, "r".into(), 1.).unwrap();
+    }
+    let base = ReachabilityConfig {
+        exhaustion_policy: BudgetExhaustionPolicy::Partial,
+        ..Default::default()
+    };
+    for config in [
+        ReachabilityConfig {
+            max_results: 1,
+            ..base.clone()
+        },
+        ReachabilityConfig {
+            max_edges: 1,
+            ..base.clone()
+        },
+        ReachabilityConfig {
+            max_frontier_size: 1,
+            ..base.clone()
+        },
+        ReachabilityConfig {
+            max_visited_nodes: 2,
+            ..base.clone()
+        },
+    ] {
+        for run in [traverse_compact, traverse_compact_parallel] {
+            let result = run(&mt, 1, &config).unwrap();
+            assert!(result.truncated);
+            assert_eq!(result.visited_nodes, 2);
+            assert_eq!(
+                result
+                    .results
+                    .iter()
+                    .map(|hit| (hit.target_id, hit.depth))
+                    .collect::<Vec<_>>(),
+                [(2, 1)]
+            );
+        }
+    }
+}
+
+#[test]
+fn 超出浮点范围的路径仍计入调和中心性() {
+    use triviumdb::graph::analytics::{build_workspace, harmonic_centrality};
+    let mut mt = MemTable::<f32>::new(1);
+    for id in 1..=3 {
+        mt.insert_with_id(id, &[1.], json!(null)).unwrap();
+    }
+    let mut workspace = build_workspace(&mt, &[1, 2, 3].into(), None, 2, 100_000).unwrap();
+    workspace.weighted.insert(1, vec![(2, f64::MAX)]);
+    workspace.weighted.insert(2, vec![(3, f64::MAX)]);
+    let scores = harmonic_centrality(&workspace, 100).unwrap();
+    assert_eq!(
+        [scores[&1], scores[&2], scores[&3]],
+        [1.5 / f64::MAX, 1. / f64::MAX, 0.]
+    );
+}
+
+#[test]
 fn 诱导图按平行物理边分配权重并拒绝缺失成员() {
     use triviumdb::graph::subset::*;
     let mut mt = triviumdb::storage::memtable::MemTable::<f32>::new(1);
@@ -575,6 +640,10 @@ fn 诱导图按平行物理边分配权重并拒绝缺失成员() {
     for (dst, label) in [(2, "a"), (2, "b"), (3, "b")] {
         mt.link(1, dst, label.into(), 1.).unwrap();
     }
+    assert!(matches!(
+        triviumdb::graph::analytics::build_workspace(&mt, &[1, 999].into(), None, 3, 100_000),
+        Err(TriviumError::NodeNotFound(999))
+    ));
     let members = [1, 2, 3].into();
     for rank in [subset_pagerank, subset_pagerank_parallel] {
         let result = rank(

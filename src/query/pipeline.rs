@@ -1562,7 +1562,29 @@ impl<T: VectorType> PipelineOperator<T> for ExactRerank<T> {
         "exact_rerank"
     }
 
-    fn apply(&self, mut input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
+    fn apply(&self, input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
+        self.apply_by(
+            input,
+            context,
+            |row| Some(row.id),
+            |row, score| {
+                row.document_score = None;
+                row.similarity = Some(score);
+            },
+            compare_similarity,
+        )
+    }
+}
+
+impl<T: VectorType> ExactRerank<T> {
+    pub(super) fn apply_by(
+        &self,
+        mut input: NodeSet,
+        context: &mut PipelineContext<'_, T>,
+        target: impl Fn(&NodeRow) -> Option<NodeId> + Sync,
+        assign: impl Fn(&mut NodeRow, ScoreValue) + Sync,
+        order: impl Fn(&NodeRow, &NodeRow) -> std::cmp::Ordering,
+    ) -> Result<NodeSet> {
         crate::vector::validate_query_vector(&self.query, context.memtable.dim())?;
         context.charge_vectors(input.len())?;
         let curvature = context.pelorus_curvature;
@@ -1573,20 +1595,22 @@ impl<T: VectorType> PipelineOperator<T> for ExactRerank<T> {
         let control = context.graph_request()?.control().clone();
         let score_row = |mut rows: Vec<NodeRow>, mut row: NodeRow| -> Result<Vec<NodeRow>> {
             control.check()?;
-            if let Some(vector) = context.memtable.get_vector(row.id) {
-                row.document_score = None;
-                row.similarity = Some(ScoreValue {
-                    value: match (curvature, query_factor) {
-                        (Some(curvature), Some(factor)) => -crate::index::pelorus::distance(
-                            curvature,
-                            &self.query,
-                            factor,
-                            vector,
-                        )?,
-                        _ => f64::from(T::similarity(&self.query, vector)),
+            if let Some(vector) = target(&row).and_then(|id| context.memtable.get_vector(id)) {
+                assign(
+                    &mut row,
+                    ScoreValue {
+                        value: match (curvature, query_factor) {
+                            (Some(curvature), Some(factor)) => -crate::index::pelorus::distance(
+                                curvature,
+                                &self.query,
+                                factor,
+                                vector,
+                            )?,
+                            _ => f64::from(T::similarity(&self.query, vector)),
+                        },
+                        kind: ScoreKind::Exact,
                     },
-                    kind: ScoreKind::Exact,
-                });
+                );
                 rows.push(row);
             }
             Ok(rows)
@@ -1611,14 +1635,14 @@ impl<T: VectorType> PipelineOperator<T> for ExactRerank<T> {
             if top_k == 0 {
                 input.rows.clear();
             } else if top_k < input.rows.len() {
-                input.rows.select_nth_unstable_by(top_k, compare_similarity);
+                input.rows.select_nth_unstable_by(top_k, &order);
                 input.rows.truncate(top_k);
-                input.rows.sort_by(compare_similarity);
+                input.rows.sort_by(&order);
             } else {
-                input.rows.sort_by(compare_similarity);
+                input.rows.sort_by(&order);
             }
         } else {
-            input.rows.sort_by(compare_similarity);
+            input.rows.sort_by(&order);
         }
         Ok(input)
     }
@@ -2743,6 +2767,24 @@ pub struct LeidenOperator {
     pub config: crate::graph::leiden::LeidenConfig,
 }
 
+pub(super) struct FilteredLeiden {
+    algorithm: LeidenOperator,
+    label: Option<String>,
+}
+
+impl<T: VectorType> PipelineOperator<T> for FilteredLeiden {
+    fn uses_graph(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "leiden_modularity"
+    }
+    fn apply(&self, input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
+        self.algorithm
+            .apply_filtered(input, context, self.label.as_deref())
+    }
+}
+
 impl<T: VectorType> PipelineOperator<T> for LeidenOperator {
     fn uses_graph(&self) -> bool {
         true
@@ -2750,8 +2792,25 @@ impl<T: VectorType> PipelineOperator<T> for LeidenOperator {
     fn name(&self) -> &'static str {
         "leiden_modularity"
     }
-
     fn apply(&self, input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
+        self.apply_filtered(input, context, None)
+    }
+}
+
+impl LeidenOperator {
+    pub(super) fn with_label(self, label: Option<String>) -> FilteredLeiden {
+        FilteredLeiden {
+            algorithm: self,
+            label,
+        }
+    }
+
+    fn apply_filtered<T: VectorType>(
+        &self,
+        input: NodeSet,
+        context: &mut PipelineContext<'_, T>,
+        label: Option<&str>,
+    ) -> Result<NodeSet> {
         let (universe, output_ids) = graph_subset(&input, &self.mode, context)?;
         let allowed = universe.iter().copied().collect::<BTreeSet<_>>();
         let mut edges = HashMap::new();
@@ -2765,7 +2824,9 @@ impl<T: VectorType> PipelineOperator<T> for LeidenOperator {
                         "Leiden 检查边数量超过预算 (Leiden examined-edge budget exceeded)".into(),
                     ));
                 }
-                if allowed.contains(&edge.target_id) {
+                if allowed.contains(&edge.target_id)
+                    && label.is_none_or(|label| label == edge.label)
+                {
                     neighbors.push((edge.target_id, edge.weight));
                 }
             }
@@ -3035,6 +3096,47 @@ impl<T: VectorType> PipelineOperator<T> for SaPprOperator {
     }
 
     fn apply(&self, input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
+        self.apply_scoped(input, context, None)
+    }
+}
+
+pub(super) struct ScopedSaPpr {
+    pub mode: GraphSubsetMode,
+    pub diffusion: SaPprOperator,
+}
+
+impl<T: VectorType> PipelineOperator<T> for ScopedSaPpr {
+    fn uses_graph(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "sa_ppr_depth_bounded"
+    }
+    fn apply(&self, input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
+        self.diffusion
+            .apply_scoped(input, context, Some(&self.mode))
+    }
+}
+
+impl SaPprOperator {
+    fn apply_scoped<T: VectorType>(
+        &self,
+        input: NodeSet,
+        context: &mut PipelineContext<'_, T>,
+        mode: Option<&GraphSubsetMode>,
+    ) -> Result<NodeSet> {
+        let subset = mode.map(|m| graph_subset(&input, m, context)).transpose()?;
+        let direction = match mode {
+            Some(
+                GraphSubsetMode::Expand { direction, .. }
+                | GraphSubsetMode::Boundary { direction, .. },
+            ) => match direction {
+                ReachabilityDirection::Incoming => crate::database::EdgeDirection::Incoming,
+                ReachabilityDirection::Both => crate::database::EdgeDirection::Both,
+                ReachabilityDirection::Outgoing => crate::database::EdgeDirection::Outgoing,
+            },
+            _ => crate::database::EdgeDirection::Outgoing,
+        };
         let traversal = context.budget.traversal;
         traversal.validate()?;
         let graph_scope = context.graph_scope.clone();
@@ -3138,7 +3240,8 @@ impl<T: VectorType> PipelineOperator<T> for SaPprOperator {
             self.labels.as_deref(),
             self.max_edges_per_node,
             self.min_edge_weight,
-            crate::database::EdgeDirection::Outgoing,
+            direction,
+            subset.as_ref().map(|(universe, _)| universe),
             &mut crate::graph::traversal::FatigueDelta::default(),
             crate::graph::traversal::finite_diffusion_score,
             admit,
@@ -3146,6 +3249,11 @@ impl<T: VectorType> PipelineOperator<T> for SaPprOperator {
         context.record_graph_work(admitted.visited_nodes, admitted.examined_edges);
         Ok(NodeSet::from_rows(
             hits.into_iter()
+                .filter(|(id, _)| {
+                    subset
+                        .as_ref()
+                        .is_none_or(|(_, output)| output.contains(id))
+                })
                 .map(|(id, score)| {
                     let mut row = NodeRow::new(id);
                     let graph_score = ScoreValue {

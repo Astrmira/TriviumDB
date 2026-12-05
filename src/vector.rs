@@ -108,6 +108,14 @@ impl CompensatedDot {
     }
 }
 
+pub(crate) fn sum_products(products: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = CompensatedDot::default();
+    for value in products {
+        sum.add(value);
+    }
+    sum.value()
+}
+
 #[inline]
 fn cosine_components(components: impl Iterator<Item = (f32, f32)>) -> f32 {
     let mut dot = CompensatedDot::default();

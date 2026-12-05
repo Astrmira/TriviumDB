@@ -81,11 +81,14 @@ fn build(rows: &[f32], dim: usize) -> QuIVer {
         store.push_from_vector(row);
     }
     let mut index = QuIVer::new(dim, &QuIVerConfig::default());
-    index.batch_build_from_store(
-        &(1..=n as u64).collect::<Vec<_>>(),
-        &(0..n).collect::<Vec<_>>(),
-        store,
-    );
+    index
+        .batch_build_from_store(
+            &(1..=n as u64).collect::<Vec<_>>(),
+            &(0..n).collect::<Vec<_>>(),
+            store,
+            &Default::default(),
+        )
+        .unwrap();
     index
 }
 
