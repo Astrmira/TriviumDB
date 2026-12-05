@@ -1,6 +1,6 @@
 # TriviumDB 支持特性详解
 
-> 本文介绍 TriviumDB `0.9.4` 的能力与适用条件。完整内容见[中英文版本说明](changes/0.9.4.md)，后续开发见[未发布说明](changes/unreleased.md)。
+> 本文介绍 TriviumDB `0.9.5` 的能力与适用条件。完整内容见[中英文版本说明](changes/0.9.5.md)，后续开发见[未发布说明](changes/unreleased.md)。
 
 ---
 
@@ -529,6 +529,8 @@ TQL 的 FIND 入口底层采用三层加速策略：
 ## 持久化属性索引体系
 
 属性索引由 `PropertyIndexRegistry` 统一管理，定义与 posting 保存于 `.idx` 的属性组件，组件内部格式为 8。posting 使用稳定 NodeId/slot 映射，CRUD、slot 复用、重启与 ReadOnly/Immutable 均有专项测试。
+
+有序和复合 ART 的叶节点复用完整键来比较剩余后缀，分支节点保存子节点和公共前缀。长前缀的遍历使用显式栈。该布局降低了高基数字段的内存开销，已有索引可按原编码直接打开。
 
 Ordered/Composite ART 的有序键使用统一的数值全序编码，`i64`/`u64`/`f64` 共享同一数值顺序。等值索引（Hash/Bitmap）保留 JSON 数字的精确类型与值，可区分超过 f64 精度的相邻大整数；Filter 的范围比较使用精确整数比较。数值边界的绝对值达到 2^53 时，有序范围查询回退精确扫描；有序索引包含此范围的数值键时，`ORDER BY` 按实际 Payload 数值排序后分页。整数比较覆盖完整 `i64/u64` 域，并支持与有限浮点数混合比较。
 
