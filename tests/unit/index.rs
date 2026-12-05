@@ -85,9 +85,30 @@ fn text_bm25_基础检索() {
     idx.add_text(3, "goodbye world").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("hello", 1.5, 0.75);
+    let results = idx.search_bm25("hello", 1.5, 0.75).unwrap();
     assert!(results.contains_key(&1), "含 hello 的文档应被召回");
     assert!(results.contains_key(&2), "含 hello 的文档应被召回");
+}
+
+#[test]
+fn bm25参数在空查询和实际召回前统一校验() {
+    let mut index = TextIndex::new();
+    index.add_text(1, "hello world").unwrap();
+    index.build();
+    for query in ["", "hello"] {
+        for (k1, b) in [
+            (f32::NAN, 0.75),
+            (f32::INFINITY, 0.),
+            (0., 1.),
+            (1., f32::NAN),
+            (1., 1.1),
+        ] {
+            assert_eq!(
+                index.search_bm25(query, k1, b).unwrap_err().code(),
+                "TDB_INVALID_INPUT"
+            );
+        }
+    }
 }
 
 #[test]
@@ -96,7 +117,7 @@ fn text_bm25_空查询() {
     idx.add_text(1, "hello").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("", 1.5, 0.75);
+    let results = idx.search_bm25("", 1.5, 0.75).unwrap();
     assert!(results.is_empty());
 }
 
@@ -106,7 +127,7 @@ fn text_bm25_无匹配() {
     idx.add_text(1, "hello world").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("xyz_no_match", 1.5, 0.75);
+    let results = idx.search_bm25("xyz_no_match", 1.5, 0.75).unwrap();
     assert!(results.is_empty() || results.values().all(|&v| v <= 0.0));
 }
 
@@ -117,7 +138,7 @@ fn text_bm25_英文按词而非字符片段匹配() {
     idx.add_text(2, "marine biology research").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("machine learning", 1.2, 0.75);
+    let results = idx.search_bm25("machine learning", 1.2, 0.75).unwrap();
     assert!(results.contains_key(&1));
     assert!(
         !results.contains_key(&2),
@@ -132,7 +153,7 @@ fn text_bm25_中文保留二元组匹配() {
     idx.add_text(2, "天气预报服务").unwrap();
     idx.build();
 
-    let results = idx.search_bm25("数据库", 1.2, 0.75);
+    let results = idx.search_bm25("数据库", 1.2, 0.75).unwrap();
     assert!(results.contains_key(&1));
     assert!(!results.contains_key(&2));
 }
@@ -169,7 +190,7 @@ fn text_clear_重置() {
     idx.clear();
     idx.build();
 
-    assert!(idx.search_bm25("hello", 1.5, 0.75).is_empty());
+    assert!(idx.search_bm25("hello", 1.5, 0.75).unwrap().is_empty());
     assert!(idx.search_ac("hello").unwrap().is_empty());
 }
 
@@ -177,7 +198,7 @@ fn text_clear_重置() {
 fn text_空索引不panic() {
     let mut idx = TextIndex::new();
     idx.build();
-    assert!(idx.search_bm25("anything", 1.5, 0.75).is_empty());
+    assert!(idx.search_bm25("anything", 1.5, 0.75).unwrap().is_empty());
     assert!(idx.search_ac("anything").unwrap().is_empty());
 }
 

@@ -84,15 +84,37 @@ impl PathCost {
             Self::Float(value) => return *value,
             Self::Words(words) => words,
         };
+        let (significand, shift) = Self::rounded_parts(words);
+        if shift > 2045 {
+            return f64::INFINITY;
+        }
+        f64::from_bits(((shift as u64) << 52) + significand)
+    }
+
+    pub(super) fn reciprocal(&self) -> Option<f64> {
+        let value = self.value();
+        if value.is_finite() {
+            return (value > 0.).then(|| value.recip());
+        }
+        let Self::Words(words) = self else {
+            return None;
+        };
+        // 距离以 significand × 2^(shift-1074) 表示，先缩放分子以保留次正规倒数。
+        let (significand, shift) = Self::rounded_parts(words);
+        Some(if shift >= 2097 {
+            0.
+        } else {
+            2.0f64.powi(1074 - shift as i32) / significand as f64
+        })
+    }
+
+    fn rounded_parts(words: &BTreeMap<usize, u64>) -> (u64, usize) {
         let Some((&index, &top)) = words.last_key_value() else {
-            return 0.0;
+            return (0, 0);
         };
         let high_bit = 64 * index + 63 - top.leading_zeros() as usize;
         if high_bit <= 52 {
-            return f64::from_bits(top);
-        }
-        if high_bit > 2097 {
-            return f64::INFINITY;
+            return (top, 0);
         }
         let shift = high_bit - 52;
         let at = |i| words.get(&i).copied().unwrap_or(0);
@@ -103,7 +125,7 @@ impl PathCost {
         let low = at(guard / 64);
         let sticky = low & (guard_bit - 1) != 0 || words.range(..guard / 64).next().is_some();
         let round = low & guard_bit != 0 && (sticky || significand & 1 != 0);
-        f64::from_bits(((shift as u64) << 52) + significand + u64::from(round))
+        (significand + u64::from(round), shift)
     }
 }
 

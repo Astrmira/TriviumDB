@@ -1315,6 +1315,32 @@ fn 预处理的配置决定本次文本召回() {
 }
 
 #[test]
+fn 最终回调非有限分数按回调错误返回() {
+    struct Override(f32);
+    impl triviumdb::SearchHook for Override {
+        fn on_post_search(
+            &self,
+            hits: &mut Vec<triviumdb::SearchHit>,
+            _: &mut triviumdb::HookContext,
+        ) {
+            hits[0].score = self.0;
+        }
+    }
+    let root = support::TestDir::new("hook_nonfinite");
+    let mut db = Database::<f32>::open(&root.file("data.tdb"), 1).unwrap();
+    db.insert_with_id(10, &[1.], json!({})).unwrap();
+    for score in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        db.set_hook(Override(score)).unwrap();
+        assert_eq!(
+            db.search(&[1.], 1, 0, 0.).unwrap_err().code(),
+            "TDB_HOOK_EXECUTION"
+        );
+    }
+    db.clear_hook();
+    assert_eq!(db.search(&[1.], 1, 0, 0.).unwrap()[0].id, 10);
+}
+
+#[test]
 fn 最终回调扩展结果仍服从分数和数量上限() {
     struct Expand;
     impl triviumdb::SearchHook for Expand {

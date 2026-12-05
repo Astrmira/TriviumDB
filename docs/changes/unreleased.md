@@ -8,6 +8,10 @@
 
 本页记录 0.9.4 之后的开发变更。当前正式版的功能、兼容性与升级步骤见 [0.9.4 双语发布说明](0.9.4.md)。
 
+- 带 N-gram 索引的写入在追加 WAL 前检查索引增长，批量事务计入中间值。子串查询为倒排游标和结果分配预留内存。TQL 位图交集按页读取候选，mmap 哈希索引按字段枚举定义。
+- Rust 紧凑可达性遍历通过 `truncated` 标记预算内的部分结果，小前沿按实际执行的分块预留位图。图分析在构建工作区时校验成员是否存在，调和中心性保留极长路径仍可表示的倒数。
+- Rust 搜索 Hook 提供非有限分数时返回 `TDB_HOOK_EXECUTION`。直接调用 `TextIndex::search_bm25` 现在返回 `Result`，可用 `?` 传播无效评分参数。
+
 - Server 启动遇到旧磁盘格式时，在首条错误诊断中给出 `TDB_MIGRATION_REQUIRED`、来源与目标格式、迁移入口及切换数据库路径的步骤。JSON 日志保留机器可读的格式字段。使用 0.8.9 数据卷的部署可按[迁移指南](../migration.md#构建与执行)完成一次性升级。
 - CLI 的默认图 JSONL 导入会整批拒绝带命名图身份的边并报告行号。文档 JSON 请求按业务 Payload 检查持久化深度。文档检索升级热索引时保留旧缓存，直到新索引完成构建和候选选择。
 - 文本索引估算计入哈希表桶与共享字符串的分配，清空时归还容量，重载时核对每篇文档的 BM25 词频总和。Rust 的 `TextIndex::add_text`、`add_keyword` 和 `planner::plan_match` 返回 `Result`，直接调用者可用 `?` 传播无效节点身份或图模式错误。
@@ -27,6 +31,10 @@
 ## English
 
 This page tracks development after 0.9.4. See the [0.9.4 release notes](0.9.4.md) for features, compatibility and upgrade instructions.
+
+- Writes check N-gram index growth before appending to the WAL, including intermediate payloads in a transaction. Substring lookup reserves memory for posting cursors and result IDs. TQL streams bitmap intersections for pagination, and mmap hash indexes enumerate definitions by field.
+- Compact Rust reachability returns budget-limited results with `truncated` set. Small frontiers reserve bitmaps for the chunks actually processed. Graph analysis validates workspace members and harmonic centrality retains representable reciprocal distances for very long paths.
+- Rust search hooks that supply non-finite scores return `TDB_HOOK_EXECUTION`. Direct calls to `TextIndex::search_bm25` now return a `Result`. Use `?` to propagate invalid scoring parameters.
 
 - When Server starts against an older disk format, its first error diagnostic gives `TDB_MIGRATION_REQUIRED`, the source and target formats, the migration tool, and instructions for switching the database path. JSON logs include machine-readable format details. Deployments with a 0.8.9 volume can follow the [one-time migration procedure](../migration.md#构建与执行).
 - A named graph ID on an edge causes the CLI to reject the entire default-graph JSONL import and report the line number. JSON document commands apply the storage depth limit to the payload itself. A document search keeps the existing hot index available until its replacement has been built and candidate selection succeeds.

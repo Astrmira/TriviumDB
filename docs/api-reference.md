@@ -727,7 +727,7 @@ const paths = db.reachable(1, {
 })
 ```
 
-`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。预算分别限制访问节点、结果条数、扫描边和前沿大小。Rust 的 `Error` 策略在下一项结果将超限时返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，其中 `dimension="results"` 标识结果条数超限。`Partial` 策略保留已完成结果，并在详细结果上设置 `truncated=true`。Python 和 Node 的 `reachable` 使用完整结果策略，详细接口和子图接口使用部分结果策略。
+`labels=None` 或省略表示全部 label，空列表表示禁止遍历。`min_depth=0` 可让源节点作为深度 0 结果返回。预算分别限制访问节点、结果条数、扫描边和前沿大小。Rust 详细遍历的 `Error` 策略在下一项结果将超限时返回 `TDB_TRAVERSAL_BUDGET_EXCEEDED`，其中 `dimension="results"` 标识结果条数超限。`Partial` 策略保留已完成结果，详细遍历与串行、并行紧凑遍历均设置 `truncated=true`。Python 和 Node 的 `reachable` 使用完整结果策略，详细接口和子图接口使用部分结果策略。
 
 Rust 的 `shortest_path_detailed(source, target, max_depth, label)` 沿默认图出边查找一条最短路径，结果带有逐跳边标签、权重与元数据。存在的源节点到自身返回零跳路径。
 
@@ -1764,6 +1764,8 @@ print(f"当前内存占用: {usage_bytes / 1024 / 1024:.1f} MB")
 
 ### index_text — 建立全文稀疏索引
 对指定节点的长文本内容提取 BM25 特征，用于后续的混合检索召回。需在节点 insert 后调用；节点不存在时返回错误。
+
+直接使用 Rust 文本索引时，`index.search_bm25(query, k1, b)?` 返回按 NodeId 索引的分数。参数 `k1` 须为有限正数，`b` 须在闭区间 `[0, 1]` 内。
 
 重复调用会替换该节点的旧正文与词频，空字符串会清除其 BM25 内容；显式注册的关键词保持不变。多字段或多段正文应拼接后一次登记。Payload 与单独登记的正文分别更新。中文使用字符二元分词，两字名字可参与检索。
 

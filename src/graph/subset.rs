@@ -68,12 +68,13 @@ pub struct SubsetPageRankResult {
 }
 
 /// 在分配诱导子图之前校验全部成员，并继承调用方的取消控制。
-fn validate_members<T: VectorType>(
+pub(super) fn validate_members<T: VectorType>(
     mt: &impl GraphRead<T>,
     nodes: &BTreeSet<NodeId>,
 ) -> Result<crate::query::tql_executor::QueryControl> {
     let control = crate::request::control().unwrap_or_default();
     crate::graph::budget::check_control(&control)?;
+    mt.ensure_readable()?;
     for &id in nodes {
         crate::graph::budget::check_control(&control)?;
         if !mt.contains(id) {

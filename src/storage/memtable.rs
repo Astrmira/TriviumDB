@@ -2548,6 +2548,24 @@ impl<T: VectorType> MemTable<T> {
         Ok(())
     }
 
+    /// WAL 写前统一计算编码、解析副本及本批可能触发的 N-gram 倒排增长。
+    pub(crate) fn payload_write_bytes(
+        &self,
+        payload: &serde_json::Value,
+        encoded: usize,
+        id: NodeId,
+    ) -> Result<usize> {
+        let index_bytes = self
+            .property_indexes
+            .estimate_ngram_writes(std::iter::once((id, payload)), |bytes| {
+                self.reserve_instance_workspace(bytes)
+            })?;
+        Ok(encoded
+            .saturating_mul(2)
+            .saturating_add(super::payload_store::estimate_json_memory(payload))
+            .saturating_add(index_bytes))
+    }
+
     pub fn validate_unique_changes<'a, I>(&self, changes: I) -> Result<()>
     where
         I: IntoIterator<Item = (NodeId, Option<&'a serde_json::Value>)>,

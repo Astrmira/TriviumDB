@@ -15,7 +15,7 @@
 
 use crate::VectorType;
 use crate::database::config::SearchConfig;
-use crate::error::Result;
+use crate::error::{Result, TriviumError};
 use crate::hook::{HookContext, NoopHook, SearchHook};
 use crate::index::brute_force;
 use crate::index::quiver::QuIVerSearchConfig;
@@ -145,6 +145,15 @@ fn validate_hooked_query(query: &[f32], dim: usize) -> Result<()> {
             reason: "Hook 修改后的查询向量包含 NaN 或 Infinity (Hook-modified query vector contains NaN or Infinity)"
                 .to_string(),
         });
+    }
+    Ok(())
+}
+
+fn check_hook_scores(stage: &str, hits: &[SearchHit]) -> Result<()> {
+    if hits.iter().any(|hit| !hit.score.is_finite()) {
+        return Err(TriviumError::HookExecutionError(format!(
+            "{stage} 返回了非有限分数 ({stage} returned a non-finite score)"
+        )));
     }
     Ok(())
 }
@@ -388,7 +397,14 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
     if let Some(custom_hits) = custom_recall_result {
         // 使用自定义召回结果，跳过内置管线
         for hit in custom_hits {
-            *seed_map.entry(hit.id).or_insert(0.0) += hit.score;
+            let score = seed_map.entry(hit.id).or_insert(0.0);
+            *score += hit.score;
+            if !score.is_finite() {
+                return Err(TriviumError::HookExecutionError(
+                    "自定义召回的累计分数必须有限 (Custom recall scores must have a finite sum)"
+                        .into(),
+                ));
+            }
         }
     } else {
         // QuIVer 构建已完成；精确回退直接读取基础层和增量层。
@@ -485,6 +501,9 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         call_hook(memtable, || hook.on_post_recall(&mut anchor_hits, ctx))?;
         ctx.record_timing("hook_post_recall", t0.elapsed());
         check_hook_error(ctx)?;
+        if !noop_hook {
+            check_hook_scores("on_post_recall", &anchor_hits)?;
+        }
     }
 
     if anchor_hits.is_empty() {
@@ -525,6 +544,9 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         call_hook(memtable, || hook.on_pre_graph_expand(&mut seeds, ctx))?;
         ctx.record_timing("hook_pre_graph_expand", t0.elapsed());
         check_hook_error(ctx)?;
+        if !noop_hook {
+            check_hook_scores("on_pre_graph_expand", &seeds)?;
+        }
     }
 
     let semantic = seeds
@@ -609,6 +631,9 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
             expanded = reranked;
         }
         check_hook_error(ctx)?;
+        if !noop_hook {
+            check_hook_scores("on_rerank", &expanded)?;
+        }
         ctx.record_timing("hook_rerank", t0.elapsed());
         ctx.record_count("rerank", expanded.len());
     }
@@ -663,6 +688,9 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         call_hook(memtable, || hook.on_post_search(&mut expanded, ctx))?;
         ctx.record_timing("hook_post_search", t0.elapsed());
         check_hook_error(ctx)?;
+        if !noop_hook {
+            check_hook_scores("on_post_search", &expanded)?;
+        }
     }
 
     expanded.retain(|hit| hit.score >= config.min_score);

@@ -1134,6 +1134,16 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                     .saturating_add(crate::storage::payload_store::estimate_json_memory(value));
             }
         }
+        let writes = ops.iter().filter_map(|op| match op {
+            TxOp::InsertWithId { id, payload, .. } | TxOp::UpdatePayload { id, payload } => {
+                Some((*id, payload))
+            }
+            _ => None,
+        });
+        estimated_bytes = estimated_bytes.saturating_add(
+            mt.property_indexes()
+                .estimate_ngram_writes(writes, |bytes| mt.reserve_instance_workspace(bytes))?,
+        );
         if let Some(receipt) = &receipt {
             estimated_bytes = estimated_bytes
                 .saturating_add(mt.editing.additional_bytes(receipt).saturating_mul(3));

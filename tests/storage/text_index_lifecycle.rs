@@ -464,7 +464,7 @@ fn 正文替换删除后的BM25等同独立词袋reference() {
         let n = documents.len() as f64;
         let avg = documents.values().map(|tokens| tokens.len()).sum::<usize>() as f64 / n.max(1.);
         for word in ["alpha", "beta", "gamma", "苏晚", "林川"] {
-            let actual = index.search_bm25(word, 1.2, 0.75);
+            let actual = index.search_bm25(word, 1.2, 0.75).unwrap();
             let df = documents
                 .values()
                 .filter(|tokens| tokens.contains(&word))

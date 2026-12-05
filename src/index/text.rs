@@ -597,16 +597,14 @@ impl TextIndex {
     }
 
     /// 执行 BM25 检索，返回命中节点的原始相似度得分
-    pub fn search_bm25(&self, query: &str, k1: f32, b: f32) -> HashMap<NodeId, f32> {
+    pub fn search_bm25(&self, query: &str, k1: f32, b: f32) -> crate::Result<HashMap<NodeId, f32>> {
+        validate_bm25(k1, b)?;
         let mut results = HashMap::new();
-        let outcome = self.visit_bm25(query, k1, b, |id, score| {
+        self.visit_bm25(query, k1, b, |id, score| {
             *results.entry(id).or_insert(0.) += score;
-            Ok::<(), std::convert::Infallible>(())
-        });
-        match outcome {
-            Ok(()) => results,
-            Err(never) => match never {},
-        }
+            Ok::<(), crate::TriviumError>(())
+        })?;
+        Ok(results)
     }
 
     /// 调用方可在每个posting累加前检查预算、取消与范围，评分顺序复用原实现。
@@ -784,11 +782,13 @@ mod ledger_tests {
         assert!(
             restored
                 .search_bm25("original shared", 1.2, 0.75)
+                .unwrap()
                 .is_empty()
         );
         assert_eq!(
             restored
                 .search_bm25("replacement", 1.2, 0.75)
+                .unwrap()
                 .keys()
                 .copied()
                 .collect::<Vec<_>>(),
@@ -938,8 +938,8 @@ mod ledger_tests {
             index.search_ac("共享锚点").unwrap()
         );
         assert_eq!(
-            loaded.search_bm25("alpha", 1.2, 0.75),
-            index.search_bm25("alpha", 1.2, 0.75)
+            loaded.search_bm25("alpha", 1.2, 0.75).unwrap(),
+            index.search_bm25("alpha", 1.2, 0.75).unwrap()
         );
         loaded.build();
         assert_allocations(&loaded);

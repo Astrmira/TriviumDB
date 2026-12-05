@@ -723,7 +723,7 @@ fn text_index_keyword_和_bm25() {
     let ac = mt.text_engine().search_ac("rust").unwrap();
     assert!(ac.contains_key(&1));
 
-    let bm25 = mt.text_engine().search_bm25("rust", 1.5, 0.75);
+    let bm25 = mt.text_engine().search_bm25("rust", 1.5, 0.75).unwrap();
     assert!(bm25.contains_key(&2));
 }
 
@@ -736,7 +736,7 @@ fn rebuild_text_index_from_payloads() {
         .unwrap();
     mt.rebuild_text_index_from_payloads();
 
-    let results = mt.text_engine().search_bm25("rust", 1.5, 0.75);
+    let results = mt.text_engine().search_bm25("rust", 1.5, 0.75).unwrap();
     assert!(results.contains_key(&2));
 }
 

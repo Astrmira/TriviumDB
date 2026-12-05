@@ -94,6 +94,37 @@ pub(crate) fn write_or_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     })
 }
 
+fn push_property_match<T: VectorType>(
+    mt: &MemTable<T>,
+    workspace: &mut crate::resources::RequestWorkspace,
+    result: &mut Vec<NodeId>,
+    id: NodeId,
+    max_results: usize,
+) -> Result<()> {
+    if result.len() == max_results {
+        return Err(TriviumError::QueryRowBudgetExceeded {
+            budget: max_results,
+        });
+    }
+    if result.len() == result.capacity() {
+        let growth = result.capacity().max(4).min(max_results - result.len());
+        let next = workspace
+            .bytes()
+            .saturating_add(growth.saturating_mul(size_of::<NodeId>()));
+        // 扩容复制期间旧缓冲和新缓冲可能同时存活。
+        let old_bytes = result.capacity().saturating_mul(size_of::<NodeId>());
+        mt.resize_instance_workspace(workspace, next.saturating_add(old_bytes))?;
+        result
+            .try_reserve_exact(growth)
+            .map_err(|e| TriviumError::CapacityAllocationFailed {
+                reason: e.to_string(),
+            })?;
+        mt.resize_instance_workspace(workspace, next)?;
+    }
+    result.push(id);
+    Ok(())
+}
+
 fn verified_property_matches<T: VectorType>(
     mt: &MemTable<T>,
     candidates: impl IntoIterator<Item = NodeId>,
@@ -101,15 +132,11 @@ fn verified_property_matches<T: VectorType>(
     matches: impl Fn(&serde_json::Value) -> bool,
 ) -> Result<Vec<NodeId>> {
     let mut ids = Vec::new();
+    let mut workspace = mt.reserve_instance_workspace(0)?;
     for id in candidates {
         crate::request::check_current()?;
         if mt.payload_matches(id, &matches)? {
-            if ids.len() == max_results {
-                return Err(TriviumError::QueryRowBudgetExceeded {
-                    budget: max_results,
-                });
-            }
-            ids.push(id);
+            push_property_match(mt, &mut workspace, &mut ids, id, max_results)?;
         }
     }
     ids.sort_unstable();
@@ -2043,10 +2070,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 mt.ensure_additional_memory(
                     self.memory_limit,
                     mt.estimate_reserve_bytes(1)?
-                        .saturating_add(payload_str.len().saturating_mul(2))
-                        .saturating_add(crate::storage::payload_store::estimate_json_memory(
-                            &payload,
-                        ))
+                        .saturating_add(mt.payload_write_bytes(&payload, payload_str.len(), id)?)
                         .saturating_add(vector.len().saturating_mul(std::mem::size_of::<T>()))
                         .saturating_add(256),
                 )?;
@@ -2102,10 +2126,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
                 mt.ensure_additional_memory(
                     self.memory_limit,
                     mt.estimate_reserve_bytes(1)?
-                        .saturating_add(payload_str.len().saturating_mul(2))
-                        .saturating_add(crate::storage::payload_store::estimate_json_memory(
-                            &payload,
-                        ))
+                        .saturating_add(mt.payload_write_bytes(&payload, payload_str.len(), id)?)
                         .saturating_add(vector.len().saturating_mul(std::mem::size_of::<T>()))
                         .saturating_add(256),
                 )?;
@@ -2373,9 +2394,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             })?;
             object.insert(field.to_owned(), replacement);
             let encoded = crate::storage::payload_store::json_encoded_len(&payload)?;
-            let additional = encoded.saturating_mul(2).saturating_add(
-                crate::storage::payload_store::estimate_json_memory(&payload),
-            );
+            let additional = mt.payload_write_bytes(&payload, encoded, id)?;
             // 解码可能新增常驻缓存。即使写阶段所需凭证更小，也要以当前常驻量重新准入。
             let current_bytes = mt
                 .estimated_memory_bytes()
@@ -2568,6 +2587,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             {
                 let mut mt = write_or_recover(&self.memtable);
                 mt.validate_update_payload(id)?;
+                mt.ensure_additional_memory(
+                    self.memory_limit,
+                    mt.payload_write_bytes(&payload, payload_str.len(), id)?,
+                )?;
                 mt.validate_unique_changes([(id, Some(&payload))])?;
                 self.apply_wal_entry(
                     &mut mt,
@@ -2622,6 +2645,10 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             {
                 let mut mt = write_or_recover(&self.memtable);
                 mt.validate_update_payload(id)?;
+                mt.ensure_additional_memory(
+                    self.memory_limit,
+                    mt.payload_write_bytes(&final_payload, payload_str.len(), id)?,
+                )?;
                 mt.validate_unique_changes([(id, Some(&final_payload))])?;
                 self.apply_wal_entry(
                     &mut mt,
@@ -3415,7 +3442,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
         mt.ensure_readable()?;
         use crate::index::property::PropertyPosting;
         let indexes = mt.property_indexes();
-        let mut bytes = equalities
+        let bytes = equalities
             .len()
             .saturating_mul(size_of::<PropertyPosting>());
         let mut workspace = mt.reserve_instance_workspace(bytes)?;
@@ -3438,22 +3465,7 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             if mt.payload_matches(id, |payload| {
                 equalities.iter().all(|(k, v)| payload.get(k) == Some(v))
             })? {
-                if result.len() == max_results {
-                    return Err(TriviumError::QueryRowBudgetExceeded {
-                        budget: max_results,
-                    });
-                }
-                if result.len() == result.capacity() {
-                    let grow = (result.capacity().max(4)).min(max_results - result.len());
-                    bytes = bytes.saturating_add(grow.saturating_mul(size_of::<NodeId>()));
-                    mt.resize_instance_workspace(&mut workspace, bytes)?;
-                    result.try_reserve_exact(grow).map_err(|e| {
-                        TriviumError::CapacityAllocationFailed {
-                            reason: e.to_string(),
-                        }
-                    })?;
-                }
-                result.push(id);
+                push_property_match(&mt, &mut workspace, &mut result, id, max_results)?;
             }
             Ok(())
         };
@@ -3527,6 +3539,9 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
             ).at_field("max_results"));
         }
         let mt = read_or_recover(&self.memtable);
+        mt.ensure_readable()?;
+        let _cursors =
+            mt.reserve_instance_workspace(crate::index::property::ngram_cursor_bytes(needle)?)?;
         let candidates = mt.property_indexes()
             .ngram_candidates(field, needle)?
             .ok_or_else(|| {

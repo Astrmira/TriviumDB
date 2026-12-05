@@ -423,6 +423,76 @@ fn 位图组合的峰值按唯一候选而非重复倒排项增长() {
 }
 
 #[test]
+fn 位图交集小分页和子串全集分别按实际结果准入() {
+    use triviumdb::query::tql_executor::TqlValue;
+    let dir = support::TestDir::new("bitmap_and_substring");
+    let mut db = Database::<f32>::open_with_config(
+        &dir.file("data.tdb"),
+        Config {
+            dim: 1,
+            payload_cache_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    const N: u64 = 2048;
+    let mut tx = triviumdb::database::TxBuilder::new();
+    for id in 1..=N {
+        tx.insert_with_id(id, &[1.], serde_json::json!({"a":1,"b":2,"s":"alphabet"}));
+    }
+    db.commit_tx(tx).unwrap();
+    db.create_bitmap_index("a").unwrap();
+    db.create_bitmap_index("b").unwrap();
+    db.create_ngram_index("s").unwrap();
+    db.set_memory_limit(db.estimated_memory() + 6000).unwrap();
+    let (page, peak) = measured(|| {
+        db.tql_values("FIND {$and:[{a:1},{b:2}]} RETURN _.id AS id LIMIT 1")
+            .unwrap()
+    });
+    assert_eq!(page.len(), 1);
+    assert!(matches!(page[0]["id"], TqlValue::Int(1)));
+    assert!(
+        peak < N as usize * size_of::<u64>(),
+        "查询峰值 {peak} 字节超过整份候选数组"
+    );
+    assert_eq!(
+        db.substring_lookup("s", "alpha", N as usize)
+            .unwrap_err()
+            .code(),
+        "TDB_CAPACITY_RESERVATION_REJECTED"
+    );
+    db.set_memory_limit(0).unwrap();
+    assert_eq!(
+        db.substring_lookup("s", "alpha", N as usize).unwrap(),
+        (1..=N).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn 映射哈希索引按字段枚举定义() {
+    use triviumdb::index::property::{PropertyIndexKind, load_sidecar, save_sidecar};
+    use triviumdb::storage::memtable::MemTable;
+    let dir = support::TestDir::new("mapped_catalog");
+    let mut mt = MemTable::<f32>::new(1);
+    const N: usize = 2048;
+    for id in 1..=N as u64 {
+        mt.insert_with_id(id, &[1.], serde_json::json!({"kind":id}))
+            .unwrap();
+    }
+    mt.register_property_index("kind");
+    let path = dir.file("data.tdb");
+    std::fs::write(&path, b"data").unwrap();
+    save_sidecar(mt.property_indexes(), &path, N, (0, 0)).unwrap();
+    let mapped = load_sidecar(&path, N, true, (0, 0)).unwrap().unwrap();
+    let (defs, peak) = measured(|| mapped.index_definitions());
+    assert_eq!(
+        defs,
+        vec![(PropertyIndexKind::Hash, vec!["kind".to_owned()])]
+    );
+    assert!(peak < N * size_of::<usize>(), "目录枚举峰值 {peak} 字节");
+}
+
+#[test]
 fn 分层图的全路径聚合按遍历深度持有工作区() {
     use triviumdb::query::{
         tql_executor::{TqlValue, execute_tql_values},

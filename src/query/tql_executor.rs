@@ -687,9 +687,32 @@ fn execute_tql_context_inner<T: VectorType>(
                 &limits,
                 memtable,
             )?;
-            Some(match ordered {
-                Some(plan) => plan,
-                None => plan_find_filter(
+            let mut bitmap_leases = Vec::new();
+            let mut fields = std::collections::BTreeSet::new();
+            let bitmap = if ordered.is_none() {
+                find_bitmap(filter, memtable, &memory, &mut bitmap_leases, |field| {
+                    fields.insert(field.to_owned());
+                })?
+            } else {
+                None
+            };
+            Some(match (ordered, bitmap) {
+                (Some(plan), _) => plan,
+                (_, Some(bitmap)) => {
+                    let mut count = 0;
+                    for _ in bitmap.ids(memtable).take(row_limit) {
+                        limits.check_cancelled()?;
+                        count += 1;
+                    }
+                    NodeAccessPlan {
+                        access_path: AccessPath::BitmapPropertyIndex {
+                            fields: fields.into_iter().collect(),
+                        },
+                        estimated_rows: count,
+                        candidates: Vec::new(),
+                    }
+                }
+                (None, None) => plan_find_filter(
                     query,
                     filter,
                     memtable,
@@ -3574,6 +3597,31 @@ fn find_projects_only_identity(query: &TqlQuery) -> bool {
         })
 }
 
+fn find_bitmap<'a, 'm, T: VectorType>(
+    filter: &Filter,
+    mt: &'a MemTable<T>,
+    memory: &'m QueryMemory<'_>,
+    leases: &mut Vec<memory::Temporary<'m>>,
+    mut field_used: impl FnMut(&str),
+) -> crate::Result<Option<super::planner::bitmap::Expression<'a>>> {
+    if !matches!(
+        filter,
+        Filter::And(..) | Filter::Or(..) | Filter::In(..) | Filter::Nin(..) | Filter::Ne(..)
+    ) {
+        return Ok(None);
+    }
+    let expression = super::planner::bitmap::Expression::compile(filter, mt, &mut |field| {
+        let bytes = size_of::<roaring::treemap::Iter<'_>>().saturating_add(256);
+        leases.push(memory.temporary(bytes)?);
+        field_used(field);
+        Ok::<_, TriviumError>(())
+    })?;
+    if expression.is_none() {
+        leases.clear();
+    }
+    Ok(expression)
+}
+
 fn execute_find<T: VectorType>(
     filter: &Filter,
     query: &TqlQuery,
@@ -3597,23 +3645,11 @@ fn execute_find<T: VectorType>(
     let mut filter_covered = false;
     // 单一等值和范围保留原有的有序/哈希入口；组合位图直接流入谓词及分页。
     let mut bitmap_leases = Vec::new();
-    let bitmap = if cursor.is_none()
-        && matches!(
-            filter,
-            Filter::In(..) | Filter::Nin(..) | Filter::Ne(..) | Filter::Or(..)
-        ) {
-        super::planner::bitmap::Expression::compile(filter, mt, &mut |_| {
-            // 每个游标覆盖 Roaring 迭代器、堆头及操作数目录的增长空间。
-            let bytes = std::mem::size_of::<roaring::treemap::Iter<'_>>().saturating_add(256);
-            bitmap_leases.push(memory.temporary(bytes)?);
-            Ok::<_, TriviumError>(())
-        })?
+    let bitmap = if cursor.is_none() {
+        find_bitmap(filter, mt, memory, &mut bitmap_leases, |_| {})?
     } else {
         None
     };
-    if bitmap.is_none() {
-        bitmap_leases.clear();
-    }
     let mut page_lease = None;
     let candidate_ids: Box<dyn Iterator<Item = NodeId> + '_> = if let Some(cursor) = cursor {
         Box::new(cursor)

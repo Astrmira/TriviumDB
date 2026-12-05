@@ -49,24 +49,37 @@ pub(crate) fn validate_index_fields(fields: &[String], composite: bool) -> Resul
     Ok(())
 }
 
-fn text_ngrams(text: &str) -> Result<Vec<String>> {
-    let chars = text
+fn ngram_count(text: &str) -> Result<usize> {
+    let count = text
         .chars()
         .take(MAX_NGRAMS_PER_VALUE + NGRAM_WIDTH)
-        .collect::<Vec<_>>();
-    if chars.len() < NGRAM_WIDTH {
-        return Ok(Vec::new());
-    }
-    let count = chars.len() - NGRAM_WIDTH + 1;
+        .count()
+        .saturating_sub(NGRAM_WIDTH - 1);
     if count > MAX_NGRAMS_PER_VALUE {
         return Err(TriviumError::InvalidInput(format!(
             "N-gram 索引字符串超过每值 {MAX_NGRAMS_PER_VALUE} 个 gram 的预算 (N-gram value exceeds gram budget)"
         )));
     }
-    let mut grams = (0..count)
-        .map(|start| chars[start..start + NGRAM_WIDTH].iter().collect::<String>())
-        .collect::<Vec<_>>();
-    grams.sort();
+    Ok(count)
+}
+
+fn ngram_windows(text: &str) -> impl Iterator<Item = &str> {
+    let starts = text.char_indices().map(|(i, _)| i);
+    let ends = starts
+        .clone()
+        .chain(std::iter::once(text.len()))
+        .skip(NGRAM_WIDTH);
+    starts.zip(ends).map(|(start, end)| &text[start..end])
+}
+
+pub(crate) fn ngram_cursor_bytes(needle: &str) -> Result<usize> {
+    Ok(ngram_count(needle)? * (size_of::<&str>() + size_of::<&[NodeId]>()))
+}
+
+fn text_ngrams(text: &str) -> Result<Vec<&str>> {
+    let mut grams = Vec::with_capacity(ngram_count(text)?);
+    grams.extend(ngram_windows(text));
+    grams.sort_unstable();
     grams.dedup();
     Ok(grams)
 }
@@ -246,6 +259,8 @@ impl HashPropertyIndex {
     }
 }
 
+type CompositePosting<'a> = (&'a [u8], &'a [NodeId]);
+
 #[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum PropertyIndexKind {
@@ -259,7 +274,7 @@ pub enum PropertyIndexKind {
 #[derive(Debug, Clone, Default)]
 struct NgramPropertyIndex {
     summary: PostingSummary,
-    entries: HashMap<String, Vec<NodeId>>,
+    entries: hashbrown::HashMap<String, Vec<NodeId>, std::hash::RandomState>,
 }
 
 impl NgramPropertyIndex {
@@ -269,14 +284,15 @@ impl NgramPropertyIndex {
                 "N-gram 索引字段只支持字符串 (N-gram index only supports strings)".into(),
             )
         })?;
-        for gram in text_ngrams(text)? {
-            let before = posting_size(gram.len(), self.entries.get(&gram));
-            let ids = self.entries.entry(gram.clone()).or_default();
+        ngram_count(text)?;
+        for gram in ngram_windows(text) {
+            let before = posting_size(gram.len(), self.entries.get(gram));
+            let ids = self.entries.entry_ref(gram).or_default();
             if let Err(position) = ids.binary_search(&id) {
                 ids.insert(position, id);
             }
             self.summary
-                .change(before, posting_size(gram.len(), self.entries.get(&gram)));
+                .change(before, posting_size(gram.len(), self.entries.get(gram)));
         }
         Ok(())
     }
@@ -285,23 +301,20 @@ impl NgramPropertyIndex {
         let Some(text) = value.as_str() else {
             return;
         };
-        let Ok(grams) = text_ngrams(text) else {
-            return;
-        };
-        for gram in grams {
-            let before = posting_size(gram.len(), self.entries.get(&gram));
+        for gram in ngram_windows(text) {
+            let before = posting_size(gram.len(), self.entries.get(gram));
             let mut empty = false;
-            if let Some(ids) = self.entries.get_mut(&gram) {
+            if let Some(ids) = self.entries.get_mut(gram) {
                 if let Ok(position) = ids.binary_search(&id) {
                     ids.remove(position);
                 }
                 empty = ids.is_empty();
             }
             if empty {
-                self.entries.remove(&gram);
+                self.entries.remove(gram);
             }
             self.summary
-                .change(before, posting_size(gram.len(), self.entries.get(&gram)));
+                .change(before, posting_size(gram.len(), self.entries.get(gram)));
         }
     }
 }
@@ -809,7 +822,7 @@ impl PropertyIndexRegistry {
                             "N-gram 索引只支持字符串 (N-gram indexes require strings)".into(),
                         )
                     })?;
-                    lengths.extend(text_ngrams(text)?.iter().map(String::len));
+                    lengths.extend(text_ngrams(text)?.into_iter().map(str::len));
                 }
             }
         }
@@ -937,7 +950,7 @@ impl PropertyIndexRegistry {
                             "N-gram 索引字段 {field} 只支持字符串 (N-gram indexed field {field} only supports strings)"
                         ))
                     })?;
-                    text_ngrams(text)?;
+                    ngram_count(text)?;
                 }
             }
         }
@@ -1247,7 +1260,7 @@ impl PropertyIndexRegistry {
         value: &Value,
     ) -> Option<(
         &'a [String],
-        impl Iterator<Item = (&'a [u8], &'a Vec<NodeId>)> + use<'a>,
+        impl Iterator<Item = CompositePosting<'a>> + use<'a>,
     )> {
         if !exact_range_bound(value)
             || equalities
@@ -1287,7 +1300,7 @@ impl PropertyIndexRegistry {
                 let encoded = suffix.get(4..4usize.saturating_add(encoded_len))?;
                 (encoded.first() == range_key.as_bytes().first()
                     && encoded_key_matches(encoded, range_key.as_bytes(), op, inclusive))
-                .then_some((encoded, posting))
+                .then_some((encoded, posting.as_slice()))
             });
         Some((&definition.0, matching))
     }
@@ -1330,6 +1343,83 @@ impl PropertyIndexRegistry {
             .flat_map(|(_, posting)| posting.iter().copied())
             .collect();
         Some((fields.to_vec(), ids))
+    }
+
+    /// 每个字段一次计入整批新增的 (gram, 节点) 组合，包含被后续操作替换的中间值。
+    pub(crate) fn estimate_ngram_writes<'a, L>(
+        &self,
+        writes: impl Iterator<Item = (NodeId, &'a Value)> + Clone,
+        mut reserve: impl FnMut(usize) -> Result<L>,
+    ) -> Result<usize> {
+        let mut bytes = 0usize;
+        for (field, index) in &self.ngram_indexes {
+            let values = writes
+                .clone()
+                .filter_map(|(id, payload)| payload.get(field).map(|v| (id, v)));
+            let mut count = 0usize;
+            for (_, value) in values.clone() {
+                let text = value.as_str().ok_or_else(||TriviumError::InvalidInput(format!(
+                    "N-gram 索引字段 {field} 只支持字符串 (N-gram indexed field {field} requires a string)"
+                )))?;
+                count = count.saturating_add(ngram_count(text)?);
+            }
+            if count == 0 {
+                continue;
+            }
+            let _scratch = reserve(count.saturating_mul(size_of::<(&str, NodeId)>()))?;
+            let mut terms = Vec::new();
+            terms.try_reserve_exact(count).map_err(|error| {
+                TriviumError::CapacityAllocationFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+            for (id, value) in values {
+                // 上一轮已验证同一组不可变字段。
+                terms.extend(ngram_windows(value.as_str().unwrap()).map(|gram| (gram, id)));
+            }
+            terms.sort_unstable();
+            terms.dedup();
+            let mut new_keys = 0usize;
+            for group in terms.chunk_by(|a, b| a.0 == b.0) {
+                let gram = group[0].0;
+                let posting = index.entries.get(gram);
+                if posting.is_none() {
+                    new_keys += 1;
+                    bytes = bytes.saturating_add(gram.len());
+                }
+                let existing = posting.map_or(&[][..], Vec::as_slice);
+                let additional = group
+                    .iter()
+                    .filter(|(_, id)| existing.binary_search(id).is_err())
+                    .count();
+                let required = existing.len().saturating_add(additional);
+                let capacity = posting.map_or(0, Vec::capacity);
+                // 删除旧键后重建的倒排至少分配四个 ID。增长时旧缓冲在新分配完成前仍存活。
+                if required > capacity || capacity < 4 {
+                    let mut projected = capacity.max(4);
+                    while projected < required {
+                        projected = projected.saturating_mul(2);
+                    }
+                    bytes = bytes.saturating_add(projected.saturating_mul(size_of::<NodeId>()));
+                }
+            }
+            let required = index.entries.len().saturating_add(new_keys);
+            if required > index.entries.capacity() {
+                // 哈希表最多按 7/8 装载；新表在旧表释放前分配，另外预留控制字节和对齐空间。
+                let buckets = required
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .max(4)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX);
+                let next = buckets
+                    .saturating_mul(size_of::<(String, Vec<NodeId>)>() + 1)
+                    .saturating_add(64);
+                bytes = bytes
+                    .saturating_add(next.max(index.entries.allocation_size().saturating_mul(2)));
+            }
+        }
+        Ok(bytes)
     }
 
     pub fn register_ngram<I, P>(&mut self, field: &str, payloads: I) -> Result<()>
@@ -1375,12 +1465,12 @@ impl PropertyIndexRegistry {
             .map(|gram| {
                 index
                     .entries
-                    .get(gram)
+                    .get(*gram)
                     .map(Vec::as_slice)
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
-        postings.sort_by_key(|posting| posting.len());
+        postings.sort_unstable_by_key(|posting| posting.len());
         let mut postings = postings.into_iter();
         let first = postings.next().unwrap_or_default();
         Ok(Some(first.iter().copied().filter(move |id| {
@@ -1624,7 +1714,7 @@ impl PropertyIndexRegistry {
             || self
                 .mapped
                 .as_ref()
-                .is_some_and(|mapped| mapped.blocks.keys().any(|(name, _)| name == field))
+                .is_some_and(|mapped| mapped.field_stats.contains_key(field))
     }
 
     pub fn key_encoding_version(&self) -> u16 {
@@ -1658,9 +1748,9 @@ impl PropertyIndexRegistry {
             )
             .chain(self.mapped.iter().flat_map(|mapped| {
                 mapped
-                    .blocks
+                    .field_stats
                     .keys()
-                    .map(|(field, _)| (PropertyIndexKind::Hash, vec![field.clone()]))
+                    .map(|field| (PropertyIndexKind::Hash, vec![field.clone()]))
             }))
             .collect::<Vec<_>>();
         definitions.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
@@ -1683,7 +1773,7 @@ impl PropertyIndexRegistry {
             .chain(
                 self.mapped
                     .iter()
-                    .flat_map(|mapped| mapped.blocks.keys().map(|(field, _)| field.as_str())),
+                    .flat_map(|mapped| mapped.field_stats.keys().map(String::as_str)),
             )
             .collect()
     }
@@ -2015,7 +2105,9 @@ impl PropertyIndexRegistry {
             + self
                 .ngram_indexes
                 .iter()
-                .map(|(field, index)| field.capacity() + index.summary.bytes)
+                .map(|(field, index)| {
+                    field.capacity() + index.summary.bytes + index.entries.allocation_size()
+                })
                 .sum::<usize>()
     }
 }
@@ -2635,7 +2727,7 @@ fn load_part(
                 },
             );
         } else if kind == 4 {
-            let mut ngram_entries = HashMap::new();
+            let mut ngram_entries = hashbrown::HashMap::with_hasher(std::hash::RandomState::new());
             for (key, ids) in entries {
                 let gram = String::from_utf8(key.0)
                     .map_err(|_| TriviumError::CorruptedFile("N-gram 索引键不是 UTF-8".into()))?;
@@ -2743,6 +2835,7 @@ mod tests {
         }
         for (name, index) in &registry.ngram_indexes {
             bytes += name.capacity()
+                + index.entries.allocation_size()
                 + index
                     .entries
                     .iter()
