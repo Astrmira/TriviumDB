@@ -1,6 +1,6 @@
 # TQL (Trivium Query Language) 完整参考
 
-> 本文介绍 `0.9.5` 的 TQL 语法与执行语义，涵盖文档来源、命名图、属性过滤、向量检索和统一查询管线。TQL 使用 Rust 实现，版本记录见[变更说明](changes/0.9.5.md)。
+> 本文介绍当前源码的 TQL 语法与执行语义，涵盖文档来源、命名图、属性过滤、向量检索和统一查询管线。已发布版本见 [0.9.5 变更说明](changes/0.9.5.md)，后续变更见[未发布记录](changes/unreleased.md)。
 
 ---
 
@@ -9,6 +9,7 @@
 - [结构化查询诊断](#结构化查询诊断)
 - [概述](#概述)
 - [快速入门](#快速入门)
+- [CANDIDATES — 指定候选精确检索](#candidates--指定候选精确检索)
 - [DOCUMENTS — 文档来源](#documents--文档来源)
 - [GRAPH — 命名图作用域](#graph--命名图作用域)
 - [FIND — 文档过滤查询](#find--文档过滤查询)
@@ -96,6 +97,7 @@ TQL 是 TriviumDB 的统一查询语言，提供面向三模数据的 **自由 D
 | 入口 | 对应能力 |
 | ------ | --------- |
 | `FIND` | MongoDB 风格文档过滤与属性索引规划 |
+| `CANDIDATES` | 对给定的节点集合或分组精确评分，按节点或组返回前 K 名 |
 | `DOCUMENTS` | 文档文本、向量及混合召回，携带来源、修订和证据 |
 | `GRAPH` 前缀 | 所选命名图及默认图的成员、独立边与图计算作用域 |
 | `MATCH` / `OPTIONAL MATCH` | 图模式、可变长路径与 GraphFirst |
@@ -170,6 +172,34 @@ RETURN doc, ref
 ```
 
 > **提醒**：TQL 支持行注释：以 `--` 开头的内容到行尾会被忽略。
+
+---
+
+## CANDIDATES — 指定候选精确检索
+
+当应用已经选好要比较的节点时，用 `CANDIDATES` 限定评分范围。下例只比较节点 1、2、4，先按分数取前 5 名，再返回其中的第 2 名。
+
+```sql
+CANDIDATES {vector:[1,0], ids:[4,2,1,2], top_k:5}
+RETURN node_id, score LIMIT 1 OFFSET 1
+```
+
+需要为每个组选择一个代表节点时，用 `groups` 代替 `ids`。下例中的节点 2 可以同时成为 101 和 102 两组的代表。
+
+```sql
+CANDIDATES {
+  vector:[1,0],
+  groups:[{group_id:101, ids:[1,2]}, {group_id:102, ids:[2,3]}],
+  top_k:5, min_score:0.3, max_candidates:100000
+}
+RETURN group_id, node_id, score
+```
+
+- `vector` 的维度和数值类型遵循普通向量检索规则。`ids` 和 `groups` 必须恰好提供一个。节点 ID 为非零无符号 64 位整数，组 ID 可为 0。缺失、已删除或无向量的节点跳过。使用 `GRAPH` 前缀时，在指定图的成员中选取结果。
+- 普通候选按节点去重，分数降序，同分按节点 ID 升序。分组候选合并相同组号的列表，每组取最高分，同分取最小节点 ID。再按分数降序、组 ID 升序、节点 ID 升序取前 K 组。没有合格节点的组不返回。跨组共享的节点只评分一次。
+- `top_k` 默认为 5，须大于 0。`min_score` 默认不限制，提供有限数值时保留大于或等于该值的分数。`max_candidates` 默认为 100000，须大于 0。原始组数和原始 ID 引用总数分别不得超过该值，重复引用及空组在合并前计入。
+- `RETURN *` 返回 `node_id`、`score`，分组时另有 `group_id`。只投影这些列不读取 Payload。显式引用 `_` 可以取得节点，`similarity(_)` 可以取得相似度。后续 `WITH`、显式排序和分页均作用于检索所得的前 K 项。
+- Prepared 参数可替换配置中的标量，例如 `CANDIDATES {vector:[$x,0],ids:[$id],top_k:$k} RETURN node_id,score`。`EXPLAIN` 报告 `candidates` 访问路径及 `exact_candidate_search` 物理算子。`EXPLAIN ANALYZE` 在 `pipeline_stage_actuals` 中给出各阶段的向量读取字节数及 Payload 读取次数。
 
 ---
 
@@ -264,7 +294,9 @@ Rust 直接构造 `TqlQuery` 时需提供 `graph_scope`，直接构造 `EdgeView
 
 ## FIND — 文档过滤查询
 
-`FIND` 入口对全库节点的 JSON Payload 进行条件过滤，功能完全覆盖旧的 `db.filter()` 和 `db.filter_where()` API。无可用属性索引时，Planner 在 `EXPLAIN` 中标记 `cold_payload_scan`；执行器按 Payload 目录顺序访问冷数据，并受 lookup/parse 工作预算约束。高频字段应建立 Hash、Ordered ART、Composite ART、Bitmap 或 N-gram 索引，先缩小 NodeId 候选再执行必要的 residual predicate。
+`FIND` 入口对全库节点的 JSON Payload 进行条件过滤，功能完全覆盖旧的 `db.filter()` 和 `db.filter_where()` API。高频字段可建立 Hash、Ordered ART、Composite ART、Bitmap 或 N-gram 索引，先缩小 NodeId 候选再核对剩余条件。无可用属性索引时，执行器按存活节点扫描，读取和解析 Payload 受工作预算约束。
+
+接续 `WITH` 时，管线入口也按 `EXPLAIN` 的 `access_path` 读取候选，并在投影和分页前核对剩余条件。扫描全部存活节点显示为 `full_node_scan`。N-gram 索引和可直接判定为空的条件分别对应 `property_ngram_lookup` 和 `empty_result` 物理算子。
 
 浮点认知阶段 `RESIDUAL`、`DIVERSIFY`、`TOPICS` 支持 f16 和 f32。u64 指纹使用汉明检索，请求浮点认知阶段返回 `TDB_INVALID_INPUT`。DPP 使用归一化向量的 Gram 核和对角正则项，零向量的质量核对角贡献为零。
 
@@ -571,7 +603,7 @@ RETURN *
 
 `EXPLAIN SEARCH` 用 `filter_before_top_k` 标明过滤顺序。先过滤的简写查询中，`access_path` 描述属性候选的来源，`vector_access_path` 为 `exact_fallback`。
 
-简写 `SEARCH` 在 `WHERE` 和 `RETURN` 中通过 `similarity(_)` 访问当前节点的检索分数。组合管线保留各节点变量绑定时的相似度与路径值。使用 `WITH` 重命名节点时同步传递这些值。
+简写 `SEARCH` 在 `WHERE` 和 `RETURN` 中通过 `similarity(_)` 访问当前节点的检索分数。组合管线保留各节点变量绑定时的相似度与路径值。使用 `WITH` 重命名节点时同步传递这些值。以 `SEARCH VECTOR` 为入口时，只有后续表达式需要扩展节点的相似度才会用检索向量为该绑定精确评分。再次扩展不会覆盖此前绑定的分数。
 
 > `SEARCH`、`TEXT` 和认知阶段都进入统一 NodeSet/Cascades 管线；物理访问路径由统计、索引可用性和预算共同决定。需要组件可开关但顺序固定的官方认知模板、Hook 或有状态疲劳不应期时使用 `search_advanced()`；需要改变无状态算子顺序时使用 TQL。
 
@@ -596,7 +628,7 @@ LIMIT 10 OFFSET 5
 3. 在 anchor 集合内精确评分，按 score 降序、NodeId 升序稳定取 Top-K；
 4. 执行聚合或 DISTINCT、显式 `ORDER BY`、`OFFSET`、`LIMIT` 和投影裁剪。
 
-因此显式 `ORDER BY` 会覆盖向量排名顺序；不写 `ORDER BY` 时保留 RANK 顺序。RANK score 当前仅用于排序，不作为可投影字段暴露。anchor 超过 100,000 个、变量未绑定或向量维度不匹配时明确报错。
+显式 `ORDER BY` 会覆盖向量排名顺序。不写 `ORDER BY` 时保留 RANK 顺序。这里不含 `WITH` 的 GraphFirst 查询仅用 RANK 分数排序，不提供分数投影。需要返回分数时可使用下文的 `WITH` 组合管线。anchor 超过 100,000 个、变量未绑定或向量维度不匹配时明确报错。
 
 匹配过程中每遇到一个新的 anchor 就检查数量上限。只投影节点 ID 时可直接返回结构身份。返回节点属性时，精排完成后再读取入选行的属性。匹配谓词引用的属性仍在筛选时读取。
 
@@ -738,9 +770,11 @@ ORDER BY sim DESC LIMIT 10
 
 可组合阶段包括 `EXPAND`、`FILTER/WHERE`、`RANK`、PageRank、WCC、SCC、K-Core、Articulation Points、Triangle Count、Local Clustering Coefficient、HITS、Harmonic Centrality、Node Similarity、Degree/Betweenness、Leiden、Label Propagation、SA-PPR、`TEXT BM25/AC/HYBRID`、`RESIDUAL`、`DIVERSIFY`、`TOPICS`、`SA_PPR_CONFIG`、`WEIGHTED_PATHS`、`YEN_PATHS`、`ALL_PATHS`、`SHORTEST_PATHS`、`UNION/INTERSECT/EXCEPT` 与 `ITERATE`。每阶段接受预算切片，并在 EXPLAIN 中暴露成本、预计行数、临时字节和物理实现。
 
-每个 `RANK a BY VECTOR ... TOP k` 对变量 `a` 独立计分并取前 `k` 行。扩展后仍可按起点排名，通过 `similarity(a)` 取回起点分数。`SA_PPR` 按指定的子图模式与标签扩散；`LEIDEN ... LABEL` 只用该标签的边计算社区。`BETWEENNESS ... AS z` 的分数通过 `graph_score(z)` 读取。
+每个 `RANK a BY VECTOR ... TOP k` 对变量 `a` 独立计分并取前 `k` 行。扩展后仍可按起点排名，通过 `similarity(a)` 取回起点分数。未显式指定 `ORDER BY` 时，后续投影、过滤和分页保留排名顺序。没有检索向量时，显式排名不会给其他绑定赋分。`SA_PPR` 按指定的子图模式与标签扩散；`LEIDEN ... LABEL` 只用该标签的边计算社区。`BETWEENNESS ... AS z` 的分数通过 `graph_score(z)` 读取。
 
 WITH 在执行位置对每行求值并保存带类型的投影快照。同一 WITH 的所有右值读取进入该阶段时的作用域，再同时安装别名；后续 WITH 仅保留显式投影的列。表达式递归检查全部变量，标量重命名保留标量类型。
+
+匿名 `WHERE {…}` 过滤当前作用域的默认节点。若 `WITH` 直接保留或重命名了默认节点，继续使用该绑定，否则使用投影中的第一个节点。扩展后默认节点为扩展结果。后续 `RANK` 等阶段指定的输入不会改变前面过滤的目标。
 
 普通投影和过滤保留匹配行的重数。例如两个节点之间有两条不同标签的边，`MATCH (a)-[]->(b) WITH a,b RETURN COUNT(*)` 计为两行。非聚合的 `RETURN DISTINCT a.id, b.id` 按完整的有序数对去重，同一来源指向不同目标时各保留一行。集合运算按节点与绑定身份合并。
 
@@ -980,7 +1014,8 @@ Query       := (EXPLAIN ANALYZE?)? GraphScope? Entry PipelineStages?
                (WHERE Predicate)? (RankClause)? RETURN ReturnClause
                (ORDER BY OrderList)? (LIMIT Int)? (OFFSET Int)?
 
-Entry       := MatchEntry | FindEntry | SearchEntry | TextEntry | DocumentEntry
+Entry       := MatchEntry | FindEntry | SearchEntry | TextEntry | DocumentEntry | CandidateEntry
+CandidateEntry := CANDIDATES SourceConfig
 GraphScope  := GRAPH SourceConfig
 DocumentEntry := DOCUMENTS SourceConfig
 SourceConfig := JSON 对象、数组、标量及 Prepared 参数叶节点

@@ -167,6 +167,7 @@ indexed_lookup／substring_lookup 的数量、对象、字段和文本类型使�
 | delete、update_payload、patch_payload、compare_and_set_payload_field | id、payload、patch、field、expected、replacement | SDK 保留原宿主异常，Core 维护 CAS、唯一约束、WAL 和提交结果 |
 | link、upsert_edge、update_edge、unlink | src、dst、label、weight、metadata | SDK 转换 ID、权重、JSON，可选值沿各端既有规则，Core 维护完整正反向边 |
 | search、search_grouped、search_batch、search_exact、search_graph_first | query_vector、query_vectors、anchor_ids、top_k、recall_k、rerank_k、expand_depth、min_score、payload_filter、parallelism | SDK 转换及成员定位，Core 验证配置、预算、候选、评分和稳定排序，Node 批量任务按 Promise 完成 |
+| search_candidates、search_grouped_candidates | query_vector、ids、groups、group_id、top_k、min_score、max_candidates | 原始组数与 ID 引用数超限分别报告 `candidate_groups` 和 `candidate_references`，资源错误保留请求量和上限。节点 ID 为零时报告对应成员位置 |
 | search_with_context、search_advanced、search_hybrid | 上述参数及高级配置表中的浮点、布尔、标签、文本、偏置和边约束 | SDK 做语言表示和混合权重换算，Core 执行同一检索语义 |
 | neighbors、reachable、reachable_detailed、query_subgraph | ID、深度、标签、方向、节点／边／结果／前沿预算 | SDK 提取公开字段，Core 验证遍历预算及方向语义 |
 | leiden_cluster | Python 的 min_community_size、max_iterations、compute_centroids，Node config 中的 minCommunitySize、maxIterations、withCentroids | SDK 在请求范围内转换，省略配置使用原默认值，Core 继续使用既有聚类配置语义 |

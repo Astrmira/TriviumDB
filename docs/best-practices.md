@@ -264,6 +264,7 @@ db.link(relation, skill_node, label="rel_dst", weight=1.0)
 | “从 A 沿指定关系能否到达 B，最短路径是什么” | `reachable()` 或 TQL `SEARCH ... EXPAND` |
 | “从语义锚点联想到相关邻居，并让边权影响 score” | `search_advanced()` 的 SA-PPR 扩散 |
 | “只在满足图模式的文档中寻找最相似对象” | `search_graph_first()` 或 TQL `MATCH ... RANK` |
+| 已有有效片段 ID，要求每条记忆最多占一个名额 | [指定候选精确检索](api-reference.md#指定候选精确检索)的 `search_grouped_candidates()` 或 TQL `CANDIDATES` |
 
 为 Reachability 设置符合业务上限的 `max_visited_nodes`，不要用极大值掩盖图建模问题。GraphFirst 的 anchor 集合应由高选择性的 label、属性或路径模式产生；显式 `ORDER BY` 会覆盖 RANK 的向量顺序，只有确实需要业务字段二次排序时才添加。
 
@@ -906,43 +907,11 @@ for stage, ms in ctx.timings.items():
 
 当内置召回或重排序无法满足性能需求时，用 C/C++ 编写高性能计算模块。
 
-**C++ 插件编写模板**：
-
-```cpp
-// my_plugin.cpp
-#include <cstdint>
-
-// 导出符号：自定义重排序（按业务逻辑调整分数）
-extern "C" void trivium_rerank(
-    uint64_t* ids,      // 节点 ID 数组
-    float* scores,      // 对应分数数组
-    uint32_t count      // 结果数量
-) {
-    for (uint32_t i = 0; i < count; ++i) {
-        // 示例：对特定 ID 范围的节点进行加权
-        if (ids[i] >= 1000 && ids[i] <= 2000) {
-            scores[i] *= 1.5f;  // VIP 节点提权
-        }
-    }
-}
-```
-
-**编译与加载**：
-
-```bash
-# Linux
-g++ -shared -fPIC -O2 -o libmy_plugin.so my_plugin.cpp
-
-# macOS
-clang++ -shared -fPIC -O2 -o libmy_plugin.dylib my_plugin.cpp
-
-# Windows (MSVC)
-cl /LD /O2 my_plugin.cpp /Fe:my_plugin.dll
-```
+独立重排入口为 `int trivium_rerank(FfiSearchHit* hits, size_t count)`。每项将节点 ID 和分数放在同一结构中，调整顺序时按完整记录交换。插件定义与编译命令见 [Hook 开发指南](hook-guide.md#方式二cc-ffi-插件开发)。
 
 ```python
 # Python 侧加载
-db.load_ffi_hook("./libmy_plugin.so")
+db.load_ffi_hook("./libmy_reranker.so")
 results = db.search(query_vec, top_k=10)  # 自动经过 C++ 重排序
 
 # 不再需要时及时清除
@@ -951,7 +920,7 @@ db.clear_hook()
 
 ```javascript
 // Node.js 侧加载
-db.loadFfiHook('./libmy_plugin.so')
+db.loadFfiHook('./libmy_reranker.so')
 const results = db.search(queryVec)  // 自动经过 C++ 重排序
 
 // 清除 Hook

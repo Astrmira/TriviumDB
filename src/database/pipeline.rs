@@ -481,6 +481,13 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
 
     crate::request::check_current()?;
 
+    // 纯向量召回已在当前读视图内逐项过滤，后续聚合与诊断不会引入新 ID。
+    // 只消费这次请求的过滤条件，保留 Hook、图扩散等可改变候选集的复核。
+    if pure_vector {
+        safe_cfg.payload_filter = None;
+    }
+    let config = &safe_cfg;
+
     // 将 seed_map 聚合为 anchor_hits
     let hydrate_seeds = include_payload || !noop_hook || config.expand_depth != 0;
     let mut result_workspace =
@@ -510,23 +517,24 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         return Ok(PipelineOutput::empty());
     }
 
-    // 补充 Payload 并构建种子集
-    let mut seeds = anchor_hits;
-    if !noop_hook {
+    // 两个种子回调都有机会引入新 ID。只按新身份加载，保留原命中的回调修改。
+    let hydrate_new = |seeds: &mut Vec<SearchHit>,
+                       previous: &std::collections::HashMap<NodeId, f32>,
+                       workspace: &mut crate::resources::RequestWorkspace|
+     -> Result<()> {
         seeds.retain(|hit| mt.contains(hit.id));
-        // 原种子保留 Hook 修改的内容；新加入的节点按实际身份装载。
         let bytes = cloned_hit_bytes(seeds.iter()).saturating_add(hit_payload_bytes(
             &mt,
             seeds
                 .iter()
                 .map(|h| h.id)
-                .filter(|id| !seed_map.contains_key(id)),
+                .filter(|id| !previous.contains_key(id)),
             0,
         )?);
-        result_workspace.resize_result(bytes, resident(), memory_limit)?;
+        workspace.resize_result(bytes, resident(), memory_limit)?;
         for hit in seeds
             .iter_mut()
-            .filter(|hit| !seed_map.contains_key(&hit.id))
+            .filter(|hit| !previous.contains_key(&hit.id))
         {
             crate::request::check_current()?;
             hit.payload = (*mt
@@ -534,6 +542,13 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
                 .ok_or(crate::TriviumError::NodeNotFound(hit.id))?)
             .clone();
         }
+        Ok(())
+    };
+    let mut seeds = anchor_hits;
+    if !noop_hook {
+        hydrate_new(&mut seeds, &seed_map, &mut result_workspace)?;
+        seed_map.clear();
+        seed_map.extend(seeds.iter().map(|hit| (hit.id, hit.score)));
     }
 
     // ═══════════════════════════════════════════════════════
@@ -546,6 +561,7 @@ pub(crate) fn execute_pipeline_with_limit<T: VectorType>(
         check_hook_error(ctx)?;
         if !noop_hook {
             check_hook_scores("on_pre_graph_expand", &seeds)?;
+            hydrate_new(&mut seeds, &seed_map, &mut result_workspace)?;
         }
     }
 

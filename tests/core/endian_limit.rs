@@ -22,116 +22,82 @@ fn cleanup(path: &str) {
     crate::cleanup_files::database(path);
 }
 
-#[test]
-fn 测试_人为端序颠倒污染_魔数与长度域应有效拦截不崩溃() {
-    let path = tmp_db("endianness");
-    cleanup(&path);
+// Rom 没有独立的提交标记。同步索引目录的主文件长度与校验和，避免由代际不匹配代替字段校验。
+fn write_rom_checkpoint(path: &str, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    let mut container = std::fs::read(format!("{path}.idx")).unwrap();
+    container[16..24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+    container[24..28].copy_from_slice(&crc32fast::hash(bytes).to_le_bytes());
+    let container_crc = crc32fast::hash(&container[..508]);
+    container[508..512].copy_from_slice(&container_crc.to_le_bytes());
+    std::fs::write(format!("{path}.idx"), container).unwrap();
+}
 
-    {
-        let mut db = Database::<f32>::open(&path, DIM).unwrap();
-        let mut tx = db.begin_tx();
-        tx.insert(&[1.0, 0.0, 0.0, 0.0], serde_json::json!({"test": true}));
-        tx.commit().unwrap();
-        db.flush().unwrap();
-    }
+fn assert_corrupt_checkpoint(mutate: impl FnOnce(&mut Vec<u8>, usize)) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data.tdb");
+    let path = file.to_str().unwrap();
+    let config = Config {
+        dim: DIM,
+        storage_mode: triviumdb::database::StorageMode::Rom,
+        auto_build_quiver: false,
+        ..Default::default()
+    };
+    let vector = [1.0, 0.0, 0.0, 0.0];
+    let payload = serde_json::json!({"test": true});
+    let mut db = Database::<f32>::open_with_config(path, config).unwrap();
+    db.insert_with_id(7, &vector, payload.clone()).unwrap();
+    db.close().unwrap();
 
-    // 删除 WAL 和 flush_ok，隔离变量，只保留被篡改的 .tdb
-    std::fs::remove_file(format!("{}.wal", path)).ok();
-    std::fs::remove_file(format!("{}.flush_ok", path)).ok();
+    let mut original = Database::<f32>::open_read_only(path, DIM).unwrap();
+    let node = original.get(7).unwrap().unwrap();
+    assert_eq!(node.vector, vector);
+    assert_eq!(node.payload, payload);
+    original.close().unwrap();
 
-    // 打开写入的主数据文件，手动将文件头部的 u32/u64 元数据反转
-    let tdb_path = path.clone();
-    if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&tdb_path) {
-        let mut buffer = [0u8; 16];
-        if file.read(&mut buffer).is_ok() {
-            // 将前四个字节粗暴反转
-            buffer[0..4].reverse();
-            let _ = file.seek(SeekFrom::Start(0));
-            let _ = file.write_all(&buffer);
-        }
-    }
-
-    // 核心断言：绝不能因为读取被篡改的文件而发生 Segfault 或 Panic
-    let result = catch_unwind(|| Database::<f32>::open(&path, DIM));
-
+    let mut bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"TVDB");
+    // 格式 15 的 BQ 块依次为魔数、版本、签名宽度和 8 字节小端计数。
+    let bq = usize::try_from(u64::from_le_bytes(bytes[50..58].try_into().unwrap())).unwrap();
+    assert_eq!(&bytes[bq..bq + 8], b"TBQF\x01\x00\x30\x00");
+    assert_eq!(&bytes[bq + 8..bq + 16], &[0; 8]);
+    mutate(&mut bytes, bq);
+    write_rom_checkpoint(path, &bytes);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    let error = Database::<f32>::open(path, DIM)
+        .err()
+        .expect("损坏的检查点必须拒绝打开");
     assert!(
-        result.is_ok(),
-        "引擎读取了端序颠倒的文件，触发了极危 Panic 崩溃！"
+        matches!(
+            error.underlying(),
+            triviumdb::TriviumError::CorruptedFile(_)
+        ),
+        "{error}"
     );
-    // 文件头 magic 被篡改且无 WAL/flush_ok 灾备：引擎必须拒绝加载
-    assert!(
-        result.unwrap().is_err(),
-        "端序颠倒导致 magic 失效后，引擎应拒绝加载，而不是静默接受损坏文件"
-    );
-    eprintln!("  ✅ 端序颠倒: 引擎正确拒绝加载被篡改的文件");
-
-    cleanup(&path);
 }
 
 #[test]
-fn 测试_恶意BQ计数溢出_应拒绝且不崩溃() {
-    let path = tmp_db("bq_count_overflow");
-    cleanup(&path);
-
-    {
-        let mut db = Database::<f32>::open(&path, DIM).unwrap();
-        db.insert(&[1.0, 0.0, 0.0, 0.0], serde_json::json!({"test": true}))
-            .unwrap();
-        db.flush().unwrap();
-    }
-
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    file.seek(SeekFrom::Start(50)).unwrap();
-    let mut offset_bytes = [0u8; 8];
-    file.read_exact(&mut offset_bytes).unwrap();
-    let bq_offset = u64::from_le_bytes(offset_bytes);
-    assert!(bq_offset > 0, "测试文件必须包含 BQ 块");
-    file.seek(SeekFrom::Start(bq_offset)).unwrap();
-    file.write_all(&u64::MAX.to_le_bytes()).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-
-    let result = catch_unwind(|| Database::<f32>::open(&path, DIM));
-    assert!(result.is_ok(), "恶意 BQ 计数不得触发 panic");
-    assert!(result.unwrap().is_err(), "恶意 BQ 计数必须被明确拒绝");
-
-    cleanup(&path);
+fn 主文件魔数颠倒必须拒绝() {
+    assert_corrupt_checkpoint(|bytes, _| bytes[..4].reverse());
 }
 
 #[test]
-fn 测试_恶意BQ计数字段截断_应拒绝且不崩溃() {
-    let path = tmp_db("bq_count_truncated");
-    cleanup(&path);
+fn BQ块魔数损坏或头部截断必须拒绝() {
+    assert_corrupt_checkpoint(|bytes, bq| bytes[bq..bq + 4].fill(0xff));
+    assert_corrupt_checkpoint(|bytes, bq| bytes.truncate(bq + 4));
+}
 
-    {
-        let mut db = Database::<f32>::open(&path, DIM).unwrap();
-        db.insert(&[1.0, 0.0, 0.0, 0.0], serde_json::json!({"test": true}))
-            .unwrap();
-        db.flush().unwrap();
-    }
+#[test]
+fn BQ计数溢出必须拒绝() {
+    assert_corrupt_checkpoint(|bytes, bq| {
+        bytes[bq + 8..bq + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    });
+}
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    file.seek(SeekFrom::Start(50)).unwrap();
-    let mut offset_bytes = [0u8; 8];
-    file.read_exact(&mut offset_bytes).unwrap();
-    let bq_offset = u64::from_le_bytes(offset_bytes);
-    file.set_len(bq_offset + 4).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-
-    let result = catch_unwind(|| Database::<f32>::open(&path, DIM));
-    assert!(result.is_ok(), "截断 BQ 计数字段不得触发 panic");
-    assert!(result.unwrap().is_err(), "截断 BQ 计数字段必须被明确拒绝");
-
-    cleanup(&path);
+#[test]
+fn BQ计数字段截断必须拒绝() {
+    // 保留前八个字节以及计数的低四个字节。
+    assert_corrupt_checkpoint(|bytes, bq| bytes.truncate(bq + 12));
 }
 
 #[test]
@@ -213,12 +179,7 @@ fn 测试_恢复next_id耗尽后插入应返回错误而非回绕() {
     bytes[70..74].copy_from_slice(&crc.to_le_bytes());
     let identity_crc = crc32fast::hash(&bytes[..106]);
     bytes[106..110].copy_from_slice(&identity_crc.to_le_bytes());
-    std::fs::write(&path, &bytes).unwrap();
-    let mut container = std::fs::read(format!("{path}.idx")).unwrap();
-    container[24..28].copy_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
-    let container_crc = crc32fast::hash(&container[..508]);
-    container[508..512].copy_from_slice(&container_crc.to_le_bytes());
-    std::fs::write(format!("{path}.idx"), container).unwrap();
+    write_rom_checkpoint(&path, &bytes);
     let mut db = Database::<f32>::open(&path, DIM).unwrap();
     let result = catch_unwind(std::panic::AssertUnwindSafe(|| {
         db.insert(&[1.0, 0.0, 0.0, 0.0], serde_json::json!({}))

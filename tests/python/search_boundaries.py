@@ -14,6 +14,11 @@ def verify_search_entries(root):
         db.insert_with_id(1, [1], {"large": "x" * 600_000})
     with triviumdb.TriviumDB(path, dim=1, payload_cache_mb=0) as db:
         db.set_memory_limit(1)
+        # 此额度允许候选向量评分，无法解码上面的冷正文。
+        assert db.search_candidates([1], [1]) == [{"node_id": 1, "score": 1.0}]
+        assert db.search_grouped_candidates([1], [{"group_id": 0, "ids": [1]}]) == [
+            {"group_id": 0, "node_id": 1, "score": 1.0}
+        ]
         for present in (True, False):
             try:
                 db.search_ids([1], payload_filter={"large": {"$exists": present}}, exact=True)

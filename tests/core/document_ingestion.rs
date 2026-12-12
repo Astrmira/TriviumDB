@@ -1087,6 +1087,80 @@ fn 解析行级结构和拆分后的块上限具有独立预期() {
 }
 
 #[test]
+fn 满额候选夹在归档之间时重开保留发布状态与准入额度() {
+    for mode in [StorageMode::Rom, StorageMode::Mmap] {
+        let dir = TestDir::new("document-mixed-checkpoint");
+        let path = dir.file("data.tdb");
+        let mut db = Database::<f32>::open_with_config(&path, config(mode)).unwrap();
+        let uuid = |id| uuid::Uuid::from_u128(id).to_string();
+        // 两个已发布归档分别排在全部候选之前、之后。候选在检查点内按 UUID 排序。
+        for id in [1, 999] {
+            request(
+                &mut db,
+                begin(&uuid(id), &id.to_string(), "abc", Value::Null),
+            );
+            request(
+                &mut db,
+                json!({"operation":"append_upload","upload_id":uuid(id),"batch":{"sequence":0,"content":"abc"}}),
+            );
+            db.publish_document_upload(&uuid(id)).unwrap();
+        }
+        for id in 2..=129 {
+            request(
+                &mut db,
+                begin(&uuid(id), &id.to_string(), "abc", Value::Null),
+            );
+        }
+        let mut expected = db.list_document_uploads(None).unwrap();
+        assert_eq!(expected.len(), 130);
+        for (status, id) in expected.iter().zip((1..=129).chain([999])) {
+            let published = id == 1 || id == 999;
+            assert_eq!(status.upload_id, uuid(id));
+            assert_eq!(u128::from(status.document_id), id);
+            assert_eq!(status.visible, published);
+            assert_eq!(
+                status.state,
+                if published {
+                    DocumentUploadState::Published
+                } else {
+                    DocumentUploadState::Pending
+                }
+            );
+            assert_eq!(status.next_sequence, usize::from(published));
+        }
+        db.flush().unwrap();
+        db.close().unwrap();
+        let mut db = Database::<f32>::open_with_config(&path, config(mode)).unwrap();
+        assert_eq!(db.list_document_uploads(None).unwrap(), expected);
+        for id in [1, 999] {
+            assert_eq!(db.get_document(id).unwrap().unwrap().content, "abc");
+        }
+        let next = begin(&uuid(130), "130", "abc", Value::Null);
+        let error = triviumdb::sdk::documents::request(&mut db, &next.to_string()).unwrap_err();
+        assert!(matches!(
+            error.underlying(),
+            triviumdb::TriviumError::ResourceBudgetExceeded {
+                resource: "document_pending_uploads",
+                requested: 129,
+                limit: 128,
+                ..
+            }
+        ));
+        db.abort_document_upload(&uuid(2)).unwrap();
+        let added: DocumentUploadStatus = serde_json::from_value(request(&mut db, next)).unwrap();
+        assert_eq!(added.document_id, 130);
+        assert_eq!(added.state, DocumentUploadState::Pending);
+        expected.retain(|item| item.document_id != 2);
+        expected.push(added);
+        expected.sort_by(|a, b| a.upload_id.cmp(&b.upload_id));
+        db.close().unwrap();
+        let mut db = Database::<f32>::open_with_config(&path, config(mode)).unwrap();
+        assert_eq!(db.list_document_uploads(None).unwrap(), expected);
+        db.close().unwrap();
+    }
+}
+
+#[test]
 fn 已发布文档数量与候选并发上限独立() {
     let dir = TestDir::new("document-archive-count");
     let mut db =
@@ -1527,5 +1601,126 @@ fn 共享文档请求按业务载荷深度准入并完整持久化() {
         }
         assert_eq!(value, &json!(1));
     }
+    db.close().unwrap();
+}
+
+#[test]
+fn 片段载荷在内联和分批路径共享最终节点深度边界() {
+    let dir = TestDir::new("document-fragment-depth");
+    let path = dir.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    let upload = "3dc0b6d9-0543-42e8-a292-5e466d67d1ab";
+    request(&mut db, begin(upload, "5", "abc", Value::Null));
+    // 片段最终存为 {"data": ...}，因此 126 层数组正好占满 127 层额度。
+    let payload = (0..126).fold(json!(17), |value, _| Value::Array(vec![value]));
+    let block = |id: &str, payload: &Value| json!({"key":"part","kind":"line","start_byte":0,"end_byte":3,"node":{"id":id,"vector":[0,1],"payload":payload}});
+    let batch = |payload: &Value| json!({"operation":"append_upload","upload_id":upload,"batch":{"sequence":0,"content":"abc","blocks":[block("6",payload)]}});
+    let too_deep = Value::Array(vec![payload.clone()]);
+    let error =
+        triviumdb::sdk::documents::request(&mut db, &batch(&too_deep).to_string()).unwrap_err();
+    assert_eq!(error.code(), "TDB_INVALID_INPUT");
+    assert_eq!(db.document_upload_status(upload).unwrap().next_sequence, 0);
+    request(&mut db, batch(&payload));
+    db.close().unwrap();
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    db.publish_document_upload(upload).unwrap();
+    for (root, fragment, extra) in [("1", "2", 0), ("3", "4", 4096)] {
+        // 超过 4096 个块时，同一 put 请求自动走分批路径。
+        let mut blocks = vec![block(fragment, &payload)];
+        blocks.extend(
+            (0..extra)
+                .map(|i| json!({"key":i.to_string(),"kind":"line","start_byte":0,"end_byte":3})),
+        );
+        request(
+            &mut db,
+            json!({"operation":"put","document":{"source_id":"note.txt","source_revision":"1","parser_id":"plain","content":"abc","root":{"id":root,"vector":[1,0]},"blocks":blocks}}),
+        );
+    }
+    db.close().unwrap();
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    assert_eq!(db.all_node_ids().unwrap(), [1, 2, 3, 4, 5, 6]);
+    for id in [2, 4, 6] {
+        let node = db.get(id).unwrap().unwrap();
+        assert_eq!(node.payload["data"], payload);
+        assert_eq!(node.payload["text"], "abc");
+        assert_eq!(node.vector, [0., 1.]);
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn 文档载荷的整数字面量在写入和重试指纹计算前检查范围() {
+    let dir = TestDir::new("document-integer-domain");
+    let path = dir.file("data.tdb");
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    let upload = "3dc0b6d9-0543-42e8-a292-5e466d67d1ab";
+    let mut start = begin(upload, "1", "abc", Value::Null);
+    let field = json!({"n":["number_here"]});
+    start["upload"]["root"]["payload"] = field.clone();
+    let put = json!({"operation":"put","document":{"source_id":"note.txt","source_revision":"1","parser_id":"plain","content":"abc","root":{"id":"3","vector":[1,0],"payload":field},"blocks":[]}});
+    let append = json!({"operation":"append_upload","upload_id":upload,"batch":{"sequence":0,"content":"abc","blocks":[{"key":"p","kind":"line","start_byte":0,"end_byte":3,"node":{"id":"2","vector":[0,1],"payload":field}}]}});
+    // 用原始字面量构建请求，避免测试准备阶段预先舍入越界整数。
+    let literal =
+        |request: &Value, value: &str| request.to_string().replace(r#""number_here""#, value);
+    let reject = |db: &mut Database<f32>, request: &Value| {
+        for value in [
+            "18446744073709551616",
+            "18446744073709551617",
+            "18446744073709551618",
+            "-9223372036854775809",
+        ] {
+            let error =
+                triviumdb::sdk::documents::request(db, &literal(request, value)).unwrap_err();
+            assert_eq!(error.code(), "TDB_INVALID_INPUT");
+            assert_eq!(
+                error.info().write.unwrap().outcome,
+                triviumdb::error::WriteOutcome::NotCommitted
+            );
+        }
+    };
+    reject(&mut db, &put);
+    reject(&mut db, &start);
+    let escaped =
+        literal(&put, "18446744073709551616").replace(r#""payload":"#, r#""payl\u006fad"  : "#);
+    let error = triviumdb::sdk::documents::request(&mut db, &escaped).unwrap_err();
+    assert_eq!(error.code(), "TDB_INVALID_INPUT");
+    assert!(db.list_document_uploads(None).unwrap().is_empty());
+    assert!(db.all_node_ids().unwrap().is_empty());
+    let accepted = literal(&start, "18446744073709551615");
+    let status = triviumdb::sdk::documents::request(&mut db, &accepted).unwrap();
+    let conflict =
+        triviumdb::sdk::documents::request(&mut db, &literal(&start, "18446744073709551614"))
+            .unwrap_err();
+    assert_eq!(conflict.code(), "TDB_DOCUMENT_UPLOAD_CONFLICT");
+    reject(&mut db, &start);
+    reject(&mut db, &append);
+    assert_eq!(
+        triviumdb::sdk::documents::request(&mut db, &accepted).unwrap(),
+        status
+    );
+    triviumdb::sdk::documents::request(&mut db, &literal(&append, "-9223372036854775808")).unwrap();
+    db.publish_document_upload(upload).unwrap();
+    // 浮点向量允许可表示的大数，载荷内数字字符串和含转义字符的字符串须保持原文。
+    let mixed = literal(
+        &put,
+        r#"["18446744073709551617","\", 18446744073709551617]",18446744073709551617.0,18446744073709551617e-1]"#,
+    ).replace("[1,0]", "[18446744073709551616,0]");
+    triviumdb::sdk::documents::request(&mut db, &mixed).unwrap();
+    db.close().unwrap();
+    let mut db = Database::<f32>::open(&path, 2).unwrap();
+    assert_eq!(
+        db.get_payload(1).unwrap().unwrap()["data"],
+        json!({"n":[u64::MAX]})
+    );
+    assert_eq!(
+        db.get_payload(2).unwrap().unwrap()["data"],
+        json!({"n":[i64::MIN]})
+    );
+    let saved = db.get(3).unwrap().unwrap();
+    assert_eq!(saved.vector, [2f32.powi(64), 0.]);
+    assert_eq!(
+        saved.payload["data"],
+        json!({"n":[["18446744073709551617","\", 18446744073709551617]",2f64.powi(64),2f64.powi(64) / 10.0]]})
+    );
     db.close().unwrap();
 }

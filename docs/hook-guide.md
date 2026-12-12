@@ -163,47 +163,40 @@ for (stage, dur) in &ctx.stage_timings {
 | `trivium_recall` | `on_custom_recall` | 单独召回入口：`int(const float* query, size_t query_len, size_t top_k, FfiSearchHit* out_hits, size_t* out_count)` |
 | `trivium_rerank` | `on_rerank` | 单独重排入口：`int(FfiSearchHit* hits, size_t count)` |
 
-六阶段插件实现 `trivium_hook_invoke_v2` 与 `trivium_hook_abi_version`，各阶段错误码传播为结构化查询错误。单独召回和重排入口分别提供对应阶段的插件能力。
+六阶段插件实现 `trivium_hook_invoke_v2` 与 `trivium_hook_abi_version`。单独召回和重排入口分别提供对应阶段的插件能力。所有入口以 `0` 表示成功。插件返回非零状态、数量超过容量、ID 为零或分数非有限时，整批返回 `TDB_HOOK_EXECUTION`，组合 Hook 停止调用后续插件。
+
+每条 `FfiSearchHit` 传递节点 ID 和分数。Core 按 ID 保留对应的 Payload，包含上游 Hook 已写入的字段。召回和扩散前的种子阶段可引入新节点，Core 从当前读视图加载其数据。重排与最终处理阶段仅可使用输入命中。六阶段回调可缩减数量，单独的 `trivium_rerank` 保持数量不变，可交换整条记录或原地改分，Core 按返回分数降序排列。
+
+> **容量提醒**　六阶段回调以传入的 `hits_capacity` 为上限。独立召回的输出缓冲区可容纳 `2 × top_k` 项。请在写入前检查容量，回调结束前完成所有指针访问。
 
 ### 完整示例：自定义重排序插件
 
 **C++ 代码** (`my_reranker.cpp`)：
 
 ```cpp
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <algorithm>
-#include <vector>
 
-// 导出 C ABI 符号
-extern "C" {
+struct FfiSearchHit {
+    std::uint64_t id;
+    float score;
+};
 
-// 自定义重排序：按业务规则调整分数
-void trivium_rerank(
-    uint64_t* ids,       // [in/out] 节点 ID 数组
-    float* scores,       // [in/out] 对应分数数组
-    uint32_t count       // 结果数量
-) {
-    // 示例：对 "VIP 节点" (ID 1000-2000) 提权 50%
-    for (uint32_t i = 0; i < count; ++i) {
-        if (ids[i] >= 1000 && ids[i] <= 2000) {
-            scores[i] *= 1.5f;
+extern "C"
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
+int trivium_rerank(FfiSearchHit* hits, std::size_t count) noexcept {
+    for (std::size_t i = 0; i < count; ++i) {
+        // 为指定范围内的节点提权，由内核按分数排序。
+        if (hits[i].id >= 1000 && hits[i].id <= 2000) {
+            hits[i].score *= 1.5f;
+            if (!std::isfinite(hits[i].score)) return 1;
         }
     }
-
-    // 按分数降序重排
-    std::vector<std::pair<float, uint64_t>> pairs(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        pairs[i] = {scores[i], ids[i]};
-    }
-    std::sort(pairs.begin(), pairs.end(),
-        [](auto& a, auto& b) { return a.first > b.first; });
-    for (uint32_t i = 0; i < count; ++i) {
-        scores[i] = pairs[i].first;
-        ids[i] = pairs[i].second;
-    }
+    return 0;
 }
-
-} // extern "C"
 ```
 
 **编译**：

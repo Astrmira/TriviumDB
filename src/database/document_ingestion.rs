@@ -233,8 +233,8 @@ impl<T: VectorType + Serialize + DeserializeOwned> Database<T> {
             .map_err(super::documents::stored_error)?;
             let mut nodes = std::collections::BTreeMap::new();
             for raw in upload.nodes.values() {
-                for node in serde_json::from_str::<Vec<DocumentNode<T>>>(raw)
-                    .map_err(super::documents::stored_error)?
+                for node in
+                    stored::decode_fragments::<T>(raw).map_err(super::documents::stored_error)?
                 {
                     if nodes.insert(node.id, node).is_some() {
                         return Err(stored::conflict("blocks.node.id"));

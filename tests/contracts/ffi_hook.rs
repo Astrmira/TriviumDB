@@ -32,7 +32,16 @@ pub unsafe extern "C" fn trivium_hook_invoke_v2(
     if stage == 2 {{
         hits[0] = FfiSearchHit {{ id: 42, score: 0.9 }};
         unsafe {{ *hits_count = 1; }}
-    }} else if unsafe {{ *hits_count }} > 0 {{
+        if hits_capacity > 1 && query.first().is_some_and(|&q| q >= 2.) {{
+            let q = query[0];
+            hits[1] = FfiSearchHit {{ id: if q == 3. {{ 0 }} else {{ 43 }},
+                score: if q == 4. {{ f32::NAN }} else if q == 5. {{ 0.25 }} else {{ 0.5 }} }};
+            unsafe {{ *hits_count = 2; }}
+        }}
+    }} else if unsafe {{ *hits_count }} == 2 {{
+        if stage == 4 && hits[1].score == 0.25 {{ hits[1].id = 44; }}
+        if stage == 5 {{ hits.swap(0,1); hits[0].score = 1.; }}
+    }} else if unsafe {{ *hits_count }} == 1 {{
         hits[0].score = stage as f32;
     }}
     0
@@ -42,6 +51,10 @@ pub unsafe extern "C" fn trivium_hook_invoke_v2(
 }
 
 fn build_fixture(name: &str, abi_version: u32) -> PathBuf {
+    compile_fixture(name, &fixture_source(abi_version))
+}
+
+fn compile_fixture(name: &str, code: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "triviumdb_ffi_hook_{}_{}",
         name,
@@ -49,7 +62,7 @@ fn build_fixture(name: &str, abi_version: u32) -> PathBuf {
     ));
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("fixture.rs");
-    std::fs::write(&source, fixture_source(abi_version)).unwrap();
+    std::fs::write(&source, code).unwrap();
     let library = root.join(format!("{name}.{}", std::env::consts::DLL_EXTENSION));
     let status = Command::new("rustc")
         .arg("--edition=2024")
@@ -161,6 +174,7 @@ fn FFI_Hook覆盖六阶段并传播错误() {
     assert_eq!(hits[0].score, 5.0);
     hook.on_post_search(&mut hits, &mut ctx);
     assert_eq!(hits[0].score, 6.0);
+    assert_eq!(hits[0].payload, serde_json::json!({"kept":true}));
 
     let mut failing_query = vec![-1.0];
     hook.on_pre_search(&mut failing_query, &mut config, &mut ctx);
@@ -170,6 +184,82 @@ fn FFI_Hook覆盖六阶段并传播错误() {
             .as_deref()
             .is_some_and(|error| error.contains(&expected_status.to_string()))
     );
+}
+
+#[test]
+fn FFI检索拒绝整批错误且换序后按身份返回正文() {
+    if qemu_aarch64环境不支持运行时宿主动态库夹具() {
+        return;
+    }
+    let library = build_fixture("identity", 2);
+    let root = tempfile::tempdir().unwrap();
+    let mut db =
+        triviumdb::Database::<f32>::open(&root.path().join("ffi.tdb").to_string_lossy(), 2)
+            .unwrap();
+    for id in [42, 43, 44] {
+        db.insert_with_id(id, &[1., 0.], serde_json::json!({"id":id}))
+            .unwrap();
+    }
+    let check = |hits: Vec<SearchHit>, first| {
+        let rows = hits
+            .into_iter()
+            .map(|h| (h.id, h.score, h.payload))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                (first, 1., serde_json::json!({"id":first})),
+                (42, 0.9, serde_json::json!({"id":42}))
+            ]
+        );
+    };
+    db.set_hook(FfiHook::load(library.to_str().unwrap()).unwrap())
+        .unwrap();
+    for invalid in [3., 4.] {
+        let err = db.search(&[invalid, 0.], 2, 0, 0.).unwrap_err();
+        assert_eq!(err.code(), "TDB_HOOK_EXECUTION");
+    }
+    check(db.search(&[2., 0.], 2, 0, 0.).unwrap(), 43);
+    check(db.search(&[5., 0.], 2, 0, 0.).unwrap(), 44);
+
+    let standalone = compile_fixture(
+        "standalone",
+        r#"
+#[repr(C)]
+pub struct Hit { id: u64, score: f32 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trivium_recall(q: *const f32, _:usize, _:usize, out:*mut Hit, count:*mut usize) -> i32 {
+    // SAFETY: 夹具调用固定提供两维查询和至少四个输出槽，指针只在回调内使用。
+    unsafe {
+        *out = Hit {id:42,score:0.9};
+        *out.add(1) = Hit {id:43,score:if *q == 3. { f32::INFINITY } else { 0.5 }};
+        *count = if *q == 4. {5} else {2};
+        if *q == 5. {return 7;}
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trivium_rerank(hits:*mut Hit,n:usize) -> i32 {
+    if n != 2 {return 8;}
+    // SAFETY: 计数已确认，夹具同步访问这两个对齐且可写的槽位。
+    unsafe {
+        std::ptr::swap(hits,hits.add(1));
+        (*hits).score=1.;
+    }
+    0
+}
+"#,
+    );
+    db.set_hook(FfiHook::load(standalone.to_str().unwrap()).unwrap())
+        .unwrap();
+    for invalid in [3., 4., 5.] {
+        assert_eq!(
+            db.search(&[invalid, 0.], 2, 0, 0.).unwrap_err().code(),
+            "TDB_HOOK_EXECUTION"
+        );
+    }
+    check(db.search(&[2., 0.], 2, 0, 0.).unwrap(), 43);
+    db.close().unwrap();
 }
 
 #[test]

@@ -2829,6 +2829,25 @@ async fn 大整数在整节点和单列投影中保留精度和嵌套结构() {
     let get = request(app.clone(), "GET", "/v1/nodes/1", None, &[]).await;
     assert_eq!(get.status(), StatusCode::OK);
     assert_eq!(json(get).await["node"]["payload"], expected);
+    // 同一命中可代表两个组。传输层按组保留行，并将超出安全整数范围的组号编码为字符串。
+    let grouped = request(
+        app.clone(),
+        "POST",
+        "/v1/tql",
+        Some(json!({"query":"CANDIDATES {vector:[1,0],groups:[{group_id:18446744073709551615,ids:[1]},{group_id:0,ids:[1]}]} RETURN *"})),
+        &[],
+    )
+    .await;
+    assert_eq!(grouped.status(), StatusCode::OK);
+    let grouped = json(grouped).await;
+    let rows = grouped["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, group) in rows.iter().zip([json!(0), json!("18446744073709551615")]) {
+        assert_eq!(row.as_object().unwrap().len(), 3);
+        assert_eq!(row["group_id"]["value"], group);
+        assert_eq!(row["node_id"]["value"], 1);
+        assert_eq!(row["score"]["value"], 1.0);
+    }
     let tql = request(
         app,
         "POST",

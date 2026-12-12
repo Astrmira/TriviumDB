@@ -206,11 +206,37 @@ impl NodeRow {
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct NodeSet {
     rows: Vec<NodeRow>,
+    /// RANK 已在归一化输入上按指定绑定建立全序。过滤与逐行投影保留该次序。
+    #[serde(skip)]
+    explicit_order: bool,
 }
 
 impl NodeSet {
+    fn raw(rows: Vec<NodeRow>) -> Self {
+        Self {
+            rows,
+            explicit_order: false,
+        }
+    }
+
+    pub(super) fn mark_ranked(&mut self) {
+        self.explicit_order = true;
+    }
+
+    /// 来源已按自身的稳定键取前 K 行，后续透明投影沿用此顺序。
+    pub(super) fn ranked(rows: Vec<NodeRow>) -> Self {
+        Self {
+            rows,
+            explicit_order: true,
+        }
+    }
+
+    pub(super) fn rows_mut(&mut self) -> &mut [NodeRow] {
+        &mut self.rows
+    }
+
     pub(super) fn from_set_rows(rows: Vec<NodeRow>) -> Self {
-        let mut output = Self { rows };
+        let mut output = Self::raw(rows);
         output.normalize(true);
         output.rows.sort_by_key(|row| row.id);
         output
@@ -224,11 +250,11 @@ impl NodeSet {
         let mut rows = ids.into_iter().map(NodeRow::new).collect::<Vec<_>>();
         rows.sort_unstable_by_key(|row| row.id);
         rows.dedup_by_key(|row| row.id);
-        Self { rows }
+        Self::raw(rows)
     }
 
     pub fn from_rows(rows: Vec<NodeRow>) -> Self {
-        let mut set = Self { rows };
+        let mut set = Self::raw(rows);
         set.normalize(false);
         set
     }
@@ -792,7 +818,9 @@ pub(crate) fn execute_pipeline_with_workspace<T: VectorType>(
         if let Some(control) = &context.query_control {
             control.check().map_err(locate)?;
         }
-        current.normalize(false);
+        if !current.explicit_order {
+            current.normalize(false);
+        }
         let node_set_bytes = current.estimated_bytes();
         context
             .validate_output_size(current.len(), node_set_bytes)
@@ -829,7 +857,7 @@ impl<T: VectorType> PipelineOperator<T> for FullNodeScanSource {
     }
 
     fn apply(&self, _input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
-        scan_nodes(context, None)
+        scan_nodes(context, context.memtable.active_node_ids(), None)
     }
 }
 
@@ -843,12 +871,47 @@ impl<T: VectorType> PipelineOperator<T> for FilteredNodeScanSource {
     }
 
     fn apply(&self, _input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
-        scan_nodes(context, Some(&self.filter))
+        scan_nodes(
+            context,
+            context.memtable.active_node_ids(),
+            Some(&self.filter),
+        )
+    }
+}
+
+/// FIND 与普通查询共享访问路径。先复核候选，再计入管线输出行数。
+pub(super) struct IndexedFindSource {
+    pub plan: super::planner::NodeAccessPlan,
+    pub filter: Filter,
+}
+
+impl<T: VectorType> PipelineOperator<T> for IndexedFindSource {
+    fn workspace_rows(&self, _mt: &MemTable<T>, _input: usize) -> usize {
+        self.plan.candidates.len()
+    }
+
+    fn name(&self) -> &'static str {
+        match self.plan.access_path {
+            super::planner::AccessPath::PropertyIndex { .. } => "property_lookup",
+            _ => self.plan.access_path.name(),
+        }
+    }
+
+    fn apply(&self, _input: NodeSet, context: &mut PipelineContext<'_, T>) -> Result<NodeSet> {
+        let ids = self.plan.candidates.iter().copied();
+        if let (super::planner::AccessPath::PropertyIndex { field }, Filter::Eq(key, value)) =
+            (&self.plan.access_path, &self.filter)
+            && field == key
+        {
+            return Ok(property_rows(scan_nodes(context, ids, None)?, field, value));
+        }
+        scan_nodes(context, ids, Some(&self.filter))
     }
 }
 
 fn scan_nodes<T: VectorType>(
     context: &PipelineContext<'_, T>,
+    ids: impl Iterator<Item = NodeId>,
     filter: Option<&Filter>,
 ) -> Result<NodeSet> {
     let row_bytes = std::mem::size_of::<NodeRow>();
@@ -857,7 +920,7 @@ fn scan_nodes<T: VectorType>(
         .max_nodes
         .min(context.budget.max_node_set_bytes / row_bytes);
     let mut rows = Vec::<NodeRow>::new();
-    for id in context.memtable.active_node_ids() {
+    for id in ids {
         crate::request::check_current()?;
         if let Some(filter) = filter
             && !context.memtable.matches_payload_filter(id, filter)?
@@ -877,7 +940,7 @@ fn scan_nodes<T: VectorType>(
         }
         rows.push(NodeRow::new(id));
     }
-    Ok(NodeSet { rows })
+    Ok(NodeSet::raw(rows))
 }
 
 pub struct NodeIdsSource {
@@ -925,19 +988,19 @@ impl<T: VectorType> PipelineOperator<T> for ExactVectorSearch<T> {
         let _workspace = mt.reserve_instance_workspace(k.saturating_mul(size_of::<Candidate>()))?;
         let mut heap = std::collections::BinaryHeap::with_capacity(k);
         let request = context.graph_request()?;
+        let scorer = crate::index::exact::QueryScorer::new(&self.query);
         for slot in 0..mt.internal_slot_count() {
             request.control().check()?;
             if let Some((id, vector)) = mt.active_vector_at_slot(slot)? {
-                let score = T::similarity(&self.query, vector);
+                let score = scorer.score(vector);
                 if score.is_finite() {
                     insert_candidate(&mut heap, Candidate { id, score }, k);
                 }
             }
         }
         request.control().check()?;
-        Ok(NodeSet {
-            rows: heap
-                .into_sorted_vec()
+        Ok(NodeSet::raw(
+            heap.into_sorted_vec()
                 .into_iter()
                 .map(|Candidate { id, score }| {
                     let mut row = NodeRow::new(id);
@@ -949,7 +1012,7 @@ impl<T: VectorType> PipelineOperator<T> for ExactVectorSearch<T> {
                     row
                 })
                 .collect(),
-        })
+        ))
     }
 }
 
@@ -1252,7 +1315,7 @@ impl<T: VectorType> PipelineOperator<T> for DppDiversify {
                 output.push(row);
             }
         }
-        Ok(NodeSet { rows: output })
+        Ok(NodeSet::raw(output))
     }
 }
 
@@ -1363,12 +1426,13 @@ impl<T: VectorType> PipelineOperator<T> for FistaResidualRecall<T> {
             .collect::<BTreeMap<_, _>>();
         let mut heap = std::collections::BinaryHeap::with_capacity(k);
         let mut vector = Vec::with_capacity(dim);
+        let scorer = crate::index::exact::QueryScorer::new(&residual);
         for slot in 0..context.memtable.internal_slot_count() {
             crate::cognitive::checkpoint(control)?;
             if let Some((id, stored)) = context.memtable.active_vector_at_slot(slot)? {
                 vector.clear();
                 vector.extend(stored.iter().map(|value| value.to_f32()));
-                let score = f32::similarity(&residual, &vector);
+                let score = scorer.score(&vector);
                 insert_candidate(&mut heap, Candidate { id, score }, k);
             }
         }
@@ -1498,7 +1562,7 @@ impl<T: VectorType> PipelineOperator<T> for NmfTopics {
                 kind: ScoreKind::Approximate,
             });
         }
-        Ok(NodeSet { rows })
+        Ok(NodeSet::raw(rows))
     }
 }
 
@@ -1537,19 +1601,26 @@ impl<T: VectorType> PipelineOperator<T> for PropertyLookup {
                 })?
             }
         };
-        let mut output = NodeSet::from_ids(ids);
-        for row in &mut output.rows {
-            row.property_score = Some(ScoreValue {
-                value: 1.0,
-                kind: ScoreKind::Exact,
-            });
-            row.provenance.property_origin = Some(PropertyOrigin {
-                field: self.field.clone(),
-                value: self.value.clone(),
-            });
-        }
-        Ok(output)
+        Ok(property_rows(
+            NodeSet::from_ids(ids),
+            &self.field,
+            &self.value,
+        ))
     }
+}
+
+fn property_rows(mut output: NodeSet, field: &str, value: &serde_json::Value) -> NodeSet {
+    for row in &mut output.rows {
+        row.property_score = Some(ScoreValue {
+            value: 1.0,
+            kind: ScoreKind::Exact,
+        });
+        row.provenance.property_origin = Some(PropertyOrigin {
+            field: field.to_owned(),
+            value: value.clone(),
+        });
+    }
+    output
 }
 
 pub struct ExactRerank<T: VectorType> {
@@ -1588,6 +1659,9 @@ impl<T: VectorType> ExactRerank<T> {
         crate::vector::validate_query_vector(&self.query, context.memtable.dim())?;
         context.charge_vectors(input.len())?;
         let curvature = context.pelorus_curvature;
+        let scorer = curvature
+            .is_none()
+            .then(|| crate::index::exact::QueryScorer::new(&self.query));
         let query_factor = curvature
             .map(|c| crate::index::pelorus::boundary_factor(c, &self.query))
             .transpose()?;
@@ -1606,7 +1680,12 @@ impl<T: VectorType> ExactRerank<T> {
                                 factor,
                                 vector,
                             )?,
-                            _ => f64::from(T::similarity(&self.query, vector)),
+                            _ => f64::from(
+                                scorer
+                                    .as_ref()
+                                    .expect("普通向量使用精确评分器")
+                                    .score(vector),
+                            ),
                         },
                         kind: ScoreKind::Exact,
                     },
@@ -1722,13 +1801,9 @@ impl<T: VectorType> PipelineOperator<T> for PropertyIndexFilter {
             return Ok(input);
         };
         let allowed = ids.into_iter().collect::<BTreeSet<_>>();
-        Ok(NodeSet::from_rows(
-            input
-                .into_rows()
-                .into_iter()
-                .filter(|row| allowed.contains(&row.id))
-                .collect(),
-        ))
+        let mut input = input;
+        input.retain_rows(|row| allowed.contains(&row.id));
+        Ok(input)
     }
 }
 
@@ -1963,9 +2038,7 @@ impl<T: VectorType> PipelineOperator<T> for Expand {
             expanded_rows.push(row);
         }
         if !self.include_input {
-            return Ok(NodeSet {
-                rows: expanded_rows,
-            });
+            return Ok(NodeSet::raw(expanded_rows));
         }
         Ok(NodeSet::from_rows(
             input.rows.into_iter().chain(expanded_rows).collect(),
@@ -2581,12 +2654,12 @@ impl<T: VectorType> PipelineOperator<T> for PageRankOperator {
                 row.graph_metrics.insert(GraphMetric::PageRank, score);
             }
         }
-        Ok(NodeSet {
-            rows: output_ids
+        Ok(NodeSet::raw(
+            output_ids
                 .into_iter()
                 .filter_map(|id| rows.remove(&id))
                 .collect(),
-        })
+        ))
     }
 }
 
@@ -2644,7 +2717,7 @@ impl<T: VectorType> PipelineOperator<T> for DegreeCentralityOperator {
             query_pool(context.memtable.resource_runtime(), degree_threads)?
                 .install(|| scores.par_iter().filter_map(build_row).collect())
         };
-        Ok(NodeSet { rows })
+        Ok(NodeSet::raw(rows))
     }
 }
 
@@ -2703,7 +2776,7 @@ impl<T: VectorType> PipelineOperator<T> for BetweennessOperator {
                 row
             })
             .collect();
-        Ok(NodeSet { rows })
+        Ok(NodeSet::raw(rows))
     }
 }
 
@@ -2758,7 +2831,7 @@ impl<T: VectorType> PipelineOperator<T> for WccOperator {
                 row
             })
             .collect();
-        Ok(NodeSet { rows })
+        Ok(NodeSet::raw(rows))
     }
 }
 
@@ -2853,7 +2926,7 @@ impl LeidenOperator {
                 Some(row)
             })
             .collect();
-        Ok(NodeSet { rows })
+        Ok(NodeSet::raw(rows))
     }
 }
 
@@ -2907,7 +2980,7 @@ impl<T: VectorType> PipelineOperator<T> for LabelPropagationOperator {
                 Some(row)
             })
             .collect();
-        Ok(NodeSet { rows })
+        Ok(NodeSet::raw(rows))
     }
 }
 

@@ -705,6 +705,210 @@ fn 显式排名使用指定绑定及本阶段的向量和行数() {
     }
 }
 
+fn projected_pairs(db: &Database<f32>, query: &str) -> Vec<(i64, i64)> {
+    use triviumdb::query::tql_executor::TqlValue;
+    db.tql(query)
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let (TqlValue::Int(s), TqlValue::Int(t)) = (&row["s"], &row["t"]) else {
+                panic!("应返回两个节点 ID：{query}，{row:?}");
+            };
+            (*s, *t)
+        })
+        .collect()
+}
+
+#[test]
+fn 旧绑定的排名顺序持续到分页() {
+    use triviumdb::query::tql_executor::TqlValue;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = binding_graph(&dir);
+    db.link(1, 4, "dest", 1.).unwrap();
+    db.link(2, 3, "dest", 1.).unwrap();
+    // 起点 1 与目标向量同向，起点 2 次之。目标节点的 ID 顺序相反。
+    let q = "FIND {tag:'yes'} WITH _ AS a EXPAND a [:dest*1..1] AS b RANK a BY VECTOR [1,1] TOP 2 RETURN a.id AS s,b.id AS t,similarity(a) AS score";
+    for (offset, (s, t, score)) in [(1, 4, 1.), (2, 3, 3. / 10f64.sqrt())]
+        .into_iter()
+        .enumerate()
+    {
+        let rows = db.tql(&format!("{q} LIMIT 1 OFFSET {offset}")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0]["s"],TqlValue::Int(id) if id == s));
+        assert!(matches!(rows[0]["t"],TqlValue::Int(id) if id == t));
+        assert!(matches!(rows[0]["score"],TqlValue::Float(actual) if (actual-score).abs()<1e-6));
+    }
+    assert_eq!(
+        projected_pairs(&db, &format!("{q} ORDER BY score ASC")),
+        [(2, 3), (1, 4)]
+    );
+    let filtered = q.replace("RETURN", "WITH a,b WHERE b.id > 0 RETURN");
+    assert_eq!(projected_pairs(&db, &filtered), [(1, 4), (2, 3)]);
+    // 对目标排名后只投影起点，保留目标 3、4 的分数顺序。中间过滤会阻止融合。
+    for filter in ["", "WHERE b.id > 0"] {
+        let q = format!(
+            "FIND {{tag:'yes'}} WITH _ AS a EXPAND a [:dest*1..1] AS b {filter} RANK b BY VECTOR [3,1] TOP 2 WITH a RETURN a.id AS s,a.x AS t"
+        );
+        assert_eq!(projected_pairs(&db, &q), [(2, 2), (1, 1)], "{q}");
+    }
+}
+
+#[test]
+fn 匿名过滤的目标不受后续节点输入影响() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = binding_graph(&dir);
+    for stage in [
+        "",
+        "RANK b BY VECTOR [1,0] TOP 2",
+        "WITH a,b RANK b BY VECTOR [1,0] TOP 2",
+    ] {
+        for predicate in ["{x:1}", "a MATCHES {x:1}"] {
+            let q = format!(
+                "MATCH (a)-[]->(b) WITH a,b WHERE {predicate} {stage} RETURN a.id AS s,b.id AS t ORDER BY s,t"
+            );
+            assert_eq!(projected_pairs(&db, &q), [(1, 2), (1, 3)], "{q}");
+        }
+    }
+}
+
+#[test]
+fn 扩展分数按绑定跨阶段和重命名传递() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        Database::<f32>::open(dir.path().join("expanded.tdb").to_str().unwrap(), 2).unwrap();
+    for (id, vector) in [(1, [1., 0.]), (2, [0., 1.]), (3, [3., 4.]), (4, [-1., 0.])] {
+        db.insert_with_id(id, &vector, json!({})).unwrap();
+    }
+    for (s, t) in [(1, 2), (1, 3), (2, 4), (3, 4)] {
+        db.link(s, t, "r", 1.).unwrap();
+    }
+    let start = "SEARCH VECTOR [1,0] TOP 1 AS a WITH a EXPAND a [:r*1..1] AS b";
+    for projection in ["b AS mid", "b AS mid,similarity(b) AS before"] {
+        let q = format!("{start} WITH a,{projection} EXPAND mid [:r*1..1] AS c WITH a,mid,c");
+        assert_eq!(
+            projected_pairs(
+                &db,
+                &format!("{q} WHERE similarity(mid)>0.3 RETURN mid.id AS s,c.id AS t")
+            ),
+            [(3, 4)]
+        );
+        assert_eq!(
+            projected_pairs(
+                &db,
+                &format!("{q} RETURN mid.id AS s,c.id AS t ORDER BY similarity(mid) DESC")
+            ),
+            [(3, 4), (2, 4)]
+        );
+    }
+    // 只读取起点分数不应触发对邻居的排序。
+    assert_eq!(
+        projected_pairs(
+            &db,
+            &format!("{start} RETURN a.id AS s,b.id AS t,similarity(a) AS score LIMIT 1")
+        ),
+        [(1, 2)]
+    );
+}
+
+#[test]
+fn 管线入口按解释的索引读取候选并复核剩余条件() {
+    let (path, mut db) = build("pipeline_access");
+    let check = |db: &Database<f32>, indexed: bool| {
+        for (filter, kind, lookups) in [
+            ("{rare:'rare_199'}", "property_index", 0),
+            ("{rare:{$contains:'rare_199'}}", "ngram_property_index", 1),
+            (
+                "{sequence:{$gte:198},side:'target'}",
+                "ordered_property_index",
+                2,
+            ),
+            ("{side:{$in:['target']}}", "bitmap_property_index", 1),
+            (
+                "{group:'group_9',sequence:{$gte:195}}",
+                "composite_property_index",
+                1,
+            ),
+        ] {
+            let q = format!("FIND {filter} WITH _ AS a RETURN a.sequence AS s,a.id AS t");
+            assert_eq!(projected_pairs(db, &q), [(199, 200)], "{q}");
+            let explain = plan(db, &format!("EXPLAIN ANALYZE {q}"));
+            assert_eq!(
+                plan(db, &format!("EXPLAIN {q}"))["access_path"],
+                explain["access_path"]
+            );
+            let actual = &explain["pipeline_stage_actuals"][0];
+            assert_eq!(
+                explain["access_path"]["kind"],
+                if indexed { kind } else { "full_node_scan" },
+                "{q}"
+            );
+            assert_eq!(
+                actual["payload_lookups"],
+                if indexed { lookups } else { 200 },
+                "{q}"
+            );
+            assert_eq!(actual["actual_rows"], 1);
+        }
+    };
+    check(&db, false);
+    db.create_index("rare").unwrap();
+    db.create_ngram_index("rare").unwrap();
+    db.create_ordered_index("sequence").unwrap();
+    db.create_bitmap_index("side").unwrap();
+    db.create_composite_index(&["group".into(), "sequence".into()])
+        .unwrap();
+    check(&db, true);
+    db.close().unwrap();
+    let mut reopened = Database::<f32>::open(&path, DIM).unwrap();
+    check(&reopened, true);
+    reopened.close().unwrap();
+    cleanup(&path);
+}
+
+#[test]
+fn 索引候选分配前受查询预算限制且失败后可重试() {
+    use triviumdb::TriviumError;
+    use triviumdb::query::{
+        tql_executor::{TqlLimits, TqlValue, execute_tql_values_with_limits},
+        tql_parser::parse_tql,
+    };
+    let mut mt = MemTable::<f32>::new(1);
+    // 每条谓词命中全部 1024 个实体。单独保存这些 ID 就需要 8192 字节。
+    for id in 1..=1024 {
+        mt.insert_with_id(id, &[1.], json!({"k":"ok","x":id,"b":"ok"}))
+            .unwrap();
+    }
+    mt.register_property_index("k");
+    mt.register_ordered_property_index("x");
+    mt.register_bitmap_property_index("b");
+    for filter in ["{k:'ok'}", "{x:{$gte:1}}", "{b:{$in:['ok']}}"] {
+        let q = format!("FIND {filter} WITH _ AS a RETURN a.id AS i LIMIT 1");
+        for prefix in ["", "EXPLAIN ", "EXPLAIN ANALYZE "] {
+            let query = parse_tql(&format!("{prefix}{q}")).unwrap();
+            let limits = TqlLimits {
+                memory_limit: 4096,
+                ..Default::default()
+            };
+            let err = execute_tql_values_with_limits(&query, &mt, limits).unwrap_err();
+            assert!(
+                matches!(
+                    err.underlying(),
+                    TriviumError::ResourceBudgetExceeded {
+                        resource: "query_memory_bytes",
+                        limit: 4096,
+                        ..
+                    }
+                ),
+                "{prefix}{q}，{err:?}"
+            );
+        }
+        let rows = execute_tql_values_with_limits(&parse_tql(&q).unwrap(), &mt, Default::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0]["i"], TqlValue::Int(1)));
+    }
+}
+
 #[test]
 fn 匿名文档过滤与显式空绑定一致() {
     let dir = tempfile::tempdir().unwrap();

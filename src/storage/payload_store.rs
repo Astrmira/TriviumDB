@@ -635,10 +635,21 @@ pub(crate) fn decode_envelope<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     envelope_depth: usize,
 ) -> serde_json::Result<T> {
+    decode_checked_envelope(bytes, envelope_depth, |_, _, _| Ok(()))
+}
+
+/// 在同一次深度扫描中检查原始键和值，避免反序列化提前丢失字面量信息。
+/// 回调接收当前深度、分隔符及其前面的标量。JSON 语法仍由 serde_json 校验。
+pub(crate) fn decode_checked_envelope<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    envelope_depth: usize,
+    mut check: impl FnMut(usize, u8, &[u8]) -> serde_json::Result<()>,
+) -> serde_json::Result<T> {
     let mut depth = 0usize;
     let mut quoted = false;
     let mut escaped = false;
-    for &byte in bytes {
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
         if quoted {
             if escaped {
                 escaped = false;
@@ -651,6 +662,7 @@ pub(crate) fn decode_envelope<T: serde::de::DeserializeOwned>(
             match byte {
                 b'"' => quoted = true,
                 b'{' | b'[' => {
+                    start = index + 1;
                     depth += 1;
                     if depth > MAX_JSON_DEPTH + envelope_depth {
                         return Err(serde::de::Error::custom(
@@ -658,7 +670,13 @@ pub(crate) fn decode_envelope<T: serde::de::DeserializeOwned>(
                         ));
                     }
                 }
-                b'}' | b']' => depth = depth.saturating_sub(1),
+                b':' | b',' | b'}' | b']' => {
+                    check(depth, byte, bytes[start..index].trim_ascii())?;
+                    start = index + 1;
+                    if matches!(byte, b'}' | b']') {
+                        depth = depth.saturating_sub(1);
+                    }
+                }
                 _ => {}
             }
         }

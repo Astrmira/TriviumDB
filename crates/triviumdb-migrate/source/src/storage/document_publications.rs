@@ -201,7 +201,9 @@ impl PublicationStore {
         if let Some(upload) = self.uploads.get(id).cloned() {
             self.uploads.remove_mut(id);
             self.bytes = self.bytes.saturating_sub(upload.bytes);
-            self.pending = self.pending.saturating_sub(usize::from(!upload.published));
+            self.pending = self
+                .pending
+                .saturating_sub(usize::from(upload.root.is_some()));
             if let Some(ids) = self.by_document.get_mut(&upload.header.document_id) {
                 ids.remove_mut(&upload.header.upload_id);
                 if ids.is_empty() {
@@ -318,11 +320,10 @@ impl PublicationStore {
                 if self.uploads.contains_key(&header.upload_id) {
                     return Err(conflict("upload_id"));
                 }
-                crate::document::budget(
-                    "document_pending_uploads",
-                    self.pending.saturating_add(1),
-                    MAX_PENDING,
-                )?;
+                // 已发布归档在检查点中省略候选根表示，后续 Publish 只恢复可见性。
+                // 仅持有候选根的上传占用待发布额度，避免归档顺序影响重开。
+                let pending = self.pending.saturating_add(usize::from(root.is_some()));
+                crate::document::budget("document_pending_uploads", pending, MAX_PENDING)?;
                 crate::document::budget(
                     "document_archives",
                     self.uploads.size().saturating_add(1),
@@ -332,7 +333,7 @@ impl PublicationStore {
                     .saturating_mul(4)
                     .saturating_add(4096);
                 let bytes = metadata_bytes.saturating_add(root.as_ref().map_or(0, String::len));
-                self.pending += 1;
+                self.pending = pending;
                 let mut ids = self
                     .by_document
                     .get(&header.document_id)
@@ -453,9 +454,8 @@ impl PublicationStore {
                 );
                 let freed = upload.root.as_ref().map_or(0, |raw| raw.len())
                     + upload.nodes.values().map(|raw| raw.len()).sum::<usize>();
-                upload.root = None;
                 upload.nodes.clear();
-                if !upload.published {
+                if upload.root.take().is_some() {
                     self.pending = self.pending.saturating_sub(1);
                 }
                 upload.published = true;
@@ -467,12 +467,18 @@ impl PublicationStore {
         Ok(())
     }
     pub fn finish_restore(&self) -> Result<()> {
+        let mut pending = 0;
         for upload in self.uploads.values() {
-            if !upload.published
-                && (upload.root.is_none() || upload.nodes.len() != upload.chunks.len())
-            {
+            if upload.published {
+                continue;
+            }
+            if upload.root.is_none() || upload.nodes.len() != upload.chunks.len() {
                 return Err(corrupt("候选表示缺失 (Missing staged representations)"));
             }
+            pending += 1;
+        }
+        if pending != self.pending || pending > MAX_PENDING {
+            return Err(corrupt("待发布候选数量无效 (Invalid pending upload count)"));
         }
         Ok(())
     }

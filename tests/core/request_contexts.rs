@@ -20,6 +20,8 @@ fn 精确扫描与图计算在内部检查点取消后归还资源并可重开()
         for operation in [
             "exact",
             "graph_first",
+            "candidates",
+            "grouped_candidates",
             "leiden",
             "pagerank",
             "label_propagation",
@@ -54,15 +56,33 @@ fn 精确扫描与图计算在内部检查点取消后归还资源并可重开()
             }
             let context = RequestContext::new("algorithm", QueryControl::default(), false).unwrap();
             let running_context = context.clone();
-            let hook = pause_at(if matches!(operation, "exact" | "graph_first") {
-                ConcurrencyPoint::ExactScanStep
-            } else {
-                ConcurrencyPoint::GraphAlgorithmIteration
-            });
+            let hook = pause_at(
+                if matches!(
+                    operation,
+                    "exact" | "graph_first" | "candidates" | "grouped_candidates"
+                ) {
+                    ConcurrencyPoint::ExactScanStep
+                } else {
+                    ConcurrencyPoint::GraphAlgorithmIteration
+                },
+            );
             let worker = std::thread::spawn(move || {
                 let _strategy = force_query_strategy(strategy);
                 let result = running_context.run(|| match operation {
                     "exact" => database.search_exact(&[1., 0.], 2).map(|_| ()),
+                    "candidates" => database
+                        .search_candidates(&[1., 0.], &[2, 3], &Default::default())
+                        .map(|_| ()),
+                    "grouped_candidates" => database
+                        .search_grouped_candidates(
+                            &[1., 0.],
+                            &[triviumdb::CandidateGroup {
+                                group_id: 0,
+                                ids: vec![2, 3],
+                            }],
+                            &Default::default(),
+                        )
+                        .map(|_| ()),
                     "graph_first" => database
                         .search_graph_first(&[1., 0.], &[2, 3], 2, 2)
                         .map(|_| ()),

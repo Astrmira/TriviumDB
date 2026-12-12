@@ -423,6 +423,34 @@ fn 位图组合的峰值按唯一候选而非重复倒排项增长() {
 }
 
 #[test]
+fn 有序范围解释与执行共享候选页预算() {
+    use triviumdb::query::tql_executor::TqlValue;
+    let dir = support::TestDir::new("ordered_page");
+    let mut db = Database::<f32>::open(&dir.file("data.tdb"), 1).unwrap();
+    let mut tx = triviumdb::database::TxBuilder::new();
+    for id in 1..=2048 {
+        tx.insert_with_id(id, &[1.], serde_json::json!({"x":2048-id}));
+    }
+    db.commit_tx(tx).unwrap();
+    db.create_ordered_index("x").unwrap();
+    db.set_memory_limit(db.estimated_memory() + 6000).unwrap();
+    // 只解释访问计划，排除投影结果本身的内存开销。1024 个 ID 至少需要 8192 字节。
+    let range = "FIND {x:{$gte:0}} RETURN _.id AS id LIMIT";
+    assert_eq!(
+        db.tql_values(&format!("EXPLAIN {range} 1024"))
+            .unwrap_err()
+            .code(),
+        "TDB_CAPACITY_RESERVATION_REJECTED"
+    );
+    // 最小 ID 位于索引末尾。拒绝大页后仍可读取完整的小页。
+    let small = db.tql_values(&format!("{range} 1")).unwrap();
+    assert_eq!(small.len(), 1);
+    assert!(matches!(small[0]["id"], TqlValue::Int(1)));
+    db.set_memory_limit(0).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
 fn 位图交集小分页和子串全集分别按实际结果准入() {
     use triviumdb::query::tql_executor::TqlValue;
     let dir = support::TestDir::new("bitmap_and_substring");

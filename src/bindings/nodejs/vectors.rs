@@ -1,6 +1,8 @@
 //! 批量向量输入在 JS 线程完成快照；后台任务只持有 Rust 数据。
 
-use super::arguments::{read_array, validate_u64_component, vector_numbers_admitted, write_array};
+use super::arguments::{
+    read_array, read_vector, validate_u64_component, vector_numbers_admitted, write_array,
+};
 use super::errors::argument_input_error;
 use crate::VectorType;
 use napi::{Env, JsTypedArray, JsTypedArrayValue, JsUnknown, NapiRaw, TypedArrayType};
@@ -58,8 +60,53 @@ impl Batch {
             })
             .map(Self::Numbers);
         }
+        Self::read_typed(
+            env,
+            value,
+            dim,
+            dtype,
+            false,
+            |reason| argument_input_error(env, field, reason, write),
+            admit,
+        )
+    }
+
+    /// 单向量和批次共用缓冲校验，保留 BigUint64Array 的全部位。
+    pub(super) fn read_query(
+        env: Env,
+        value: JsUnknown,
+        dim: usize,
+        dtype: &str,
+    ) -> napi::Result<Self> {
+        if !value.is_typedarray()? {
+            return Ok(Self::Numbers(vec![read_vector(
+                env,
+                value,
+                "queryVector",
+                dtype,
+            )?]));
+        }
+        Self::read_typed(
+            env,
+            value,
+            dim,
+            dtype,
+            true,
+            |reason| argument_input_error(env, "queryVector", reason, None),
+            |_| Ok(()),
+        )
+    }
+
+    fn read_typed(
+        env: Env,
+        value: JsUnknown,
+        dim: usize,
+        dtype: &str,
+        single: bool,
+        reject: impl Fn(&'static str) -> napi::Error,
+        admit: impl FnOnce(usize) -> napi::Result<()>,
+    ) -> napi::Result<Self> {
         let array = JsTypedArray::try_from(value)?.into_value()?;
-        let reject = |reason| argument_input_error(env, field, reason, write);
         let mut ordinary = false;
         // SAFETY: env 与缓冲区句柄均属于当前 JS 调用，仅询问 VM 是否为普通 ArrayBuffer。
         napi::check_status!(unsafe {
@@ -68,6 +115,11 @@ impl Batch {
         if !ordinary || array.arraybuffer.is_detached()? {
             return Err(reject(
                 "向量需要普通且已连接的 ArrayBuffer (Expected a non-shared, attached ArrayBuffer)",
+            ));
+        }
+        if single && array.length != dim {
+            return Err(reject(
+                "查询向量长度必须等于数据库维度 (Query vector length must match the database dimension)",
             ));
         }
         if dim == 0 || !array.length.is_multiple_of(dim) {

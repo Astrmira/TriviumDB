@@ -757,6 +757,57 @@ SDK 在重入或借用争用时拒绝直接 CRUD 请求，错误提供 `write.ph
 
 ## 搜索与召回
 
+### 指定候选精确检索
+
+应用已经筛出有效版本的节点时，调用 `search_candidates` 直接比较这些 ID 对应的向量。若一条记忆包含多个片段，调用 `search_grouped_candidates`，传入每条记忆及其有效片段 ID。内核先选出每组的最佳片段，再取前 K 组。这样，得分最高的几个片段即使都属于同一条记忆，也只占一个名额。
+
+```python
+query = [1.0, 0.0]
+hits = db.search_candidates(query, [12, 18, 25], top_k=2)
+groups = [
+    {"group_id": 101, "ids": [12, 18]},
+    {"group_id": 102, "ids": [25]},
+]
+memories = db.search_grouped_candidates(query, groups, top_k=2, min_score=0.3)
+```
+
+```rust
+use triviumdb::{CandidateGroup, CandidateSearchConfig};
+
+let query = [1.0_f32, 0.0];
+let config = CandidateSearchConfig { top_k: 2, ..Default::default() };
+let hits = db.search_candidates(&query, &[12, 18, 25], &config)?;
+let groups = [
+    CandidateGroup { group_id: 101, ids: vec![12, 18] },
+    CandidateGroup { group_id: 102, ids: vec![25] },
+];
+let threshold = CandidateSearchConfig { min_score: Some(0.3), ..config };
+let memories = db.search_grouped_candidates(&query, &groups, &threshold)?;
+```
+
+```ts
+const query = [1, 0];
+const hits = db.searchCandidates(query, [12, 18, 25], { topK: 2 });
+const memories = db.searchGroupedCandidates(query, [
+  { groupId: 101, ids: [12, 18] },
+  { groupId: 102, ids: [25] }
+], { topK: 2, minScore: 0.3 });
+```
+
+| 参数 | 默认值 | 约束 |
+| --- | --- | --- |
+| `top_k` / `topK` | 5 | 正整数，按节点数或分组数截断 |
+| `min_score` / `minScore` | 无下限 | 可选有限数值，保留等于阈值的命中，省略时保留负分 |
+| `max_candidates` / `maxCandidates` | 100,000 | 正整数，原始 ID 引用总数和原始组记录数分别受限。重复引用与空组在合并前计入 |
+
+Rust 返回 `Vec<CandidateHit>` 或 `Vec<GroupedCandidateHit>`，Python 返回字典列表。普通结果含 `node_id` 和 `score`，分组结果另含 `group_id`。Node.js 返回对象数组，对应字段为 `nodeId`、`score`、`groupId`。
+
+- 节点 ID 必须为正整数，组 ID 可为 0。Rust 和 Python 支持完整的 `u64` 范围，Node.js 的 ID 使用安全整数。缺失、已删除或无向量的节点跳过，空候选集返回空列表。
+- 普通候选按节点 ID 去重，分数降序，同分取较小的节点 ID。重复组 ID 合并，组内同分取较小的节点 ID。各组按分数降序、组 ID 升序排列，无合格片段的组省略。共享片段可以同时代表多个组。
+- 同一请求在一个读视图中评分，每个候选节点至多评分一次。`f32` 与 `f16` 使用余弦相似度，`u64` 使用汉明匹配位数。此入口只读取指定节点的向量，跳过 ANN、搜索 Hook 和 Payload 解码。需要正文时可按命中的节点 ID 单独读取。
+
+> **版本与访问范围**　候选集合由调用方提供。请先筛选可访问的当前版本，并确保片段 ID 在筛选和评分之间仍指向该版本。组 ID 仅在本次请求内使用。需要按命名图限定成员时，使用 [TQL 的 CANDIDATES 来源](tql-reference.md#candidates--指定候选精确检索)。
+
 ### search_graph_first — 图候选集内精确向量排名
 
 GraphFirst 先由业务图查询产生 anchor ID 集合，再只在该集合内进行精确向量评分。输入 anchor 会按 NodeId 去重；超过 `max_anchor_nodes` 时直接返回预算错误。

@@ -205,7 +205,10 @@ pub struct WithStage {
 
 /// 规划和执行共用的节点身份作用域。只有直接投影节点的别名可以用行 ID 访问属性索引。
 pub(crate) struct PipelineNodeScope<'a> {
+    /// 行 ID 对应的物理节点，可为后续图算子预先选定。
     pub current: Option<&'a str>,
+    /// 匿名文档条件沿用当前作用域内的逻辑节点，不受后续算子影响。
+    pub default_node: Option<&'a str>,
     nodes: std::collections::BTreeSet<&'a str>,
 }
 
@@ -231,7 +234,11 @@ impl<'a> PipelineNodeScope<'a> {
                 .and_then(|node| node.var.as_deref())
                 .or(current);
         }
-        Self { current, nodes }
+        Self {
+            current,
+            default_node: current,
+            nodes,
+        }
     }
 
     pub fn advance(&mut self, stage: &'a PipelineStage, rest: &'a [PipelineStage]) {
@@ -253,20 +260,19 @@ impl<'a> PipelineNodeScope<'a> {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            self.current = projected
+            self.default_node = projected
                 .iter()
-                .find(|(alias, _)| Some(*alias) == preferred)
-                .or_else(|| {
-                    projected
-                        .iter()
-                        .find(|(_, var)| var.is_some() && *var == self.current)
-                })
+                .find(|(_, var)| var.is_some() && *var == self.default_node)
                 .or_else(|| projected.first())
                 .map(|(alias, _)| *alias);
+            self.current = preferred
+                .filter(|name| projected.iter().any(|(alias, _)| alias == name))
+                .or(self.default_node);
             self.nodes = projected.into_iter().map(|(alias, _)| alias).collect();
         } else if let Some(name) = stage.node_output() {
             self.nodes.insert(name);
             self.current = Some(name);
+            self.default_node = Some(name);
         }
     }
 }
@@ -364,6 +370,8 @@ pub struct IterateStage {
 /// 查询入口类型
 #[derive(Debug, Clone)]
 pub enum QueryEntry {
+    /// 仅对调用方指定的节点或分组内节点执行精确评分。
+    Candidates { request: TqlJson },
     /// 显式选择双曲度量和 Pelorus 来源。
     Pelorus { request: TqlJson },
     /// 文档读取协议作为可组合来源，包含文本、向量和混合召回。

@@ -1,8 +1,7 @@
 //! 受候选集合约束的精确向量 Top-K 执行器。
 //!
-//! 与全库 BruteForce 不同，本模块只对 Planner/GraphFirst 产生的合法 NodeId 集合打分。
-//! 使用有界最小堆控制内存，并以 score 降序、NodeId 升序作为最终稳定顺序；非有限
-//! 分数、墓碑和不存在节点不会进入结果，预算在并行分片前完成检查。
+//! 全库、GraphFirst 和显式候选共享精确评分。显式候选只访问请求中的节点，
+//! 先决定每组胜者再全局排序，普通候选按分数降序、节点 ID 升序排列。
 
 use crate::VectorType;
 use crate::error::{Result, TriviumError};
@@ -11,6 +10,13 @@ use crate::storage::memtable::MemTable;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+
+mod candidates;
+pub use candidates::{CandidateGroup, CandidateHit, CandidateSearchConfig, GroupedCandidateHit};
+pub(crate) use candidates::{
+    search_candidates_metered, search_grouped_candidates_metered, validate_candidates,
+    validate_grouped_candidates,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Candidate {
@@ -57,10 +63,11 @@ pub(crate) fn insert_candidate(
     }
 }
 
-// 精确扫描只扩宽一次半精度查询，所有分片借用同一份已经准入的只读数据。
-struct QueryScorer<'a, T> {
+/// 精确扫描按请求计算一次查询范数，所有分片共享。二进制指纹和自定义类型沿用原生评分。
+pub(crate) struct QueryScorer<'a, T> {
     query: &'a [T],
-    half: Option<(Vec<f32>, f64)>,
+    query_norm: Option<f64>,
+    half: Option<Vec<f32>>,
 }
 
 impl<'a, T: VectorType> QueryScorer<'a, T> {
@@ -76,30 +83,74 @@ impl<'a, T: VectorType> QueryScorer<'a, T> {
         }
     }
 
-    fn new(query: &'a [T]) -> Self {
-        let half = Self::uses_half().then(|| {
-            let components: Vec<_> = query.iter().map(|v| v.to_f32()).collect();
-            let norm = components
-                .iter()
-                .map(|&v| f64::from(v) * f64::from(v))
-                .sum();
-            (components, norm)
-        });
-        Self { query, half }
+    pub(crate) fn new(query: &'a [T]) -> Self {
+        Self::prepare(query, None)
     }
 
-    fn score(&self, vector: &[T]) -> f32 {
-        let Some((query, query_norm)) = &self.half else {
+    // 只在计入 workspace_bytes 的扫描路径保留扩宽后的半精度查询副本。
+    fn with_workspace(query: &'a [T]) -> Self {
+        Self::prepare(
+            query,
+            Self::uses_half().then(|| query.iter().map(|v| v.to_f32()).collect()),
+        )
+    }
+
+    fn prepare(query: &'a [T], half: Option<Vec<f32>>) -> Self {
+        let norm = |v: f32| f64::from(v) * f64::from(v);
+        let query_norm = if let Some(v) = &half {
+            Some(v.iter().copied().map(norm).sum::<f64>().sqrt())
+        } else if Self::uses_half() || std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>()
+        {
+            Some(query.iter().map(|v| norm(v.to_f32())).sum::<f64>().sqrt())
+        } else {
+            None
+        };
+        Self {
+            query,
+            query_norm,
+            half,
+        }
+    }
+
+    pub(crate) fn score(&self, vector: &[T]) -> f32 {
+        let Some(query_norm) = self.query_norm else {
             return T::similarity(self.query, vector);
         };
-        let mut dot = crate::vector::CompensatedDot::default();
-        let mut norm = 0.;
-        for (&a, &b) in query.iter().zip(vector) {
-            let b = f64::from(b.to_f32());
-            dot.add(f64::from(a) * b);
-            norm += b * b;
+        if let Some(query) = &self.half {
+            return Self::cosine(query.iter().copied(), query_norm, vector);
         }
-        crate::vector::normalized_cosine(dot.value(), *query_norm, norm)
+        Self::cosine(self.query.iter().map(|v| v.to_f32()), query_norm, vector)
+    }
+
+    #[inline]
+    fn cosine(query: impl Iterator<Item = f32>, query_norm: f64, vector: &[T]) -> f32 {
+        crate::vector::cosine_components(
+            query.zip(vector.iter().map(|v| v.to_f32())),
+            Some(query_norm),
+        )
+    }
+
+    fn score_id(
+        &self,
+        db: &MemTable<T>,
+        id: NodeId,
+        control: &crate::query::tql_executor::QueryControl,
+        charge: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<Candidate>> {
+        #[cfg(feature = "test-hooks")]
+        crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::ExactScanStep);
+        control.check()?;
+        if let Some(slot) = db.internal_slot_of(id) {
+            charge()?;
+            let Some((_, vector)) = db.active_vector_at_slot(slot)? else {
+                return Ok(None);
+            };
+            let score = self.score(vector);
+            if score.is_finite() {
+                return Ok(Some(Candidate { id, score }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -146,7 +197,7 @@ fn search_inner<T: VectorType>(
     control: &crate::query::tql_executor::QueryControl,
 ) -> Result<Vec<SearchHit>> {
     control.check()?;
-    let scorer = QueryScorer::new(query);
+    let scorer = QueryScorer::with_workspace(query);
     let candidates = (0..db.internal_slot_count())
         .into_par_iter()
         .try_fold(
@@ -197,20 +248,12 @@ pub(crate) fn rank_unique_ids<T: VectorType>(
             reason: "候选堆工作区溢出 (Candidate heap workspace overflowed)".into(),
         })?;
     let _workspace = db.reserve_instance_workspace(bytes)?;
-    let scorer = QueryScorer::new(query);
+    let scorer = QueryScorer::with_workspace(query);
     let mut heap = BinaryHeap::with_capacity(k);
     let control = crate::request::control().unwrap_or_default();
     for id in ids {
-        #[cfg(feature = "test-hooks")]
-        crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::ExactScanStep);
-        control.check()?;
-        if let Some(slot) = db.internal_slot_of(id)
-            && let Some((_, vector)) = db.active_vector_at_slot(slot)?
-        {
-            let score = scorer.score(vector);
-            if score.is_finite() {
-                insert_candidate(&mut heap, Candidate { id, score }, k);
-            }
+        if let Some(candidate) = scorer.score_id(db, id, &control, || Ok(()))? {
+            insert_candidate(&mut heap, candidate, k);
         }
     }
     hydrate_candidates(db, heap, &control)

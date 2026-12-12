@@ -14,6 +14,8 @@
 export type Vector = number[];
 /** 连续缓冲按数据库维度分行。浮点库使用 Float32Array，u64 库使用 BigUint64Array。 */
 export type VectorBatch = Vector[] | Float32Array | BigUint64Array;
+/** 恰好一条查询向量。f32 和 f16 库支持 Float32Array，u64 库支持 BigUint64Array。 */
+export type CandidateVector = Vector | Float32Array | BigUint64Array;
 
 export type SyncMode = 'full' | 'normal' | 'off';
 
@@ -51,6 +53,31 @@ export interface JsSearchHit<T = any> {
 export interface JsGroupedSearchResult<T = any> {
   semanticHits: JsSearchHit<T>[];
   graphHits: JsSearchHit<T>[];
+}
+
+export interface JsCandidateSearchConfig {
+  /** 返回数量上限，正安全整数，默认 5。 */
+  topK?: number;
+  /** 保留分数大于或等于阈值的命中。省略或传 null 表示不设阈值。 */
+  minScore?: number | null;
+  /** 分别限制去重前的组数和节点 ID 引用总数，正安全整数，默认 100000。 */
+  maxCandidates?: number;
+}
+
+export interface JsCandidateGroup {
+  /** 非负安全整数，相同组的候选会合并。 */
+  groupId: number;
+  /** 非零安全整数节点 ID。 */
+  ids: number[];
+}
+
+export interface JsCandidateHit {
+  nodeId: number;
+  score: number;
+}
+
+export interface JsGroupedCandidateHit extends JsCandidateHit {
+  groupId: number;
 }
 
 export interface JsEdge {
@@ -853,6 +880,12 @@ export class TriviumDB {
 
   /** 只在给定 anchor 集合内执行精确向量 Top-K */
   searchGraphFirst(queryVector: Vector, anchorIds: number[], topK: number, maxAnchorNodes?: number | null): JsSearchHit[];
+
+  /** 在给定节点 ID 内精确评分并去重，按分数降序、节点 ID 升序返回。 */
+  searchCandidates(queryVector: CandidateVector, ids: number[], config?: JsCandidateSearchConfig): JsCandidateHit[];
+
+  /** 每组取最佳节点，按分数降序、组 ID 和节点 ID 升序返回。 */
+  searchGroupedCandidates(queryVector: CandidateVector, groups: JsCandidateGroup[], config?: JsCandidateSearchConfig): JsGroupedCandidateHit[];
 
   /** 全库精确向量 Top-K，用于 ANN 质量基准和小规模精确检索 */
   searchExact(queryVector: Vector, topK: number): JsSearchHit[];

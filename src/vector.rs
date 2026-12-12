@@ -47,7 +47,7 @@ fn finish_cosine(dot: f32, norm_a: f32, norm_b: f32, a: &[f32], b: &[f32]) -> f3
 
 // f64 覆盖全部有限 f32 分量的乘积与可寻址切片累加范围，异常幅值回退不改变原始向量。
 fn cosine_similarity_wide(a: &[f32], b: &[f32]) -> f32 {
-    cosine_components(a.iter().copied().zip(b.iter().copied()))
+    cosine_components(a.iter().copied().zip(b.iter().copied()), None)
 }
 
 #[derive(Default)]
@@ -117,27 +117,30 @@ pub(crate) fn sum_products(products: impl Iterator<Item = f64>) -> f64 {
 }
 
 #[inline]
-fn cosine_components(components: impl Iterator<Item = (f32, f32)>) -> f32 {
+pub(crate) fn cosine_components(
+    components: impl Iterator<Item = (f32, f32)>,
+    query_norm: Option<f64>,
+) -> f32 {
     let mut dot = CompensatedDot::default();
     let (mut norm_a, mut norm_b) = (0f64, 0f64);
     for (a, b) in components {
         let (a, b) = (f64::from(a), f64::from(b));
         dot.add(a * b);
-        norm_a += a * a;
+        if query_norm.is_none() {
+            norm_a += a * a;
+        }
         norm_b += b * b;
     }
-    normalized_cosine(dot.value(), norm_a, norm_b)
-}
-
-#[inline]
-pub(crate) fn normalized_cosine(dot: f64, norm_a: f64, norm_b: f64) -> f32 {
-    if !dot.is_finite() || !norm_a.is_finite() || !norm_b.is_finite() {
+    let dot = dot.value();
+    // 缓存已开方的范数。保留除法顺序，避免倒数乘法在阈值附近改变舍入。
+    let query_norm = query_norm.unwrap_or_else(|| norm_a.sqrt());
+    if !dot.is_finite() || !query_norm.is_finite() || !norm_b.is_finite() {
         return f32::NAN;
     }
-    if norm_a == 0. || norm_b == 0. {
+    if query_norm == 0. || norm_b == 0. {
         return 0.;
     }
-    let score = (dot / (norm_a.sqrt() * norm_b.sqrt())).clamp(-1., 1.) as f32;
+    let score = (dot / (query_norm * norm_b.sqrt())).clamp(-1., 1.) as f32;
     // 极小余弦收窄后可能成为负零，所有 Top-K 路径应按节点身份打破零分平局。
     if score == 0. { 0. } else { score }
 }
@@ -614,7 +617,7 @@ impl VectorType for f16 {
     #[inline]
     fn similarity(a: &[f16], b: &[f16]) -> f32 {
         // 直接扩宽分量并累加，评分任务的临时空间与向量维度无关。
-        cosine_components(a.iter().zip(b).map(|(a, b)| (a.to_f32(), b.to_f32())))
+        cosine_components(a.iter().zip(b).map(|(a, b)| (a.to_f32(), b.to_f32())), None)
     }
 
     #[inline]

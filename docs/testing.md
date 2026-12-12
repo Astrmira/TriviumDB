@@ -83,6 +83,8 @@ cargo test --locked --manifest-path crates/triviumdb-migrate/Cargo.toml --target
 
 `tests/contracts/document_compressed_cases.json` 独立指定 129 维文档根／片段的压缩分数、完整分组、过滤、RRF 排名与来源证据。`cargo test --features test-hooks --test core document_compressed -- --test-threads=1` 覆盖 f32／f16、三种编码、三种查询精度、Hot／SSD、缓存、候选扩展、预算先于取数、更新刷新、只读重开和文件移动。受控导航／读取屏障及 I/O 故障验证取消、组合工作区计量、额度归还与完整重试。Python wheel 和 npm 安装制品复用相同独立样例，CI 的 QuIVer 专项入口显式启用该 Hook 套件。
 
+`tests/contracts/candidates.json` 为 Rust、Python 和 Node.js 指定相同的候选、组内胜者及完整分数顺序。运行 `cargo test --locked --features test-hooks --test core --test query candidates -- --test-threads=1` 核对原始引用预算、组内决胜、跨组共享、只读重开、命名图范围和执行中取消。`EXPLAIN ANALYZE` 按实际读取的去重向量核算字节，并验证 ID 和分数投影跳过 Payload。
+
 `tests/contracts/tql_documents_graphs_cases.json` 独立指定文档文本／向量／RRF 分数、完整来源、跨图独立边、反向／可变长／可选匹配、命名绑定、图度数与加权路径结果。`cargo test --features test-hooks --test core tql_documents_graphs -- --test-threads=1` 验证三种 dtype、Prepared 配置叶节点、规划范围、图修订、文档压缩精度和冷热策略、原文证据、只读重开及资源归还。受控命名图读取、文档评分、路径及投影屏障验证执行中取消、凭证持有和完整重试。内存准入覆盖作用域拒绝和组合投影峰值。Python wheel 和 npm 安装制品复用相同结果样例，Console 与 Server 编码检查完整命名边对象及整数，公共调用核对错误阶段和范围。
 
 默认 SM 路由快照由独立 QDSM 样例及 QUIV v1 图布局验证，覆盖位平面、幅值、极端精算比例、墓碑、截断、CRC 和重算 CRC 后的非法字段。`tests/storage/quiver_open.rs` 通过真实数据库核对 f32／f16、Rom／Mmap、完整节点／边／分数、只读零写、配额归还、文件组移动及 WAL 更新后的再次持久化。校验读取记录用于确认单次打开对主文件与向量分别执行一次完整摘要，随后重开仍识别同长度内容损坏。数据库重开性能通过 `bench_open` 单独报告。
@@ -203,6 +205,10 @@ TQL 分页差分以独立参考模型计算完整顺序，再将真实查询的�
 预期结果依据公开契约、独立样例或独立参考模型给出。多物理计划对比验证执行策略的一致性，独立 oracle 验证查询语义；文件组前后快照验证零写与内容保持。每份测试报告注明提交、平台、特性、命令、实际断言及尚待执行的路径。
 
 关键断言直接核对完整结果。节点结果校验 ID、Payload 和对应关系，持久化恢复要求已确认写入的具体记录存在且内容相同。Normal 模式的进程崩溃用例要求检查点和后续成功 WAL 写入全部恢复，逐条检查向量与完整 Payload。字段缺失、采样失败、子进程启动失败和制品缺失均使相关验收失败。测试边界数字说明其含义，mock 用于隔离外部服务或进程边界。
+
+`endian_limit` 先重开有效 Rom 样本，再分别破坏 BQ 块头和计数。计数字段位于 `bq_offset + 8`，截断用例保留计数的低 4 字节。修改主文件后同步索引目录中的文件长度与校验和，单独验证格式拒绝。`emi_bitflip` 分别验证保留发布标记时向量文件翻位、向量完整时标记缺失的结构化拒绝。恢复原始文件后再核对全部节点和精确查询。
+
+Python 安装制品同时验证原生结果的只读属性和构造限制，类型消费覆盖合法读取、事务工厂、非法赋值及直接构造。`npm run test:public-api` 在全部异步断言和清理完成后才设置成功退出码，事件循环在 Promise 未完成时退出会报告失败。
 
 `pipeline_differential` 为十四类管线分别建立用例：可达集合由样例边关系计算，精排使用解析余弦，PageRank 解线性方程，标签传播和 SA-PPR 使用独立矩阵，路径用例核对枚举数量、强度和具体路径。完整 ID 集合与顺序先于每行分数检查，两个物理计划分别接受同一独立预期校验。
 
