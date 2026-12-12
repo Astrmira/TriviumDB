@@ -288,7 +288,7 @@ impl SearchHook for CompositeHook {
     ) {
         for hook in &self.hooks {
             hook.on_pre_search(query_vector, config, ctx);
-            if ctx.abort {
+            if ctx.abort || ctx.error.is_some() {
                 return;
             }
         }
@@ -302,8 +302,9 @@ impl SearchHook for CompositeHook {
     ) -> Option<Vec<SearchHit>> {
         // 第一个返回 Some 的 Hook 生效
         for hook in &self.hooks {
-            if let Some(result) = hook.on_custom_recall(query_vector, config, ctx) {
-                return Some(result);
+            let result = hook.on_custom_recall(query_vector, config, ctx);
+            if result.is_some() || ctx.error.is_some() {
+                return result;
             }
         }
         None
@@ -312,12 +313,18 @@ impl SearchHook for CompositeHook {
     fn on_post_recall(&self, hits: &mut Vec<SearchHit>, ctx: &mut HookContext) {
         for hook in &self.hooks {
             hook.on_post_recall(hits, ctx);
+            if ctx.error.is_some() {
+                break;
+            }
         }
     }
 
     fn on_pre_graph_expand(&self, seeds: &mut Vec<SearchHit>, ctx: &mut HookContext) {
         for hook in &self.hooks {
             hook.on_pre_graph_expand(seeds, ctx);
+            if ctx.error.is_some() {
+                break;
+            }
         }
     }
 
@@ -327,8 +334,9 @@ impl SearchHook for CompositeHook {
         ctx: &mut HookContext,
     ) -> Option<Vec<SearchHit>> {
         for hook in &self.hooks {
-            if let Some(result) = hook.on_rerank(hits, ctx) {
-                return Some(result);
+            let result = hook.on_rerank(hits, ctx);
+            if result.is_some() || ctx.error.is_some() {
+                return result;
             }
         }
         None
@@ -337,6 +345,9 @@ impl SearchHook for CompositeHook {
     fn on_post_search(&self, results: &mut Vec<SearchHit>, ctx: &mut HookContext) {
         for hook in &self.hooks {
             hook.on_post_search(results, ctx);
+            if ctx.error.is_some() {
+                break;
+            }
         }
     }
 }
@@ -400,6 +411,82 @@ pub type FfiRerankFn = unsafe extern "C" fn(hits_ptr: *mut FfiSearchHit, hits_co
 
 fn valid_ffi_hit(hit: &FfiSearchHit) -> bool {
     hit.id != 0 && hit.score.is_finite()
+}
+
+/// 所有 ABI 共用整批校验。校验全部成功后，才允许更改调用方持有的命中。
+fn apply_ffi_batch(
+    stage: u32,
+    status: i32,
+    buffer: &[FfiSearchHit],
+    count: usize,
+    hits: &mut Vec<SearchHit>,
+) -> Result<(), String> {
+    if status != 0 {
+        return Err(format!(
+            "FFI Hook 阶段返回错误码 (FFI Hook stage returned an error): stage={stage}, code={status}"
+        ));
+    }
+    let batch = buffer.get(..count).ok_or_else(|| format!(
+        "FFI Hook 阶段返回数量超过容量 (FFI Hook stage returned count exceeds capacity): stage={stage}, count={count}, capacity={}",
+        buffer.len()
+    ))?;
+    if let Some(index) = batch.iter().position(|hit| !valid_ffi_hit(hit)) {
+        return Err(format!(
+            "FFI Hook 命中 ID 或分数无效 (Invalid FFI hook hit ID or score): stage={stage}, index={index}"
+        ));
+    }
+    if stage == FFI_STAGE_CUSTOM_RECALL {
+        hits.extend(batch.iter().map(|hit| SearchHit {
+            id: hit.id,
+            score: hit.score,
+            payload: serde_json::Value::Null,
+        }));
+        return Ok(());
+    }
+    // 常用的原地调分与尾部截断无需搬移 Payload。
+    if batch.len() <= hits.len() && batch.iter().zip(hits.iter()).all(|(a, b)| a.id == b.id) {
+        hits.truncate(batch.len());
+        for (hit, value) in hits.iter_mut().zip(batch) {
+            hit.score = value.score;
+        }
+        return Ok(());
+    }
+    // 插件只传递 ID 与分数。先按原出现次序匹配身份，再移交已有的 Payload。
+    // 重复 ID 共用同一张下标表，避免为每条命中单独分配队列。
+    let mut originals = std::collections::HashMap::with_capacity(hits.len());
+    let mut next = vec![None; hits.len()];
+    for (index, hit) in hits.iter().enumerate().rev() {
+        next[index] = originals.insert(hit.id, Some(index)).flatten();
+    }
+    let mut order = Vec::with_capacity(batch.len());
+    for (index, item) in batch.iter().enumerate() {
+        match originals.get_mut(&item.id) {
+            Some(head @ Some(_)) => {
+                let source = *head;
+                *head = source.and_then(|i| next[i]);
+                order.push(source);
+            }
+            None if matches!(stage, FFI_STAGE_POST_RECALL | FFI_STAGE_PRE_GRAPH_EXPAND) => {
+                originals.insert(item.id, None);
+                order.push(None);
+            }
+            _ => {
+                return Err(format!(
+                    "FFI Hook 返回了未匹配的命中身份 (Unmatched FFI hook hit identity): stage={stage}, index={index}"
+                ));
+            }
+        }
+    }
+    *hits = batch
+        .iter()
+        .zip(order)
+        .map(|(item, source)| SearchHit {
+            id: item.id,
+            score: item.score,
+            payload: source.map_or(serde_json::Value::Null, |index| hits[index].payload.take()),
+        })
+        .collect();
+    Ok(())
 }
 
 /// FFI Hook：通过动态库加载 C/C++ 扩展模块
@@ -502,12 +589,19 @@ impl FfiHook {
             return false;
         };
         let capacity = hits.len().max(minimum_capacity).clamp(1, 1_000_000);
+        if hits.len() > capacity {
+            ctx.error = Some(format!(
+                "FFI Hook 输入超过容量 (FFI hook input exceeds capacity): stage={stage}, capacity={capacity}"
+            ));
+            return false;
+        }
         let mut ffi_hits = vec![FfiSearchHit { id: 0, score: 0.0 }; capacity];
         for (target, source) in ffi_hits.iter_mut().zip(hits.iter()) {
             target.id = source.id;
             target.score = source.score;
         }
-        let mut count = hits.len().min(capacity);
+        let mut count = hits.len();
+        // SAFETY: 查询与输出数组在同步调用期间有效，长度以元素计。插件须遵守容量且不得保留指针。
         let code = unsafe {
             function(
                 stage,
@@ -518,27 +612,10 @@ impl FfiHook {
                 &mut count,
             )
         };
-        if code != 0 {
-            ctx.error = Some(format!(
-                "FFI Hook 阶段返回错误码 (FFI Hook stage returned an error): stage={stage}, code={code}"
-            ));
-            return true;
+        if let Err(error) = apply_ffi_batch(stage, code, &ffi_hits, count, hits) {
+            ctx.error = Some(error);
+            return false;
         }
-        if count > capacity {
-            ctx.error = Some(format!(
-                "FFI Hook 阶段返回数量超过容量 (FFI Hook stage returned count exceeds capacity): stage={stage}, count={count}, capacity={capacity}"
-            ));
-            return true;
-        }
-        *hits = ffi_hits[..count]
-            .iter()
-            .filter(|hit| valid_ffi_hit(hit))
-            .map(|hit| SearchHit {
-                id: hit.id,
-                score: hit.score,
-                payload: serde_json::Value::Null,
-            })
-            .collect();
         true
     }
 }
@@ -563,20 +640,29 @@ impl SearchHook for FfiHook {
         if self.stage_fn.is_some() {
             let mut hits = Vec::new();
             let capacity = config.top_k.saturating_mul(2);
-            self.invoke_stage(
-                FFI_STAGE_CUSTOM_RECALL,
-                query_vector,
-                &mut hits,
-                capacity,
-                ctx,
-            );
-            return Some(hits);
+            return self
+                .invoke_stage(
+                    FFI_STAGE_CUSTOM_RECALL,
+                    query_vector,
+                    &mut hits,
+                    capacity,
+                    ctx,
+                )
+                .then_some(hits);
         }
         let recall_fn = self.recall_fn?;
 
         // 预分配输出缓冲区（最多 top_k * 2 个候选）
-        let buf_size = config.top_k * 2;
-        let mut buf = vec![FfiSearchHit { id: 0, score: 0.0 }; buf_size];
+        let mut buf = Vec::new();
+        let Some(buf_size) = config
+            .top_k
+            .checked_mul(2)
+            .filter(|&size| buf.try_reserve_exact(size).is_ok())
+        else {
+            ctx.error = Some("FFI 召回输入超过容量 (FFI recall input exceeds capacity)".into());
+            return None;
+        };
+        buf.resize(buf_size, FfiSearchHit { id: 0, score: 0.0 });
         let mut count: usize = 0;
 
         // SAFETY: 调用 C 侧函数，指针有效性由 buf 的生命周期保证
@@ -590,25 +676,11 @@ impl SearchHook for FfiHook {
             )
         };
 
-        if ret != 0 {
-            tracing::warn!(
-                "FFI recall 函数返回错误码 (FFI recall returned error code): {}",
-                ret
-            );
+        let mut hits = Vec::new();
+        if let Err(error) = apply_ffi_batch(FFI_STAGE_CUSTOM_RECALL, ret, &buf, count, &mut hits) {
+            ctx.error = Some(error);
             return None;
         }
-
-        // 转换 FFI 结构体为 Rust SearchHit
-        let hits: Vec<SearchHit> = buf[..count.min(buf_size)]
-            .iter()
-            .filter(|h| valid_ffi_hit(h))
-            .map(|h| SearchHit {
-                id: h.id,
-                score: h.score,
-                payload: serde_json::Value::Null,
-            })
-            .collect();
-
         Some(hits)
     }
 
@@ -625,12 +697,13 @@ impl SearchHook for FfiHook {
     fn on_rerank(
         &self,
         hits: &mut Vec<SearchHit>,
-        _ctx: &mut HookContext,
+        ctx: &mut HookContext,
     ) -> Option<Vec<SearchHit>> {
         if self.stage_fn.is_some() {
             let capacity = hits.len();
-            self.invoke_stage(FFI_STAGE_RERANK, &[], hits, capacity, _ctx);
-            return Some(hits.clone());
+            return self
+                .invoke_stage(FFI_STAGE_RERANK, &[], hits, capacity, ctx)
+                .then(|| std::mem::take(hits));
         }
         let rerank_fn = self.rerank_fn?;
 
@@ -646,25 +719,12 @@ impl SearchHook for FfiHook {
         // SAFETY: 调用 C 侧函数，原地修改分数
         let ret = unsafe { (rerank_fn)(ffi_hits.as_mut_ptr(), ffi_hits.len()) };
 
-        if ret != 0 {
-            tracing::warn!(
-                "FFI rerank 函数返回错误码 (FFI rerank returned error code): {}",
-                ret
-            );
+        if let Err(error) = apply_ffi_batch(FFI_STAGE_RERANK, ret, &ffi_hits, ffi_hits.len(), hits)
+        {
+            ctx.error = Some(error);
             return None;
         }
-
-        // 将 FFI 侧修改过的分数写回 SearchHit
-        let mut reranked: Vec<SearchHit> = hits
-            .iter()
-            .zip(ffi_hits.iter())
-            .filter(|(_, ffi)| valid_ffi_hit(ffi))
-            .map(|(original, ffi)| SearchHit {
-                id: original.id,
-                score: ffi.score,
-                payload: original.payload.clone(),
-            })
-            .collect();
+        let mut reranked = std::mem::take(hits);
 
         // 按新分数降序排序
         reranked.sort_by(|a, b| {

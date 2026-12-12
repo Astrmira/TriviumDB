@@ -22,6 +22,7 @@ macro_rules! dispatch {
 
 mod arguments;
 mod batch_search;
+mod candidates;
 mod database;
 mod errors;
 mod graph;
@@ -49,6 +50,7 @@ mod types;
 mod vectors;
 
 pub use batch_search::BatchSearchTask;
+pub use candidates::{JsCandidateHit, JsGroupedCandidateHit};
 pub use database::TriviumDB;
 pub use protocols::JsConsoleSession;
 pub use queries::PreparedTql as JsPreparedTql;
@@ -66,10 +68,10 @@ pub use types::{
 #[allow(clippy::module_inception)]
 pub mod nodejs {
     pub use super::{
-        BatchSearchTask, JsClusterResult, JsConsoleSession, JsDatabaseOptions, JsEdge,
-        JsGroupedSearchResult, JsHookContext, JsIncomingEdge, JsLeidenConfig, JsNodeView,
-        JsPreparedTql, JsReachabilityOutput, JsReachabilityResult, JsReachabilityStep,
-        JsRequestContext, JsResourceLimits, JsResourceRuntime, JsSearchHit,
+        BatchSearchTask, JsCandidateHit, JsClusterResult, JsConsoleSession, JsDatabaseOptions,
+        JsEdge, JsGroupedCandidateHit, JsGroupedSearchResult, JsHookContext, JsIncomingEdge,
+        JsLeidenConfig, JsNodeView, JsPreparedTql, JsReachabilityOutput, JsReachabilityResult,
+        JsReachabilityStep, JsRequestContext, JsResourceLimits, JsResourceRuntime, JsSearchHit,
         JsSearchWithContextResult, JsSubgraphEdge, JsSubgraphNode, JsSubgraphResult, TriviumDB,
         call_argument_info, invoke_request, request_operation, restore_snapshot, verify_snapshot,
     };

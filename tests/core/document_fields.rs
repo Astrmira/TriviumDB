@@ -343,6 +343,45 @@ fn 整篇成员过滤与旧结果解码兼容且片段词项边界独立() {
 }
 
 #[test]
+fn 位置与字段成员倒排交替查询只在成功后合并缓存() {
+    let root = TestDir::new("document_cache_capabilities");
+    let mut db = Database::<f32>::open_with_runtime(
+        &root.file("data.tdb"),
+        config(StorageMode::Mmap),
+        ResourceRuntime::new(Default::default()).unwrap(),
+    )
+    .unwrap();
+    populate(&mut db);
+    let mut phrase = query(&contract()["cases"][13]);
+    phrase.fields.clear();
+    phrase.limits.max_member_values = 0;
+    let mut fields = query(&contract()["cases"][11]);
+    fields.limits.max_positions = 0;
+    for (first, next, first_id, next_id) in [(&phrase, &fields, 31, 12), (&fields, &phrase, 12, 31)]
+    {
+        db.clear_document_index().unwrap();
+        let original = db.search_documents(first).unwrap();
+        assert_eq!(ids(&original)["hits"], json!([[first_id.to_string()]]));
+        let initial = db.index_memory_stats().hot_bytes;
+        let mut rejected = next.clone();
+        rejected.limits.max_return_bytes = 0;
+        let err = db.search_documents(&rejected).unwrap_err();
+        assert_eq!(err.details()["resource"], "document_return_bytes");
+        assert_eq!(db.index_memory_stats().hot_bytes, initial);
+        let upgraded = db.search_documents(next).unwrap();
+        assert_eq!(ids(&upgraded)["hits"], json!([[next_id.to_string()]]));
+        let combined = db.index_memory_stats().hot_bytes;
+        assert!(combined > initial);
+        for (request, expected) in [(first, original), (next, upgraded)] {
+            assert_eq!(db.search_documents(request).unwrap(), expected);
+            assert_eq!(db.index_memory_stats().hot_bytes, combined);
+        }
+        assert_eq!(db.resource_stats().reserved_workspace_bytes, 0);
+    }
+    db.close().unwrap();
+}
+
+#[test]
 fn 成员派生缓存按需升级并在冷热预算拒绝后可重试() {
     let root = TestDir::new("document_fields_budget");
     let mut db = Database::<f32>::open_with_runtime(

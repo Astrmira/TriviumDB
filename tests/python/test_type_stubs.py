@@ -20,13 +20,30 @@ Run locally:
 """
 
 from typing_extensions import assert_type
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from collections import UserDict
 from types import MappingProxyType
 from inspect import Signature
 
 import triviumdb
-from triviumdb import Edge, EdgeDirection, NodeView, SearchHit, Transaction, TriviumDB
+from triviumdb import Edge, NodeView, SearchHit, Transaction, TriviumDB
+
+if TYPE_CHECKING:
+    from triviumdb import EdgeDirection
+
+
+def result_types(database: TriviumDB, node: NodeView, hit: SearchHit) -> None:
+    assert_type(database.dtype, str)
+    assert_type(node.vector, list[float | int])
+    assert_type(hit.score, float)
+    database.dtype = "f16"  # type: ignore[misc]
+    node.vector = [1.0]  # type: ignore[misc]
+    hit.score = 0.0  # type: ignore[misc]
+    assert_type(database.transaction(), Transaction)
+    Transaction()  # type: ignore[call-arg]
+    Transaction(database)  # type: ignore[arg-type]
+    NodeView()  # type: ignore[call-arg]
+    SearchHit()  # type: ignore[call-arg]
 
 
 def document_types(database: triviumdb.TriviumDB) -> None:
@@ -81,6 +98,20 @@ assert_type(db.search_advanced((1, 0), min_score=0.0, expand_labels=("route",), 
 db.search_advanced((1, 0), ann_rerank_limit="128")  # type: ignore[arg-type]
 assert_type(db.search_ids((1, 0), ann_rerank_limit=128), list[int])
 assert_type(db.search_ids_batch([(1, 0)]), list[list[int]])
+candidate_hits = db.search_candidates((1, 0), ids=(7, 8), min_score=None, max_candidates=2)
+assert_type(candidate_hits[0]["node_id"], int)
+assert_type(candidate_hits[0]["score"], float)
+grouped_hits = db.search_grouped_candidates((1, 0), groups=[{"group_id": 0, "ids": (7, 8)}], min_score=0.5)
+assert_type(grouped_hits[0]["group_id"], int)
+assert_type(grouped_hits[0]["node_id"], int)
+assert_type(grouped_hits[0]["score"], float)
+candidate_hits[0]["payload"]  # type: ignore[typeddict-item]
+db.search_candidates((1, 0), ["7"])  # type: ignore[list-item]
+db.search_candidates((1, 0), [7], min_score="0.5")  # type: ignore[arg-type]
+db.search_grouped_candidates((1, 0), [{"group_id": 0}])  # type: ignore[typeddict-item]
+db.search_grouped_candidates((1, 0), [{"group_id": 0, "ids": [7], "label": "a"}])  # type: ignore[typeddict-unknown-key]
+db.search_grouped_candidates((1, 0), [{"group_id": 0, "ids": ["7"]}])  # type: ignore[list-item]
+db.search_grouped_candidates((1, 0), [], max_candidates="1")  # type: ignore[arg-type]
 assert_type(db.index_text(7, "正文"), None)
 assert_type(db.index_keyword(7, "关键词"), None)
 assert_type(db.rebuild_text_index((MappingProxyType({"id": 7, "text": "正文"}),)), None)
@@ -226,7 +257,7 @@ with db.transaction() as tx:
     assert_type(tx.commit(), list[int])
 
 # ── graph expansion controls ──
-direction: EdgeDirection = "both"
+direction: "EdgeDirection" = "both"
 assert_type(
     db.search_advanced(
         [0.1] * 8,

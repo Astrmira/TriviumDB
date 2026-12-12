@@ -52,6 +52,7 @@ pub use graph::reachability::{
     ReachabilityStep, SubgraphEdge, SubgraphNode, SubgraphResult,
 };
 pub use hook::{CompositeHook, FfiHook, HookContext, NoopHook, SearchHook};
+pub use index::exact::{CandidateGroup, CandidateHit, CandidateSearchConfig, GroupedCandidateHit};
 pub use node::{Edge, GroupedSearchResult, NodeId, NodeView, SearchHit};
 pub use resources::{
     ResourceBudgetDetails, ResourceFailure, ResourceLimits, ResourceRuntime, ResourceStats,

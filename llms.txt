@@ -10,6 +10,8 @@ Use TQL when the answer depends on both similarity and relationships. For a cita
 
 `AS` names results and `WITH` passes selected bindings to later stages of the same query. The Cascades planner can combine vector or BM25 retrieval with graph traversal, graph algorithms, filtering, and reranking. Use `EXPLAIN` for plan estimates and `EXPLAIN ANALYZE` for observed row counts. [TQL syntax and operators](https://raw.githubusercontent.com/Astrmira/TriviumDB/master/docs/tql-reference.md)
 
+When the application already knows which passages are eligible, use `search_candidates` or `search_grouped_candidates` (Node.js `searchCandidates` or `searchGroupedCandidates`). Grouped search scores each distinct node once and picks one winner per group before applying top K. In TQL, `CANDIDATES` accepts either `ids` or `groups` and honors a `GRAPH` scope. The host supplies the allowed revision IDs. [Candidate search API](https://github.com/Astrmira/TriviumDB/blob/v0.9.6-beta.1/docs/api-reference.md#指定候选精确检索)
+
 ## Choose the vector index
 
 - **QuIVer is the default ANN index for dense semantic embeddings.** Use it for cosine retrieval over text, code, or image embeddings with up to 3,072 dimensions. It navigates a graph with 2-bit codes and reranks the candidates. Centered INT8 or INT4 reranking supports hot memory or SSD with a byte-bounded cache. Document ANN can select compressed reranking per request. Use exact search for a reference ranking or for synthetic and hand-engineered features. Packed `u64` fingerprints use exact Hamming distance.
@@ -45,6 +47,7 @@ In the standalone Pelorus benchmark on MERU-1M (one million 512-dimensional nati
 - [Document retrieval](https://raw.githubusercontent.com/Astrmira/TriviumDB/master/docs/documents.md) and [named graphs](https://raw.githubusercontent.com/Astrmira/TriviumDB/master/docs/named-graphs.md) describe evidence spans and graph membership.
 - [Features](https://raw.githubusercontent.com/Astrmira/TriviumDB/master/docs/features.md) and [best practices](https://raw.githubusercontent.com/Astrmira/TriviumDB/master/docs/best-practices.md) cover the data model and application design.
 - [Resource runtime](https://raw.githubusercontent.com/Astrmira/TriviumDB/master/docs/resource-runtime.md) and [lifecycle and snapshots](https://raw.githubusercontent.com/Astrmira/TriviumDB/master/docs/lifecycle-snapshots.md) cover budgets, shutdown, backup, and restore.
+- The [0.9.6-beta.1 prerelease notes](https://raw.githubusercontent.com/Astrmira/TriviumDB/v0.9.6-beta.1/docs/changes/0.9.6-beta.1.md) cover candidate ranking, document recovery, TQL plans, FFI callbacks and exact installation pins for all three SDKs.
 - The [0.9.5 stable release notes](https://raw.githubusercontent.com/Astrmira/TriviumDB/v0.9.5/docs/changes/0.9.5.md) cover mmap vector persistence, TQL ranking and graph scopes, memory use in ordered and composite indexes, search hooks, SDK changes and migration from older volumes.
 
 ## Packages

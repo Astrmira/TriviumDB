@@ -294,7 +294,7 @@ pub(super) fn write_sequence<T>(
 pub(super) fn read_sequence<T>(
     value: &Bound<'_, PyAny>,
     field: &str,
-    parse: impl Fn(&Bound<'_, PyAny>, &str) -> PyResult<T>,
+    parse: impl FnMut(&Bound<'_, PyAny>, &str) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
     sequence_value(value, field, None, parse)
 }
@@ -303,7 +303,7 @@ pub(super) fn sequence_value<T>(
     value: &Bound<'_, PyAny>,
     field: &str,
     write: Option<crate::error::WriteErrorInfo>,
-    parse: impl Fn(&Bound<'_, PyAny>, &str) -> PyResult<T>,
+    parse: impl FnMut(&Bound<'_, PyAny>, &str) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
     sequence_with_fast_path(value, field, write, |_| None, parse)
 }
@@ -313,7 +313,7 @@ pub(super) fn sequence_with_fast_path<T>(
     field: &str,
     write: Option<crate::error::WriteErrorInfo>,
     fast: impl Fn(&Bound<'_, PyAny>) -> Option<T>,
-    parse: impl Fn(&Bound<'_, PyAny>, &str) -> PyResult<T>,
+    mut parse: impl FnMut(&Bound<'_, PyAny>, &str) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
     let mut result = Vec::new();
     for (index, item) in sequence_items(value, field, write)?.enumerate() {

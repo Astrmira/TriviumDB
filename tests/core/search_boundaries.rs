@@ -1130,6 +1130,29 @@ fn 精确检索与图精排保留多层抵消后的可表示分数() {
             [(2, expected), (1, 0.), (3, -expected)]
         );
         assert_eq!(db.search_exact(&[1.; 5], 1).unwrap()[0].id, 2);
+        let candidates = db
+            .search_candidates(&[1.; 5], &[1, 2, 3], &Default::default())
+            .unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|h| (h.node_id, h.score))
+                .collect::<Vec<_>>(),
+            [(2, expected), (1, 0.), (3, -expected)]
+        );
+        let groups = [triviumdb::CandidateGroup {
+            group_id: 9,
+            ids: vec![3, 1, 2],
+        }];
+        assert_eq!(
+            db.search_grouped_candidates(&[1.; 5], &groups, &Default::default())
+                .unwrap(),
+            [triviumdb::GroupedCandidateHit {
+                group_id: 9,
+                node_id: 2,
+                score: expected
+            }]
+        );
         let result = db
             .tql("MATCH (n) RANK n BY VECTOR [1,1,1,1,1] TOP 1 RETURN n")
             .unwrap();

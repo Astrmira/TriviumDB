@@ -3,6 +3,7 @@
 
 mod aggregation_tx;
 mod proptest_query;
+mod tql_candidates;
 mod tql_dml;
 mod tql_executor;
 mod tql_index;

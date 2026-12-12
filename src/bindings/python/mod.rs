@@ -20,6 +20,7 @@ macro_rules! dispatch {
 }
 
 mod arguments;
+mod candidates;
 mod database;
 mod errors;
 mod graph;

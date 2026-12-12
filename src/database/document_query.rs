@@ -1033,6 +1033,7 @@ pub(crate) fn search_locked<T: VectorType>(
     reserve(mt, memory_limit, &mut workspace, request_work)?;
     let tokens = query_tokens(query)?;
     let filters = filters::Prepared::new(query)?;
+    let mut pending_cache = None;
     let (selection, documents, units, field_corpora) = {
         let cache = query.use_cache.then(|| lock_or_recover(&mt.document_index));
         let ready = cache.as_deref().and_then(Option::as_ref).filter(|index| {
@@ -1040,7 +1041,7 @@ pub(crate) fn search_locked<T: VectorType>(
                 && (query.fields.is_empty() || index.field_text.is_some())
                 && (query.members.is_empty() || index.members.is_some())
         });
-        // 旧缓存留在常驻账本，新索引在构建和选择期间占用请求工作区。
+        // 旧缓存留在常驻账本，待发布索引在整个证据装配期间占用请求工作区。
         let staged = if ready.is_none() {
             Some(build_index(mt, query, memory_limit, &mut workspace)?)
         } else {
@@ -1063,12 +1064,9 @@ pub(crate) fn search_locked<T: VectorType>(
             index.text(query.level).document_count(),
             filters::field_corpora(index, query),
         );
-        if let (Some(mut cache), Some(built)) = (cache, staged) {
-            *cache = Some(built);
-            mt.document_index_bytes
-                .store(staged_bytes, Ordering::Release);
-            let retained = workspace.bytes() - staged_bytes;
-            workspace.resize_result(retained, 0, 0)?;
+        if let (Some(cache), Some(built)) = (cache, staged) {
+            // 仅构建者持锁到发布，避免并发清理后又装回旧能力。
+            pending_cache = Some((cache, built, staged_bytes));
         }
         result
     };
@@ -1079,6 +1077,7 @@ pub(crate) fn search_locked<T: VectorType>(
         mut cost,
         retrieval,
     } = selection;
+    let work = work.saturating_add(pending_cache.as_ref().map_or(0, |entry| entry.2));
     let mut groups = Vec::new();
     let mut returned = 256usize
         .saturating_add(crate::storage::payload_store::serialized_json_len(
@@ -1265,6 +1264,15 @@ pub(crate) fn search_locked<T: VectorType>(
         });
     }
     crate::request::check_current()?;
+    if let Some((mut cache, mut built, _)) = pending_cache {
+        if let Some(previous) = cache.take() {
+            built.retain_components(previous);
+        }
+        let bytes = built.heap_bytes();
+        *cache = Some(built);
+        mt.document_index_bytes.store(bytes, Ordering::Release);
+        // 发布后由常驻账本接管，函数返回时一并释放工作区。
+    }
     Ok(DocumentSearchResult {
         analyzer_id: TEXT_ANALYZER_ID.into(),
         level: query.level,

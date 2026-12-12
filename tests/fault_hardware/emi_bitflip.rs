@@ -104,54 +104,75 @@ fn EMI_01_连续8字节全翻转_burst_error() {
 }
 
 // ════════════════════════════════════════════════════════════════
-//  2. 大面积随机比特翻转 — 搜索降级但不崩溃
+//  2. 向量文件翻位与发布标记缺失分别触发代际拒绝
 // ════════════════════════════════════════════════════════════════
 
-/// 向量数据区随机 10% 比特翻转，模拟大面积 EMI 损坏。
-/// 验证：引擎优雅降级——搜索可以返回结果（可能不准确），但绝不 panic/segfault。
 #[test]
-fn EMI_02_向量数据区10_percent翻转_搜索降级不崩溃() {
-    let path = tmp_db("mass_flip");
-    cleanup(&path);
-    seed_db(&path, 50);
+fn EMI_02_向量文件翻位与标记缺失分别拒绝() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("vectors.tdb");
+    let path = file.to_str().unwrap();
+    let vectors = format!("{path}.vec");
+    let marker = format!("{path}.flush_ok");
+    seed_db(path, 50);
+    let original = std::fs::read(&vectors).unwrap();
+    let published = std::fs::read(&marker).unwrap();
+    assert!(!published.is_empty());
+    assert_eq!(original.len(), 50 * DIM * size_of::<f32>());
 
-    let vec_path = format!("{}.vec", path);
-    if let Ok(mut data) = std::fs::read(&vec_path) {
-        let len = data.len();
-        let flip_count = len / 10; // 10% 的字节
-        // 使用确定性伪随机序列
-        for i in 0..flip_count {
-            let offset = (i * 137 + 42) % len;
-            let bit = (i * 31) % 8;
-            data[offset] ^= 1u8 << bit;
-        }
-        std::fs::write(&vec_path, &data).unwrap();
-        std::fs::remove_file(format!("{}.flush_ok", path)).ok();
-    }
-
-    // 重新打开
-    let result = std::panic::catch_unwind(|| Database::<f32>::open(&path, DIM));
-    assert!(result.is_ok(), "大面积比特翻转不应导致 panic");
-
-    if let Ok(Ok(db)) = result {
+    let reject = || {
+        let error = Database::<f32>::open(path, DIM)
+            .err()
+            .expect("没有完整的已发布代际时必须拒绝打开");
         assert!(
-            db.node_count().unwrap() <= 50,
-            "大面积翻转降级不能产生额外节点"
+            matches!(
+                error.underlying(),
+                triviumdb::TriviumError::CorruptedFile(_)
+            ),
+            "{error}"
         );
-        assert_payloads_from_seed(&db, 50);
-        let search_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            db.search(&[1.0, 0.0, 0.0, 0.0], 10, 0, 0.0)
-        }));
-        assert!(search_result.is_ok(), "大面积损坏后搜索不应 panic");
-        let hits = search_result.unwrap().unwrap();
-        assert!(hits.len() <= 10, "搜索必须遵守 top_k 上限");
-        assert!(
-            hits.len() <= db.node_count().unwrap(),
-            "搜索结果不能超过存活节点数"
-        );
+    };
+    // 固定步长与向量文件长度互质，选取 10% 的字节各翻转一位。
+    let mut damaged = original.clone();
+    for i in 0..original.len() / 10 {
+        let offset = (i * 137 + 42) % original.len();
+        damaged[offset] ^= 1 << (i % 8);
     }
+    std::fs::write(&vectors, &damaged).unwrap();
+    let actual = std::fs::read(&vectors).unwrap();
+    assert_eq!(
+        actual.iter().zip(&original).filter(|(a, b)| a != b).count(),
+        original.len() / 10
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), published);
+    reject();
+    assert_eq!(std::fs::read(&vectors).unwrap(), damaged);
+    assert_eq!(std::fs::read(&marker).unwrap(), published);
 
-    cleanup(&path);
+    // 恢复原向量后仅移除标记，不能以另一项故障替代缺标记拒绝。
+    std::fs::write(&vectors, &original).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(std::fs::read(&vectors).unwrap(), original);
+    reject();
+    assert!(!std::path::Path::new(&marker).try_exists().unwrap());
+
+    // 明确恢复原文件后，独立验证整个样本及查询结果。
+    std::fs::write(&marker, published).unwrap();
+    let mut db = Database::<f32>::open_read_only(path, DIM).unwrap();
+    assert_eq!(db.all_node_ids().unwrap(), (1..=50).collect::<Vec<_>>());
+    for i in 0..50 {
+        let node = db.get(i + 1).unwrap().unwrap();
+        let x = i as f32;
+        assert_eq!(node.vector, [x, x.sin(), x.cos(), 1.0]);
+        assert_eq!(node.payload, serde_json::json!({"idx": i}));
+        assert!(node.edges.is_empty());
+    }
+    let hits = db.search_exact(&[0.0, 0.0, 1.0, 1.0], 1).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, 1);
+    assert!((hits[0].score - 1.0).abs() < 1e-6);
+    assert_eq!(hits[0].payload, serde_json::json!({"idx": 0}));
+    db.close().unwrap();
 }
 
 // ════════════════════════════════════════════════════════════════

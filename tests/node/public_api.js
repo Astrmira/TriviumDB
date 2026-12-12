@@ -405,6 +405,7 @@ async function main() {
     require('./quiver_ssd').runQuiverSsd(root)
     require('./documents').runDocuments(root)
     require('./named_graphs').runNamedGraphs(root)
+    require('./candidates')(root, require('../../index.js'))
     runSearchBoundaries(root)
     runLifecycleContract(root)
     runResourceContract(root)
@@ -547,7 +548,10 @@ async function main() {
   }
 }
 
-main().catch(error => {
-  console.error('公共接口契约验证失败：', error)
-  process.exitCode = 1
+// 未决的 Promise 不会阻止事件循环退出，必须等所有断言和清理完成才能报告成功。
+process.exitCode = 1
+main().then(() => {
+  process.exitCode = 0
+}, error => {
+  console.error('公共接口契约验证失败 (Public API contract validation failed)', error)
 })

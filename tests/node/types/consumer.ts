@@ -1,6 +1,7 @@
 import {
   TriviumDB, ResourceRuntime, ConsoleSession, RequestContext, verifySnapshot, restoreSnapshot, type TriviumDBOptions, type TransactionOperation,
   type JsSearchHit, type PreparedTql, type ShutdownStatus, type StorageInfo,
+  type CandidateVector, type JsCandidateSearchConfig, type JsCandidateGroup, type JsCandidateHit, type JsGroupedCandidateHit,
   type QueryRow, type QueryNode, type JsEdge, type JsIncomingEdge, type JsNodeView,
   type TriviumDBError, type ResourceBudgetError, type ErrorInteger, type DType, type WriteErrorInfo, type ResourceFailure,
 } from 'triviumdb';
@@ -19,6 +20,32 @@ export function inspectRequestContext(database: TriviumDB): void {
   const exactHits: JsSearchHit[] = database.search([1, 0], 5, 0, undefined, undefined, true);
   const exactAdvanced: JsSearchHit[] = database.searchAdvanced([1, 0], { exact: true, annRerankLimit: 128 });
   const ids: number[] = database.searchIds([1, 0], { annRerankLimit: 128 });
+  const bits: CandidateVector = new BigUint64Array([1n, 0n]);
+  const bitHits: JsCandidateHit[] = database.searchCandidates(bits, [7], { minScore: null });
+  // @ts-expect-error 单条候选命中不读取 Payload。
+  bitHits[0].payload;
+  // @ts-expect-error 未分组结果不含组 ID。
+  database.searchCandidates([1, 0], [7])[0].groupId;
+  // @ts-expect-error 节点 ID 只接受安全整数 number。
+  database.searchCandidates([1, 0], [7n]);
+  // @ts-expect-error 组 ID 只接受安全整数 number。
+  database.searchGroupedCandidates([1, 0], [{ groupId: '0', ids: [7] }]);
+  // @ts-expect-error 组必须给出候选节点集合。
+  database.searchGroupedCandidates([1, 0], [{ groupId: 0 }]);
+  // @ts-expect-error 一次只允许一条查询向量。
+  database.searchCandidates([[1, 0]], [7]);
+  // @ts-expect-error 只接受 Float32Array 或 BigUint64Array 类型化向量。
+  database.searchCandidates(new Float64Array([1, 0]), [7]);
+  // @ts-expect-error 仅 minScore 允许 null。
+  database.searchCandidates([1, 0], [7], { maxCandidates: null });
+  // @ts-expect-error 配置可以省略，传入时必须是对象。
+  database.searchCandidates([1, 0], [7], null);
+  // @ts-expect-error 数量不接受字符串。
+  database.searchGroupedCandidates([1, 0], [], { topK: '1' });
+  // @ts-expect-error 候选搜索不接受额外的检索选项。
+  database.searchGroupedCandidates([1, 0], [], { exact: true });
+  // @ts-expect-error 阈值必须是数值或 null。
+  database.searchGroupedCandidates([1, 0], [], { minScore: '0' });
   const batchIds: Promise<number[][]> = database.searchIdsBatch([[1, 0]]);
   void ids;
   void batchIds;
@@ -303,6 +330,14 @@ export async function exercise(file: string): Promise<void> {
     ];
     const inserted: number[] = db.commitTransaction(operations);
     check(JSON.stringify(inserted) === '[11,22]', '事务返回的节点 ID 与写入事实不符');
+    const candidateOptions: JsCandidateSearchConfig = { topK: 1, maxCandidates: 2, minScore: 0 };
+    const candidateHits: JsCandidateHit[] = db.searchCandidates(new Float32Array([1, 0]), [22, 11], candidateOptions);
+    check(candidateHits.length === 1 && candidateHits[0].nodeId === 11 && candidateHits[0].score === 1,
+      '候选检索应返回最佳节点与得分');
+    const groups: JsCandidateGroup[] = [{ groupId: 0, ids: [22, 11] }];
+    const groupHits: JsGroupedCandidateHit[] = db.searchGroupedCandidates([1, 0], groups);
+    check(groupHits.length === 1 && groupHits[0].groupId === 0 && groupHits[0].nodeId === 11 && groupHits[0].score === 1,
+      '分组检索应保留零组 ID 及最佳节点与得分');
     db.upsertEdge(11, 22, 'next', 0.5, { note: 'typed-metadata' });
     const traversal = db.reachableDetailed(22, { direction: 'incoming' });
     const reverse = traversal.results[0].steps[0];

@@ -59,6 +59,7 @@ const requiredArguments = {
   updateEdge: ['src', 'dst', 'label'], unlink: ['src', 'dst'],
   neighbors: ['id'], reachable: ['id'], reachableDetailed: ['id'], querySubgraph: ['id'],
   searchGraphFirst: ['queryVector', 'anchorIds', 'topK'], searchExact: ['queryVector', 'topK'],
+  searchCandidates: ['queryVector', 'ids'], searchGroupedCandidates: ['queryVector', 'groups'],
   search: ['queryVector'], searchGrouped: ['queryVector'], searchBatch: ['queryVectors'],
   searchAdvanced: ['queryVector'], searchHybrid: ['queryVector', 'queryText'],
   searchIds: ['queryVector'], searchIdsBatch: ['queryVectors'],

@@ -149,10 +149,23 @@ fn 纯向量请求加载返回项的_payload_且诊断采用独立的_ann_预算
             force_brute_force,
             ..config.clone()
         };
+        let before = db.payload_memory_stats();
+        let plain = db.search_advanced(&query, &filtered).unwrap();
+        let middle = db.payload_memory_stats();
         let (hits, context) = db
             .search_hybrid_with_context(None, Some(&query), &filtered)
             .unwrap();
-        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [1]);
+        let after = db.payload_memory_stats();
+        for result in [&hits, &plain] {
+            assert_eq!(result.len(), 1);
+            assert_eq!((result[0].id, result[0].score), (1, 1.0));
+            assert_eq!(result[0].payload, json!({"编号": 1}));
+        }
+        assert_eq!(
+            after.payload_lookups - middle.payload_lookups,
+            middle.payload_lookups - before.payload_lookups,
+            "诊断上下文不应再次读取已复核的候选"
+        );
         for (key, value) in [
             ("vector_route_quiver", quiver),
             ("vector_route_exact", 1),
@@ -333,6 +346,22 @@ fn invalid_vectors<T: VectorType + serde::Serialize + serde::de::DeserializeOwne
                     Err(TriviumError::InvalidVector { .. })
                 ));
                 for anchors in [vec![], vec![1]] {
+                    let config = triviumdb::CandidateSearchConfig::default();
+                    assert!(matches!(
+                        db.search_candidates(&query, &anchors, &config),
+                        Err(TriviumError::InvalidVector { .. })
+                    ));
+                    assert!(matches!(
+                        db.search_grouped_candidates(
+                            &query,
+                            &[triviumdb::CandidateGroup {
+                                group_id: 0,
+                                ids: anchors.clone()
+                            }],
+                            &config
+                        ),
+                        Err(TriviumError::InvalidVector { .. })
+                    ));
                     assert!(matches!(
                         db.search_graph_first(&query, &anchors, 1, 10),
                         Err(TriviumError::InvalidVector { .. })

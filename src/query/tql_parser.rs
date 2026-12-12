@@ -347,6 +347,14 @@ impl TqlParser {
             TqlToken::Optional => self.parse_optional_match_entry()?,
             TqlToken::Find => self.parse_find_entry()?,
             TqlToken::Search => self.parse_search_entry()?,
+            TqlToken::Ident(name) if name.eq_ignore_ascii_case("candidates") => {
+                self.sourced("entry", |parser| {
+                    parser.advance();
+                    Ok(QueryEntry::Candidates {
+                        request: parser.parse_source_json()?,
+                    })
+                })?
+            }
             TqlToken::Ident(name) if name.eq_ignore_ascii_case("documents") => {
                 self.sourced("entry", |parser| {
                     parser.advance();
@@ -360,7 +368,7 @@ impl TqlParser {
             }
             other => {
                 return Err(self.error_here(format!(
-                    "期望 MATCH、OPTIONAL MATCH、FIND、SEARCH、TEXT 或 DOCUMENTS (Expected MATCH, OPTIONAL MATCH, FIND, SEARCH, TEXT, or DOCUMENTS), got {:?}",
+                    "期望 MATCH、OPTIONAL MATCH、FIND、SEARCH、CANDIDATES、TEXT 或 DOCUMENTS (Expected MATCH, OPTIONAL MATCH, FIND, SEARCH, CANDIDATES, TEXT, or DOCUMENTS), got {:?}",
                     other
                 )));
             }
@@ -2888,7 +2896,9 @@ fn validate_pipeline_scope_origin(
     if query.pipeline.is_empty()
         && !matches!(
             query.entry,
-            QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. }
+            QueryEntry::Documents { .. }
+                | QueryEntry::Pelorus { .. }
+                | QueryEntry::Candidates { .. }
         )
     {
         if matches!(
@@ -2918,6 +2928,9 @@ fn validate_pipeline_scope_origin(
     let mut scalar_aliases = std::collections::BTreeSet::new();
     if matches!(query.entry, QueryEntry::Documents { .. }) {
         scalar_aliases.insert("document".into());
+    }
+    if let QueryEntry::Candidates { request } = &query.entry {
+        scalar_aliases.extend(super::tql_candidates::columns(request));
     }
     if let QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } = &query.entry {
         scope.extend(pattern.nodes.iter().filter_map(|node| node.var.clone()));

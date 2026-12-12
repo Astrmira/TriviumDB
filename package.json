@@ -1,6 +1,6 @@
 {
   "name": "triviumdb",
-  "version": "0.9.5",
+  "version": "0.9.6-beta.1",
   "description": "AI-native embedded database: Vector + Graph + Relational in one file",
   "main": "index.js",
   "types": "triviumdb.d.ts",

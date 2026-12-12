@@ -129,6 +129,24 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> DatabaseRea
         self.inner.search_exact(query_vector, top_k)
     }
 
+    pub fn search_candidates(
+        &self,
+        query: &[T],
+        ids: &[NodeId],
+        config: &crate::CandidateSearchConfig,
+    ) -> Result<Vec<crate::CandidateHit>> {
+        self.inner.search_candidates(query, ids, config)
+    }
+
+    pub fn search_grouped_candidates(
+        &self,
+        query: &[T],
+        groups: &[crate::CandidateGroup],
+        config: &crate::CandidateSearchConfig,
+    ) -> Result<Vec<crate::GroupedCandidateHit>> {
+        self.inner.search_grouped_candidates(query, groups, config)
+    }
+
     pub fn search_pelorus(
         &self,
         query: &[T],

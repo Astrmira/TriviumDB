@@ -71,6 +71,23 @@ impl DocumentTextIndex {
         }
     }
 
+    /// 仅在同一事实读视图下发布升级结果。复用旧的独立倒排，不复制语料，
+    /// 也不将旧能力的构建开销计入本次未使用该能力的请求预算。
+    pub fn retain_components(&mut self, previous: Self) {
+        if self.positions.is_none() {
+            self.positions = previous.positions;
+            self.cost.positions = previous.cost.positions;
+        }
+        if self.field_text.is_none() {
+            self.field_text = previous.field_text;
+            self.field_text_bytes = previous.field_text_bytes;
+        }
+        if self.members.is_none() {
+            self.members = previous.members;
+            self.cost.member_values = previous.cost.member_values;
+        }
+    }
+
     pub fn text(&self, level: DocumentSearchLevel) -> &TextIndex {
         match level {
             DocumentSearchLevel::Document => &self.document_text,

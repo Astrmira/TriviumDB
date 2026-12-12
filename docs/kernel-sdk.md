@@ -1,6 +1,6 @@
 # 内核 SDK 与存储内核分层
 
-> 本文定义 `0.9.5` 嵌入式调用的职责、共享所有权、请求失败与关闭边界。实现入口见 [`src/sdk/`](../src/sdk/mod.rs)，变更记录见[版本说明](changes/0.9.5.md)。
+> 本文定义 `0.9.6-beta.1` 嵌入式调用的职责、共享所有权、请求失败与关闭边界。实现入口见 [`src/sdk/`](../src/sdk/mod.rs)，变更记录见[版本说明](changes/0.9.6-beta.1.md)。
 
 ---
 
@@ -20,6 +20,8 @@
 ---
 
 ## 职责与依赖
+
+指定候选精确检索由宿主选定业务版本及片段 ID，SDK 负责输入转换和请求借用。`index::exact` 在同一读视图内校验候选、申请工作区、按节点去重评分并决定每组胜者。TQL 的 `CANDIDATES` 来源把命名图成员限制应用到评分前，并按实际读取的向量计量。分组随请求释放，磁盘格式保持不变。调用示例见[指定候选精确检索](api-reference.md#指定候选精确检索)。
 
 QuIVer 冷向量编码位于 Core 的 `index::quiver::cold`，维护版本化行布局、中心化 INT8／INT4、查询表示、字节校验及标量／SIMD 评分。`index::quiver::runtime` 维护 SM 导航、压缩行与共享中心租约、LRU/Pending 缓存、候选预取及驻留转换，`storage::quiver_cold` 与 `storage::quiver_io` 管理流式发布、来源绑定、代际句柄、异步 Direct I/O、排空和暂存回收。`database::quiver_runtime` 计算数据库来源身份，并在 checkpoint 后刷新启用的派生代际。SDK 的 `quiver` 模块转换 JSON 与字符串 ID，Python／Node 复用请求借用和结构化错误。数据库关闭复用现有操作排空和存储释放路径，中心、Reader 缓冲及 I/O 线程分别在内核与共享 Runtime 中准入。当前接口及使用条件见 [QuIVer SSD Reader](quiver.md#ssd-索引制品与-reader)。
 
@@ -193,6 +195,10 @@ Console 在 Core 解析请求信封和命令种类，派生同一上下文。SDK
 ---
 
 ## 类型化绑定与包装对象
+
+Python 通过 `db.transaction()` 创建事务，通过 `db.get(id)`、`db.search(...)` 等方法取得结果。直接调用 `Transaction()`、`NodeView()` 或 `SearchHit()` 会引发 `TypeError`。`db.dtype`、`node.vector`、`hit.score` 等原生属性只供读取，重新赋值会引发 `AttributeError`。需要更新已存向量时调用 `db.update_vector(vector, id)`。
+
+`EdgeDirection` 等类型别名只在 Python 存根中提供。使用这些别名时，在 `if TYPE_CHECKING:` 中导入，并使用字符串注解或延迟求值的注解。
 
 Rust 的 `RequestContext::run` 建立当前线程的同步调用作用域。`DatabaseReader::with_request_context` 和 `DatabaseWriter::with_request_context` 向闭包提供原门面，方法调用继续经过 Core 的准入、权限与提交检查。SDK 借用 Guard 在创建线程退出，请求控制句柄可克隆传递到工作线程。
 

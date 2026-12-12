@@ -1,6 +1,6 @@
 # TriviumDB 最佳实践
 
-> 本文介绍 TriviumDB `0.9.5` 的项目集成、数据建模、检索配置和资源管理。版本记录见[变更说明](changes/0.9.5.md)。
+> 本文介绍 TriviumDB `0.9.6-beta.1` 的项目集成、数据建模、检索配置和资源管理。版本记录见[变更说明](changes/0.9.6-beta.1.md)。
 
 ---
 
@@ -30,7 +30,7 @@
 
 TriviumDB 核心使用 Rust 编写，Python 和 Node.js 用户可安装对应平台的预编译扩展包。
 
-> **安装提醒**：请先确认发布制品覆盖当前平台；从源码构建时需配置 Rust 及对应语言工具链。
+> **安装提醒**　本页使用公开测试版，PyPI 版本为 `0.9.6b1`，npm 通道为 `beta`。请先确认预编译包覆盖当前平台。从源码构建时需配置 Rust 及对应语言工具链。
 
 ### Node.js / TypeScript 环境搭建
 
@@ -38,7 +38,7 @@ NPM 包内部自带 `triviumdb.d.ts` 提供全量的 TS 类型注解，支持主
 
 ```bash
 # 推荐使用 NPM 或者 PNPM 一键提包：
-npm install triviumdb@0.9.5
+npm install triviumdb@0.9.6-beta.1
 
 # 验证安装
 node -e "console.log(require('triviumdb').TriviumDB.name)"
@@ -50,10 +50,10 @@ node -e "console.log(require('triviumdb').TriviumDB.name)"
 
 ```bash
 # 使用 uv 安装到启用 GIL 的 CPython 3.9–3.15 环境
-uv pip install "triviumdb==0.9.5"
+uv pip install "triviumdb==0.9.6b1"
 
 # 或者传统 pip
-pip install "triviumdb==0.9.5"
+pip install "triviumdb==0.9.6b1"
 
 # 验证安装
 python -c "import triviumdb; print('OK')"
@@ -61,17 +61,17 @@ python -c "import triviumdb; print('OK')"
 
 ### Rust 项目集成（原生模式）
 
-通过 `cargo add` 引入 0.9.5 正式版。
+用 `=` 固定到本页使用的 Beta 版本，避免后续解析到其他版本。
 
 ```bash
-cargo add triviumdb@0.9.5
+cargo add triviumdb@=0.9.6-beta.1
 ```
 
 在 `Cargo.toml` 中也会自动生成如下配置：
 
 ```toml
 [dependencies]
-triviumdb = "=0.9.5"
+triviumdb = "=0.9.6-beta.1"
 ```
 
 ### 30 秒入门模板
@@ -264,6 +264,7 @@ db.link(relation, skill_node, label="rel_dst", weight=1.0)
 | “从 A 沿指定关系能否到达 B，最短路径是什么” | `reachable()` 或 TQL `SEARCH ... EXPAND` |
 | “从语义锚点联想到相关邻居，并让边权影响 score” | `search_advanced()` 的 SA-PPR 扩散 |
 | “只在满足图模式的文档中寻找最相似对象” | `search_graph_first()` 或 TQL `MATCH ... RANK` |
+| 已有有效片段 ID，要求每条记忆最多占一个名额 | [指定候选精确检索](api-reference.md#指定候选精确检索)的 `search_grouped_candidates()` 或 TQL `CANDIDATES` |
 
 为 Reachability 设置符合业务上限的 `max_visited_nodes`，不要用极大值掩盖图建模问题。GraphFirst 的 anchor 集合应由高选择性的 label、属性或路径模式产生；显式 `ORDER BY` 会覆盖 RANK 的向量顺序，只有确实需要业务字段二次排序时才添加。
 
@@ -906,43 +907,11 @@ for stage, ms in ctx.timings.items():
 
 当内置召回或重排序无法满足性能需求时，用 C/C++ 编写高性能计算模块。
 
-**C++ 插件编写模板**：
-
-```cpp
-// my_plugin.cpp
-#include <cstdint>
-
-// 导出符号：自定义重排序（按业务逻辑调整分数）
-extern "C" void trivium_rerank(
-    uint64_t* ids,      // 节点 ID 数组
-    float* scores,      // 对应分数数组
-    uint32_t count      // 结果数量
-) {
-    for (uint32_t i = 0; i < count; ++i) {
-        // 示例：对特定 ID 范围的节点进行加权
-        if (ids[i] >= 1000 && ids[i] <= 2000) {
-            scores[i] *= 1.5f;  // VIP 节点提权
-        }
-    }
-}
-```
-
-**编译与加载**：
-
-```bash
-# Linux
-g++ -shared -fPIC -O2 -o libmy_plugin.so my_plugin.cpp
-
-# macOS
-clang++ -shared -fPIC -O2 -o libmy_plugin.dylib my_plugin.cpp
-
-# Windows (MSVC)
-cl /LD /O2 my_plugin.cpp /Fe:my_plugin.dll
-```
+独立重排入口为 `int trivium_rerank(FfiSearchHit* hits, size_t count)`。每项将节点 ID 和分数放在同一结构中，调整顺序时按完整记录交换。插件定义与编译命令见 [Hook 开发指南](hook-guide.md#方式二cc-ffi-插件开发)。
 
 ```python
 # Python 侧加载
-db.load_ffi_hook("./libmy_plugin.so")
+db.load_ffi_hook("./libmy_reranker.so")
 results = db.search(query_vec, top_k=10)  # 自动经过 C++ 重排序
 
 # 不再需要时及时清除
@@ -951,7 +920,7 @@ db.clear_hook()
 
 ```javascript
 // Node.js 侧加载
-db.loadFfiHook('./libmy_plugin.so')
+db.loadFfiHook('./libmy_reranker.so')
 const results = db.search(queryVec)  // 自动经过 C++ 重排序
 
 // 清除 Hook

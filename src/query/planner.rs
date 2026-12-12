@@ -16,6 +16,7 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AccessPath {
+    Candidates { grouped: bool },
     EmptyResult,
     NamedGraphMembers { graph_ids: Vec<String> },
     PrimaryKey { id: NodeId },
@@ -33,6 +34,7 @@ pub enum AccessPath {
 impl AccessPath {
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Candidates { .. } => "candidates",
             Self::NamedGraphMembers { .. } => "named_graph_members",
             Self::PrimaryKey { .. } => "primary_key",
             Self::PropertyIndex { .. } => "property_index",
@@ -125,46 +127,98 @@ pub(super) fn try_plan_filter<T: VectorType, L>(
     limit: Option<usize>,
     mt: &MemTable<T>,
     page_lease: &mut Option<L>,
-    admit: impl FnMut(usize) -> crate::Result<L>,
+    mut admit: impl FnMut(usize) -> crate::Result<L>,
 ) -> crate::Result<NodeAccessPlan> {
     if let Some(plan) = constant_filter_plan(filter, mt, limit.is_none()) {
         return Ok(plan);
     }
     if let Filter::Eq(field, value) = filter
-        && let Some(candidates) = mt.find_by_property_index_limit(field, value, limit)
+        && let Some(posting) = mt.property_posting(field, value)
     {
-        return Ok(NodeAccessPlan {
-            access_path: AccessPath::PropertyIndex {
+        let count = posting.len().min(limit.unwrap_or(usize::MAX));
+        if count > 0 {
+            *page_lease = Some(admit(count.saturating_mul(size_of::<NodeId>()))?);
+        }
+        let mut ids = Vec::with_capacity(count);
+        ids.extend(posting.ids().take(count));
+        return Ok(index_plan(
+            AccessPath::PropertyIndex {
                 field: field.clone(),
             },
-            estimated_rows: candidates.len(),
-            candidates,
-        });
+            ids,
+        ));
     }
-    if let Some(plan) = composite_range_plan(filter, limit, mt, page_lease, admit)? {
+    if let Some(plan) = composite_range_plan(filter, limit, mt, page_lease, &mut admit)? {
         return Ok(plan);
     }
     if let Some((field, op, inclusive, value)) = ordered_range(filter)
-        && let Some(candidates) = if let Some(limit) =
+        && let Some(ids) = mt
+            .property_indexes()
+            .range_cursor(field, op, inclusive, &value)
+    {
+        let candidates = if let Some(count) =
             limit.filter(|&count| count != usize::MAX && is_single_ordered_range(filter))
         {
-            mt.property_indexes()
-                .range_ids_by_identity(field, op, inclusive, &value, limit)
+            identity_page(ids, count, None, mt, page_lease, &mut admit)?
         } else {
-            mt.find_by_property_range(field, op, inclusive, &value, false, None)
-        }
-    {
-        return Ok(NodeAccessPlan {
-            access_path: AccessPath::OrderedPropertyIndex {
+            collect_candidates(ids, page_lease, &mut admit)?
+        };
+        return Ok(index_plan(
+            AccessPath::OrderedPropertyIndex {
                 field: field.to_owned(),
                 descending: false,
             },
-            estimated_rows: candidates.len(),
             candidates,
-        });
+        ));
     }
     // 保留全部索引路径，只让扫描兜底按需物化，避免先收集整库 ID 再丢弃。
-    Ok(plan_filter_impl(filter, mt, limit.is_none()))
+    plan_filter_impl(filter, mt, limit.is_none(), page_lease, &mut admit)
+}
+
+fn index_plan(access_path: AccessPath, candidates: Vec<NodeId>) -> NodeAccessPlan {
+    NodeAccessPlan {
+        access_path,
+        estimated_rows: candidates.len(),
+        candidates,
+    }
+}
+
+/// 对未知基数的索引游标按实际容量准入。扩容期间旧页和新页必须同时持有额度。
+fn push_candidate<L>(
+    ids: &mut Vec<NodeId>,
+    id: NodeId,
+    lease: &mut Option<L>,
+    admit: &mut impl FnMut(usize) -> crate::Result<L>,
+) -> crate::Result<()> {
+    crate::request::check_current()?;
+    if ids.len() == ids.capacity() {
+        let growth = ids.len().max(1);
+        let next = admit(
+            ids.len()
+                .saturating_add(growth)
+                .saturating_mul(size_of::<NodeId>()),
+        )?;
+        ids.try_reserve_exact(growth).map_err(|_| {
+            crate::TriviumError::CapacityAllocationFailed {
+                reason: "属性候选分配失败 (Property candidate allocation failed)".into(),
+            }
+        })?;
+        *lease = Some(next);
+    }
+    ids.push(id);
+    Ok(())
+}
+
+fn collect_candidates<L>(
+    candidates: impl Iterator<Item = NodeId>,
+    lease: &mut Option<L>,
+    admit: &mut impl FnMut(usize) -> crate::Result<L>,
+) -> crate::Result<Vec<NodeId>> {
+    let mut ids = Vec::new();
+    for id in candidates {
+        push_candidate(&mut ids, id, lease, admit)?;
+    }
+    Ok(ids)
 }
 
 /// 按实体身份选页。复合键中数值等值会合并整数和浮点表示，残余条件在截断前复核。
@@ -197,136 +251,166 @@ fn composite_range_plan<T: VectorType, L>(
     let limit = limit.unwrap_or(usize::MAX);
     let verify =
         limit < mt.node_count() && covered_ranges(filter, &fields[..fields.len() - 1]) != Some(1);
-    let mut page = std::collections::BinaryHeap::new();
-    if limit > 0 {
-        for (_, posting) in postings {
-            for &id in posting {
-                crate::request::check_current()?;
-                if page.len() == limit && page.peek().is_some_and(|&worst| id >= worst) {
-                    continue;
-                }
-                if verify {
-                    let _decode = admit(mt.payload_query_peak(id)?)?;
-                    if !mt
-                        .try_get_payload(id)?
-                        .is_some_and(|payload| filter.matches(&payload))
-                    {
-                        continue;
-                    }
-                }
-                if page.len() == limit {
-                    *page.peek_mut().expect("页面已有候选") = id;
-                    continue;
-                }
-                if page.len() == page.capacity() {
-                    let growth = page.capacity().max(1).min(limit - page.len());
-                    // 扩容可能同时持有新旧缓冲，取得新凭证后再归还旧容量。
-                    let next = admit((page.len() + growth).saturating_mul(size_of::<NodeId>()))?;
-                    page.try_reserve_exact(growth).map_err(|_| {
-                        crate::TriviumError::CapacityAllocationFailed {
-                            reason:
-                                "复合范围候选分配失败 (Composite range candidate allocation failed)"
-                                    .into(),
-                        }
-                    })?;
-                    *page_lease = Some(next);
-                }
-                page.push(id);
-            }
-        }
-    }
-    Ok(Some(NodeAccessPlan {
-        access_path: AccessPath::CompositePropertyIndex {
+    let candidates = identity_page(
+        postings.flat_map(|(_, posting)| posting.iter().copied()),
+        limit,
+        verify.then_some(filter),
+        mt,
+        page_lease,
+        &mut admit,
+    )?;
+    Ok(Some(index_plan(
+        AccessPath::CompositePropertyIndex {
             fields: fields.to_vec(),
         },
-        estimated_rows: page.len(),
-        candidates: page.into_sorted_vec(),
-    }))
+        candidates,
+    )))
+}
+
+/// 范围按键访问，无显式排序的分页按实体 ID 取最小值。单列与复合索引使用相同的容量准入。
+fn identity_page<T: VectorType, L>(
+    ids: impl Iterator<Item = NodeId>,
+    limit: usize,
+    residual: Option<&Filter>,
+    mt: &MemTable<T>,
+    page_lease: &mut Option<L>,
+    admit: &mut impl FnMut(usize) -> crate::Result<L>,
+) -> crate::Result<Vec<NodeId>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut page = std::collections::BinaryHeap::new();
+    for id in ids {
+        crate::request::check_current()?;
+        if page.len() == limit && page.peek().is_some_and(|&worst| id >= worst) {
+            continue;
+        }
+        if let Some(filter) = residual {
+            let _decode = admit(mt.payload_query_peak(id)?)?;
+            if !mt
+                .try_get_payload(id)?
+                .is_some_and(|payload| filter.matches(&payload))
+            {
+                continue;
+            }
+        }
+        if page.len() == limit {
+            *page.peek_mut().expect("非空页面已有候选") = id;
+            continue;
+        }
+        if page.len() == page.capacity() {
+            let growth = page.capacity().max(1).min(limit - page.len());
+            // 扩容可能同时持有新旧缓冲，取得新凭证后再归还旧容量。
+            let next = admit((page.len() + growth).saturating_mul(size_of::<NodeId>()))?;
+            page.try_reserve_exact(growth).map_err(|_| {
+                crate::TriviumError::CapacityAllocationFailed {
+                    reason: "范围候选分配失败 (Range candidate allocation failed)".into(),
+                }
+            })?;
+            *page_lease = Some(next);
+        }
+        page.push(id);
+    }
+    Ok(page.into_sorted_vec())
 }
 
 pub fn plan_filter<T: VectorType>(filter: &Filter, mt: &MemTable<T>) -> NodeAccessPlan {
     plan_filter_with_limit(filter, None, mt)
 }
 
-fn plan_filter_impl<T: VectorType>(
+fn plan_filter_impl<T: VectorType, L>(
     filter: &Filter,
     mt: &MemTable<T>,
     materialize_scan: bool,
-) -> NodeAccessPlan {
+    page_lease: &mut Option<L>,
+    admit: &mut impl FnMut(usize) -> crate::Result<L>,
+) -> crate::Result<NodeAccessPlan> {
+    let indexes = mt.property_indexes();
     if let Filter::Contains(field, needle) = filter
-        && let Ok(Some(candidates)) = mt.find_by_ngram_property_index(field, needle)
+        && let Ok(Some(ids)) = indexes.ngram_candidates(field, needle)
     {
-        return NodeAccessPlan {
-            access_path: AccessPath::NgramPropertyIndex {
+        return Ok(index_plan(
+            AccessPath::NgramPropertyIndex {
                 field: field.clone(),
             },
-            estimated_rows: candidates.len(),
-            candidates,
-        };
+            collect_candidates(ids, page_lease, admit)?,
+        ));
     }
     let equalities = filter_equalities(filter);
-    if let Some((fields, candidates)) = mt.find_by_composite_property_index(&equalities) {
-        return NodeAccessPlan {
-            access_path: AccessPath::CompositePropertyIndex { fields },
-            estimated_rows: candidates.len(),
+    let mut candidates = Vec::new();
+    if let Some(fields) = indexes.visit_composite_ids(&equalities, |id| {
+        push_candidate(&mut candidates, id, page_lease, admit)
+    })? {
+        candidates.sort_unstable();
+        candidates.dedup();
+        return Ok(index_plan(
+            AccessPath::CompositePropertyIndex { fields },
             candidates,
-        };
+        ));
     }
 
-    if let Some((fields, candidates)) = bitmap_filter_candidates(filter, mt) {
-        return NodeAccessPlan {
-            access_path: AccessPath::BitmapPropertyIndex { fields },
-            estimated_rows: candidates.len(),
-            candidates,
-        };
+    let mut fields = std::collections::BTreeSet::new();
+    let mut cursors = Vec::new();
+    if let Some(expression) = bitmap::Expression::compile(filter, mt, &mut |field| {
+        cursors.push(admit(
+            size_of::<roaring::treemap::Iter<'_>>().saturating_add(256),
+        )?);
+        fields.insert(field.to_owned());
+        Ok::<_, crate::TriviumError>(())
+    })? {
+        return Ok(index_plan(
+            AccessPath::BitmapPropertyIndex {
+                fields: fields.into_iter().collect(),
+            },
+            collect_candidates(expression.ids(mt), page_lease, admit)?,
+        ));
     }
+    drop(cursors);
 
-    let indexed = indexed_equalities(filter, mt);
+    // 等值与其他条件混合时，借用倒排表并从最小集合驱动求交，不复制各列的完整列表。
+    let mut indexed = equalities
+        .iter()
+        .filter_map(|(field, value)| {
+            use crate::index::property::PropertyPosting;
+            let bitmap = indexes.bitmap_posting(field, value);
+            let posting = mt.property_posting(field, value).or_else(|| {
+                bitmap.map(|ids| ids.map_or(PropertyPosting::Heap(&[]), PropertyPosting::Bitmap))
+            })?;
+            Some((field, posting, bitmap.is_some()))
+        })
+        .collect::<Vec<_>>();
     if !indexed.is_empty() {
-        let indexed_equalities = indexed
+        let all_bitmap = indexed.iter().all(|(_, _, bitmap)| *bitmap);
+        let mut fields = indexed
             .iter()
-            .map(|(field, value, _)| (field.clone(), value.clone()))
+            .map(|(field, _, _)| (*field).clone())
             .collect::<Vec<_>>();
-        if let Some(candidates) = mt.find_by_bitmap_intersection(&indexed_equalities) {
-            return NodeAccessPlan {
-                access_path: AccessPath::BitmapPropertyIndex {
-                    fields: indexed_equalities
-                        .iter()
-                        .map(|(field, _)| field.clone())
-                        .collect(),
-                },
-                estimated_rows: candidates.len(),
-                candidates,
-            };
-        }
-        let mut sorted = indexed;
-        sorted.sort_by(|left, right| {
-            left.2
-                .len()
-                .cmp(&right.2.len())
-                .then_with(|| left.0.cmp(&right.0))
-        });
-        let fields: Vec<String> = sorted.iter().map(|(field, _, _)| field.clone()).collect();
-        let candidates = if sorted.len() == 1 {
-            sorted[0].2.clone()
-        } else {
-            intersect_sorted(sorted.iter().map(|(_, _, ids)| ids.as_slice()))
-        };
-        let access_path = if fields.len() == 1 {
+        indexed.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.0.cmp(b.0)));
+        let access_path = if all_bitmap {
+            AccessPath::BitmapPropertyIndex { fields }
+        } else if fields.len() == 1 {
             AccessPath::PropertyIndex {
-                field: fields[0].clone(),
+                field: fields.remove(0),
             }
         } else {
-            AccessPath::PropertyIndexIntersection { fields }
+            AccessPath::PropertyIndexIntersection {
+                fields: indexed
+                    .iter()
+                    .map(|(field, _, _)| (*field).clone())
+                    .collect(),
+            }
         };
-        return NodeAccessPlan {
-            estimated_rows: candidates.len(),
+        let ids = indexed[0].1.ids().filter(|&id| {
+            indexed[1..]
+                .iter()
+                .all(|(_, posting, _)| posting.contains(id))
+        });
+        return Ok(index_plan(
             access_path,
-            candidates,
-        };
+            collect_candidates(ids, page_lease, admit)?,
+        ));
     }
-
-    NodeAccessPlan {
+    Ok(NodeAccessPlan {
         access_path: if materialize_scan {
             AccessPath::ColdPayloadScan
         } else {
@@ -338,7 +422,7 @@ fn plan_filter_impl<T: VectorType>(
         } else {
             Vec::new()
         },
-    }
+    })
 }
 
 pub fn plan_match<T: VectorType>(
@@ -601,79 +685,12 @@ fn constant_filter(filter: &Filter) -> Option<bool> {
 #[path = "bitmap_candidates.rs"]
 pub(crate) mod bitmap;
 
-fn bitmap_filter_candidates<T: VectorType>(
-    filter: &Filter,
-    mt: &MemTable<T>,
-) -> Option<(Vec<String>, Vec<NodeId>)> {
-    let mut fields = std::collections::BTreeSet::new();
-    let expression = bitmap::Expression::compile(filter, mt, &mut |field| {
-        fields.insert(field.to_owned());
-        Ok::<_, std::convert::Infallible>(())
-    })
-    .expect("独立规划使用无误差的字段收集器")?;
-    Some((fields.into_iter().collect(), expression.ids(mt).collect()))
-}
-
 fn filter_equalities(filter: &Filter) -> Vec<(String, serde_json::Value)> {
     match filter {
         Filter::Eq(field, value) => vec![(field.clone(), value.clone())],
         Filter::And(filters) => filters.iter().flat_map(filter_equalities).collect(),
         _ => Vec::new(),
     }
-}
-
-fn indexed_equalities<T: VectorType>(
-    filter: &Filter,
-    mt: &MemTable<T>,
-) -> Vec<(String, serde_json::Value, Vec<NodeId>)> {
-    match filter {
-        Filter::Eq(field, value) => mt
-            .find_by_property_index(field, value)
-            .or_else(|| mt.find_by_bitmap_property_index(field, value))
-            .map(|ids| vec![(field.clone(), value.clone(), ids.to_vec())])
-            .unwrap_or_default(),
-        Filter::And(filters) => filters
-            .iter()
-            .filter_map(|filter| {
-                if let Filter::Eq(field, value) = filter {
-                    return mt
-                        .find_by_property_index(field, value)
-                        .or_else(|| mt.find_by_bitmap_property_index(field, value))
-                        .map(|ids| (field.clone(), value.clone(), ids));
-                }
-                None
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn intersect_sorted<'a>(sets: impl Iterator<Item = &'a [NodeId]>) -> Vec<NodeId> {
-    let mut sets = sets;
-    let Some(first) = sets.next() else {
-        return Vec::new();
-    };
-    let mut result = first.to_vec();
-    for set in sets {
-        let mut intersection = Vec::with_capacity(result.len().min(set.len()));
-        let (mut left, mut right) = (0usize, 0usize);
-        while left < result.len() && right < set.len() {
-            match result[left].cmp(&set[right]) {
-                std::cmp::Ordering::Less => left += 1,
-                std::cmp::Ordering::Greater => right += 1,
-                std::cmp::Ordering::Equal => {
-                    intersection.push(result[left]);
-                    left += 1;
-                    right += 1;
-                }
-            }
-        }
-        result = intersection;
-        if result.is_empty() {
-            break;
-        }
-    }
-    result
 }
 
 fn label_candidates<T: VectorType>(edge: &TqlEdgePattern, mt: &MemTable<T>) -> Vec<NodeId> {
@@ -721,6 +738,7 @@ fn reverse_pattern(pattern: &TqlPattern) -> TqlPattern {
 
 fn access_path_key(path: &AccessPath) -> (u8, String) {
     match path {
+        AccessPath::Candidates { grouped } => (0, grouped.to_string()),
         AccessPath::NamedGraphMembers { graph_ids } => (7, graph_ids.join("\0")),
         AccessPath::PrimaryKey { id } => (0, id.to_string()),
         AccessPath::PropertyIndex { field } => (1, field.clone()),
