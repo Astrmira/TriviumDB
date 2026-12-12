@@ -1,6 +1,6 @@
 # TriviumDB 最佳实践
 
-> 本文介绍 TriviumDB `0.9.5` 的项目集成、数据建模、检索配置和资源管理。版本记录见[变更说明](changes/0.9.5.md)。
+> 本文介绍 TriviumDB `0.9.6-beta.1` 的项目集成、数据建模、检索配置和资源管理。版本记录见[变更说明](changes/0.9.6-beta.1.md)。
 
 ---
 
@@ -30,7 +30,7 @@
 
 TriviumDB 核心使用 Rust 编写，Python 和 Node.js 用户可安装对应平台的预编译扩展包。
 
-> **安装提醒**：请先确认发布制品覆盖当前平台；从源码构建时需配置 Rust 及对应语言工具链。
+> **安装提醒**　本页使用公开测试版，PyPI 版本为 `0.9.6b1`，npm 通道为 `beta`。请先确认预编译包覆盖当前平台。从源码构建时需配置 Rust 及对应语言工具链。
 
 ### Node.js / TypeScript 环境搭建
 
@@ -38,7 +38,7 @@ NPM 包内部自带 `triviumdb.d.ts` 提供全量的 TS 类型注解，支持主
 
 ```bash
 # 推荐使用 NPM 或者 PNPM 一键提包：
-npm install triviumdb@0.9.5
+npm install triviumdb@0.9.6-beta.1
 
 # 验证安装
 node -e "console.log(require('triviumdb').TriviumDB.name)"
@@ -50,10 +50,10 @@ node -e "console.log(require('triviumdb').TriviumDB.name)"
 
 ```bash
 # 使用 uv 安装到启用 GIL 的 CPython 3.9–3.15 环境
-uv pip install "triviumdb==0.9.5"
+uv pip install "triviumdb==0.9.6b1"
 
 # 或者传统 pip
-pip install "triviumdb==0.9.5"
+pip install "triviumdb==0.9.6b1"
 
 # 验证安装
 python -c "import triviumdb; print('OK')"
@@ -61,17 +61,17 @@ python -c "import triviumdb; print('OK')"
 
 ### Rust 项目集成（原生模式）
 
-通过 `cargo add` 引入 0.9.5 正式版。
+用 `=` 固定到本页使用的 Beta 版本，避免后续解析到其他版本。
 
 ```bash
-cargo add triviumdb@0.9.5
+cargo add triviumdb@=0.9.6-beta.1
 ```
 
 在 `Cargo.toml` 中也会自动生成如下配置：
 
 ```toml
 [dependencies]
-triviumdb = "=0.9.5"
+triviumdb = "=0.9.6-beta.1"
 ```
 
 ### 30 秒入门模板

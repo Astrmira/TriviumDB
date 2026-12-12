@@ -1,6 +1,6 @@
 # TriviumDB 支持特性详解
 
-> 本文介绍 TriviumDB `0.9.5` 的能力与适用条件。完整内容见[中英文版本说明](changes/0.9.5.md)，后续开发见[未发布说明](changes/unreleased.md)。
+> 本文介绍 TriviumDB `0.9.6-beta.1` 的能力与适用条件。完整内容见[中英文版本说明](changes/0.9.6-beta.1.md)，后续开发见[未发布说明](changes/unreleased.md)。
 
 ---
 
@@ -27,6 +27,7 @@
 
 ## 当前能力快照
 
+- **指定候选精确检索**　应用可传入已筛选的节点 ID，或按记忆、文档等业务 ID 分组。每组先选出得分最高的片段，再取前 K 组。共享片段在一次请求中只评分一次。见[三端 API](api-reference.md#指定候选精确检索) 和 [TQL `CANDIDATES`](tql-reference.md#candidates--指定候选精确检索)。
 - **QuIVer 压缩运行时**　中心化 INT8／INT4 和既有 INT8 编码支持 FP32／INT8／INT4 查询，可选择 Hot／SSD 驻留、字节缓存及普通 ANN 压缩重排。数据库 Reader 共享主路由，批量预取与评分 SIMD 独立派发，提供实际对齐、窗口复用和关闭排空。资源和接口见 [QuIVer](quiver.md#数据库与-sdk-入口)。
 - **Pelorus 双曲检索**　固定曲率 Poincaré 球模型可按测地距离做近邻或精确查询。普通向量 ANN 默认使用 QuIVer。Pelorus 可用于文档向量、命名图和 TQL，精排支持 Hot、Mmap 与 SSD 驻留。配置与示例见 [Pelorus](pelorus.md)。
 - **文档解析与发布**　纯文本、Markdown、HTML、JSON／JSONL 自动解析，外部解析结果接入、来源回映射及可恢复的分批候选发布。契约见[文档接入](document-ingestion.md)。

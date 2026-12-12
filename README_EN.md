@@ -30,7 +30,7 @@
 
 [**中文文档**](README.md) | **English**
 
-The **0.9.5** stable release fixes mmap vector saves and flushes, multi-stage TQL ranking and graph scoping. It reduces memory use in ordered and composite indexes and improves migration diagnostics for older volumes. See the [bilingual release notes](docs/changes/0.9.5.md) for installation, compatibility and upgrade instructions.
+The **0.9.6-beta.1 prerelease** adds [exact candidate search](docs/api-reference.md#指定候选精确检索). Group passages by memory or document to select the best passage per group before taking the top K groups. This release also fixes multi-stage TQL ranking, recovery of staged uploads and payload association in FFI callbacks. See the [bilingual release notes](docs/changes/0.9.6-beta.1.md).
 
 The [SDK contract inventory](docs/sdk-contract.md) describes supported interfaces. **If your deployment uses a 0.8.9 data volume, complete the [one-time migration](docs/migration.md#构建与执行) before switching images.**
 
@@ -232,13 +232,13 @@ maturin develop --features python
 Recommended: use the blazing-fast [uv](https://github.com/astral-sh/uv) (millisecond install):
 
 ```bash
-uv pip install "triviumdb==0.9.5"
+uv pip install "triviumdb==0.9.6b1"
 ```
 
 Or traditional pip:
 
 ```bash
-pip install "triviumdb==0.9.5"
+pip install "triviumdb==0.9.6b1"
 ```
 
 ### 🌐 Node.js / Frontend Users
@@ -246,9 +246,9 @@ pip install "triviumdb==0.9.5"
 Cross-platform package includes pre-compiled `*.node` native extensions with full TypeScript completions:
 
 ```bash
-npm install triviumdb@0.9.5
+npm install triviumdb@0.9.6-beta.1
 # or
-pnpm add triviumdb@0.9.5
+pnpm add triviumdb@0.9.6-beta.1
 ```
 
 ### 🦀 Rust Native Users
@@ -256,12 +256,12 @@ pnpm add triviumdb@0.9.5
 Use as a library dependency:
 
 ```bash
-cargo add triviumdb@0.9.5
+cargo add triviumdb@=0.9.6-beta.1
 ```
 
-Version 0.9.5 opens current-format databases written by 0.9.3 and 0.9.4 directly.
+These examples use `0.9.6-beta.1` (PyPI `0.9.6b1`, npm channel `beta`). You can open current-format databases written by 0.9.3 through 0.9.5 directly. For the stable release, see [0.9.5 installation instructions](docs/changes/0.9.5.md#installation-upgrades-and-verification).
 
-> **Upgrading from 0.8.9**. Stop the service and keep the entire data volume. Databases written by 0.8.9 use format 9. Release 0.9.5 uses format 15. Before switching images, use the target release's migration tool to migrate the old database into a new directory. Point the service at `database.tdb` in that directory and restart. Opening the old database directly returns `TDB_MIGRATION_REQUIRED`. [Migration steps](docs/migration.md#构建与执行)
+> **Upgrading from 0.8.9**. Stop the service and keep the entire data volume. Databases written by 0.8.9 use format 9. Version 0.9.6-beta.1 uses format 15. Before switching images, use the target release's migration tool to migrate the old database into a new directory. Point the service at `database.tdb` in that directory and restart. Opening the old database directly returns `TDB_MIGRATION_REQUIRED`. [Migration steps](docs/migration.md#构建与执行)
 
 To add a management frontend to an embedded application, follow [Console host integration](docs/embedded-console.md) to reuse the same instance and file lock. The existing HTML still needs frontend-owned transport adaptation; the resource bundle declares that requirement and its CDN dependencies.
 

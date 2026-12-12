@@ -1,6 +1,6 @@
 # TQL (Trivium Query Language) 完整参考
 
-> 本文介绍当前源码的 TQL 语法与执行语义，涵盖文档来源、命名图、属性过滤、向量检索和统一查询管线。已发布版本见 [0.9.5 变更说明](changes/0.9.5.md)，后续变更见[未发布记录](changes/unreleased.md)。
+> 本文介绍当前源码的 TQL 语法与执行语义，涵盖文档来源、命名图、属性过滤、向量检索和统一查询管线。本次预发布内容见 [0.9.6-beta.1 变更说明](changes/0.9.6-beta.1.md)，后续变更见[未发布记录](changes/unreleased.md)。
 
 ---
 
