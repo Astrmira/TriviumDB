@@ -20,6 +20,47 @@ fn format_fourteen_container_migrates_with_document_identity_and_confirmed_recei
     check_fixture("pre_externalization_format14", 14);
 }
 
+#[test]
+fn 满额候选与已发布归档可由来源后端导出并由当前内核恢复() {
+    use legacy::database::migration_conversion::{ConversionError, export};
+    use triviumdb::database::inspection::transfer;
+    // 直接调用来源后端，覆盖旧格式共用的归档解码，不修改冻结样本的版本号或校验和。
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("source.tdb");
+    let path = path.to_str().unwrap();
+    let mut db = Database::<f32>::open(path, 2).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(b"abc"));
+    for id in (1..=129).rev() {
+        let upload_id = format!("00000000-0000-4000-8000-{id:012}");
+        let begin = json!({"operation":"begin_upload","upload":{"upload_id":upload_id,"source_id":"abc","source_revision":"1","parser_id":"plain","content_hash":digest,"root":{"id":id.to_string(),"vector":[1,0]}}});
+        triviumdb::sdk::documents::request(&mut db, &begin.to_string()).unwrap();
+        if id == 129 {
+            let append = json!({"operation":"append_upload","upload_id":upload_id,"batch":{"sequence":0,"content":"abc"}});
+            triviumdb::sdk::documents::request(&mut db, &append.to_string()).unwrap();
+            db.publish_document_upload(&upload_id).unwrap();
+        }
+    }
+    let statuses = db.list_document_uploads(None).unwrap();
+    assert_eq!(statuses.len(), 129);
+    db.close().unwrap();
+    let facts = tempfile::tempdir().unwrap();
+    let memory = 128 * 1024 * 1024;
+    export::<f32>(path, 2, memory, facts.path())
+        .map_err(|error| match error {
+            ConversionError::Source(error) => error.to_string(),
+            ConversionError::Target(error) => error.to_string(),
+        })
+        .unwrap();
+    let target = root.path().join("restored.tdb");
+    let target = target.to_str().unwrap();
+    transfer::restore::<f32>(facts.path(), target, StorageMode::Mmap, memory).unwrap();
+    let mut db = Database::<f32>::open(target, 2).unwrap();
+    assert_eq!(db.list_document_uploads(None).unwrap(), statuses);
+    assert_eq!(db.all_node_ids().unwrap(), [129]);
+    assert_eq!(db.get_document(129).unwrap().unwrap().content, "abc");
+    db.close().unwrap();
+}
+
 fn check_fixture(family: &str, source_format: u16) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")

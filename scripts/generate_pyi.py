@@ -42,8 +42,8 @@ CONSTRUCTIBLE = {"TriviumDB", "ResourceRuntime", "ConsoleSession", "RequestConte
 # Dunders emitted from the method loop (__new__ is handled by the ctor branch).
 KEEP_DUNDERS = ["__len__", "__contains__", "__repr__", "__enter__", "__exit__"]
 
-# getter attributes: {class: {attr: type}} (declared order is emitted order).
-ATTRS = {
+# 原生 getter 没有 setter，按声明顺序生成只读属性。
+READONLY_ATTRS = {
     "SearchHit": {"id": "int", "score": "float", "payload": "Any"},
     "GroupedSearchResult": {"semantic_hits": "list[SearchHit]", "graph_hits": "list[SearchHit]"},
     "Edge": {"target_id": "int", "label": "str", "weight": "float", "metadata": "Any"},
@@ -58,6 +58,7 @@ ATTRS = {
     "QueryRow": {"row": "dict[str, Any]"},
     "HookContext": {"timings": "dict[str, float]", "counts": "dict[str, int]",
                     "custom_data": "dict[str, Any]", "observations": "dict[str, float]", "aborted": "bool"},
+    "RequestContext": {"request_id": "str"},
     "TriviumDB": {"dtype": "str"},
 }
 
@@ -67,7 +68,7 @@ PARAM_TYPES = {
     "options_json": "str", "request_json": "str", "request_id": "str", "session": "ConsoleSession",
     "vector": "Vector", "query_vector": "Vector",
     "vectors": "Sequence[Vector]", "query_vectors": "Sequence[Vector] | memoryview[float] | memoryview[int]",
-    "ids": "Sequence[int]", "anchor_ids": "Sequence[int]",
+    "ids": "Sequence[int]", "anchor_ids": "Sequence[int]", "groups": "Sequence[_CandidateGroup]",
     "runtime": "ResourceRuntime",
     "directory": "str", "source": "str", "destination": "str",
     "maintenance_memory_limit_mb": "int", "timeout_ms": "int",
@@ -82,7 +83,7 @@ PARAM_TYPES = {
 # bulk name→type groups (space-separated names sharing one type)
 for _t, _names in {
     "int": "max_threads max_active_tasks id src dst key depth expand_depth min_depth max_depth max_visited_nodes max_frontier_size "
-           "max_anchor_nodes parallelism additional mb interval_secs min_community_size "
+           "max_anchor_nodes max_candidates parallelism additional mb interval_secs min_community_size "
            "max_iterations dim new_dim memory_limit_mb expected_nodes max_query_rows top_k recall_k rerank_k ann_rerank_limit "
            "max_edges_per_node max_edges max_results seed payload_cache_mb payload_cache_entry_mb",
     "float": "weight min_score teleport_alpha fista_lambda fista_threshold "
@@ -112,6 +113,8 @@ QUALIFIED_PARAM_TYPES = {
     "TriviumDB.search.query_vector": "Vector | memoryview[float] | memoryview[int]",
     "TriviumDB.search_advanced.query_vector": "Vector | memoryview[float] | memoryview[int]",
     "TriviumDB.search_ids.query_vector": "Vector | memoryview[float] | memoryview[int]",
+    "TriviumDB.search_candidates.query_vector": "Vector | memoryview[float] | memoryview[int]",
+    "TriviumDB.search_grouped_candidates.query_vector": "Vector | memoryview[float] | memoryview[int]",
     "TriviumDB.reachable.direction": "ReachabilityDirection",
     "TriviumDB.reachable_detailed.direction": "ReachabilityDirection",
     "TriviumDB.query_subgraph.direction": "ReachabilityDirection",
@@ -148,6 +151,8 @@ for _ret, _quals in {
     "list[SearchHit]": "TriviumDB.search TriviumDB.search_advanced TriviumDB.search_hybrid "
                        "TriviumDB.search_graph_first TriviumDB.search_exact",
     "list[list[SearchHit]]": "TriviumDB.search_batch",
+    "list[_CandidateHit]": "TriviumDB.search_candidates",
+    "list[_GroupedCandidateHit]": "TriviumDB.search_grouped_candidates",
     "list[list[int]]": "TriviumDB.search_ids_batch",
     "list[Edge]": "TriviumDB.get_edges",
     "Edge | None": "TriviumDB.get_edge",
@@ -190,7 +195,7 @@ HEADER = '''\
 
 from collections.abc import Mapping, Sequence
 from inspect import Signature
-from typing import Any, ClassVar, Literal, TypedDict, final
+from typing import Any, ClassVar, Literal, NoReturn, TypedDict, final
 
 Vector = Sequence[float | int]
 DType = Literal["f32", "f16", "u64"]
@@ -200,6 +205,20 @@ MissingIndexPolicy = Literal["fallback", "build_in_memory", "error"]
 RowOverflowPolicy = Literal["throw", "break"]
 EdgeDirection = Literal["out", "in", "both"]
 ReachabilityDirection = Literal["outgoing", "incoming", "both"]
+
+
+class _CandidateGroup(TypedDict):
+    group_id: int
+    ids: Sequence[int]
+
+
+class _CandidateHit(TypedDict):
+    node_id: int
+    score: float
+
+
+class _GroupedCandidateHit(_CandidateHit):
+    group_id: int
 
 
 class _PropertyIndexInfo(TypedDict):
@@ -266,17 +285,17 @@ def class_methods(cls_obj) -> list[str]:
     return sorted(regular) + sorted(dunders, key=KEEP_DUNDERS.index)
 
 
-READONLY_ATTRS = {"RequestContext": {"request_id": "str"}}
-
-
 def render_class(mod, cls: str) -> str:
     obj = getattr(mod, cls)
-    body = [f"    {attr}: {typ}" for attr, typ in ATTRS.get(cls, {}).items()]
+    body = []
     for attr, typ in READONLY_ATTRS.get(cls, {}).items():
         body.extend(["    @property", f"    def {attr}(self) -> {typ}: ..."])
     if cls in CONSTRUCTIBLE:
         body.append("    __signature__: ClassVar[Signature]")
         body.append(render_def(f"{cls}.__new__", "__new__", obj, "cls"))
+    else:
+        # 查询结果与事务只能由内核创建。必填的底类型参数排除所有直接构造调用，兼容 Python 3.9。
+        body.append(f'    def __new__(cls, _factory: NoReturn, /) -> "{cls}": ...')
     for name in class_methods(obj):
         body.append(render_def(f"{cls}.{name}", name, obj.__dict__[name], "self"))
     body = [line for line in body if line] or ["    ..."]

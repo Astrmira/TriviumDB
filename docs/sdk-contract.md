@@ -1,6 +1,6 @@
 # SDK 正式接口清单
 
-> 本文登记应用侧 SDK 的支持范围与兼容边界，作为 `1.0.0-beta.1` SDK 冻结的审查基线。当前交付版本为 `0.9.5`，完整内容见[版本说明](changes/0.9.5.md)。
+> 本文登记应用侧 SDK 的支持范围与兼容边界，作为 `1.0.0-beta.1` SDK 冻结的审查基线。当前预发布版本为 `0.9.6-beta.1`，完整内容见[版本说明](changes/0.9.6-beta.1.md)。
 
 ---
 
@@ -41,6 +41,7 @@
 | 类型化借用 | `DatabaseReader`、`DatabaseWriter`，以及 `sdk::facade` 与 `database::facade` 的兼容导出 | 读写作用域与各自公开方法；事务状态由内核维护 |
 | 节点与默认图 | `NodeId`、`NodeView`、`SearchHit`、`GroupedSearchResult`、`Edge`；`node::Node`、`EdgeDirection` | 可选向量节点、Payload、默认图边及元数据、批量 CRUD |
 | 向量与过滤 | `VectorType` 的 `f32`、`f16`、`u64` 实现，`Filter`，数据库检索方法 | dtype、整数精度、向量校验、过滤、同分排序、精确与 ANN 路由 |
+| 指定候选精确检索 | 根导出 `CandidateSearchConfig`、`CandidateGroup`、`CandidateHit`、`GroupedCandidateHit` | [按 ID 评分和分组 Top-K](api-reference.md#指定候选精确检索)、原始候选上限、阈值与同分顺序 |
 | 事务 | `database::{Transaction, TxBuilder, TxOp}` 与数据库事务方法 | 准备、一次提交、失败完成点、唯一约束、原子批量与条件写入 |
 | 文档 | `document` 中用于数据库方法的请求、结果、范围、引用、预算类型及 `document::parsing` 的解析输入输出；`sdk::documents::request` | 文档解析、发布、分批上传、回映射、分组检索与修订条件 |
 | 命名图 | `named_graph` 中用于数据库方法的身份、写入、作用域、边、预算和结果类型；`sdk::named_graphs::request` | 成员共享、图内独立边、修订与遍历 |

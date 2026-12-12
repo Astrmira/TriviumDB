@@ -5,6 +5,7 @@
 //! 优化过程强调确定性与预算可控：候选按稳定顺序比较，超过 group/expression
 //! 上限时立即剪枝；它是统计感知的成本优化器，而非穷举意义上的全局最优搜索。
 
+use super::planner::{AccessPath, NodeAccessPlan};
 use super::tql_ast::{
     GraphAlgorithmKind, PipelineStage, Predicate, QueryEntry, ReturnClause, ReturnExprKind,
     TqlCompOp, TqlExpr, TqlQuery,
@@ -103,6 +104,7 @@ pub enum PhysicalOperator {
     DocumentExactSearch,
     DocumentAnnSearch,
     ExactVectorSearch,
+    ExactCandidateSearch,
     QuiverVectorSearch,
     PelorusVectorSearch,
     PelorusExactSearch,
@@ -111,6 +113,8 @@ pub enum PhysicalOperator {
     PropertyOrderedLookup,
     PropertyCompositeLookup,
     PropertyBitmapLookup,
+    PropertyNgramLookup,
+    EmptyResult,
     PropertyIndexIntersection,
     GraphFirstSource,
     TextFirstSource,
@@ -318,7 +322,15 @@ pub fn optimize_pipeline_with_profile<T: VectorType>(
     budget: OptimizerBudget,
     profile: bool,
 ) -> CascadesPlan {
-    optimize_pipeline_scoped(query, mt, budget, profile, None)
+    let find = match &query.entry {
+        QueryEntry::Find { filter } => Some(super::planner::plan_filter_with_limit(
+            filter,
+            Some(usize::MAX),
+            mt,
+        )),
+        _ => None,
+    };
+    optimize_pipeline_scoped(query, mt, budget, profile, None, find.as_ref())
 }
 
 pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
@@ -327,6 +339,7 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
     budget: OptimizerBudget,
     profile: bool,
     selected_graph: Option<&crate::storage::memtable::GraphStats>,
+    find: Option<&NodeAccessPlan>,
 ) -> CascadesPlan {
     let total_started = profile.then(Instant::now);
     let requirements = StatsRequirement::for_query(query);
@@ -366,7 +379,7 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
     let mut groups = Vec::new();
     let mut stages = Vec::new();
     let mut status = OptimizationStatus::Complete;
-    let mut exact_rerank_after = BTreeSet::new();
+    let exact_rerank_after = expansion_scores(query);
     let mut input_rows = source_rows(
         query,
         if matches!(
@@ -382,7 +395,10 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
     let mut explored = 0usize;
     let mut pruned = 0usize;
 
-    let source_alt = source_alternative(query, mt, input_rows, selected_graph);
+    if let Some(plan) = find {
+        input_rows = plan.estimated_rows;
+    }
+    let source_alt = source_alternative(query, mt, input_rows, selected_graph, find);
     push_group(
         &mut groups,
         GroupExpression {
@@ -792,10 +808,7 @@ pub(crate) fn optimize_pipeline_scoped<T: VectorType>(
         }
         stages.push(planned_stage);
 
-        if matches!(stage, PipelineStage::Expand(_))
-            && downstream_requires_similarity(query, stage_index + 1)
-        {
-            exact_rerank_after.insert(stage_index);
+        if exact_rerank_after.contains(&stage_index) {
             let rerank = PhysicalAlternative {
                 operator: PhysicalOperator::ExactRerankHeap,
                 estimated_cost: input_rows as f64 * mt.dim() as f64,
@@ -1081,6 +1094,7 @@ fn estimate_source_for(operator: &PhysicalOperator) -> EstimateSource {
         | PhysicalOperator::ScopeProjection
         | PhysicalOperator::RankAlreadyOrdered => EstimateSource::Exact,
         PhysicalOperator::PropertyHashLookup
+        | PhysicalOperator::PropertyNgramLookup
         | PhysicalOperator::PropertyOrderedLookup
         | PhysicalOperator::PropertyCompositeLookup
         | PhysicalOperator::PropertyBitmapLookup
@@ -1107,6 +1121,7 @@ fn estimate_confidence_for(operator: &PhysicalOperator) -> f32 {
 
 fn source_rows(query: &TqlQuery, node_count: usize) -> usize {
     match &query.entry {
+        QueryEntry::Candidates { request } => super::tql_candidates::estimate(request).rows,
         QueryEntry::Documents { request } => request
             .value()
             .ok()
@@ -1145,77 +1160,107 @@ fn pages(bytes: usize) -> usize {
     bytes.div_ceil(4096)
 }
 
-fn downstream_requires_similarity(query: &TqlQuery, start: usize) -> bool {
-    let stages = &query.pipeline[start..];
-    let stop = stages
-        .iter()
-        .position(|stage| matches!(stage, PipelineStage::Rank(_) | PipelineStage::Expand(_)));
-    stages[..stop.unwrap_or(stages.len())]
-        .iter()
-        .any(|stage| match stage {
-            PipelineStage::With(with) => with
-                .items
-                .iter()
-                .any(|item| expr_has_similarity(&item.expr)),
-            PipelineStage::Filter(predicate) => predicate_has_similarity(predicate),
-            PipelineStage::Rank(_) => false,
-            PipelineStage::Expand(_)
-            | PipelineStage::GraphAlgorithm(_)
-            | PipelineStage::Diversify(_)
-            | PipelineStage::Residual(_)
-            | PipelineStage::Topics(_)
-            | PipelineStage::SaPpr(_)
-            | PipelineStage::AllPaths(_)
-            | PipelineStage::ShortestPaths(_)
-            | PipelineStage::WeightedPaths(_)
-            | PipelineStage::YenPaths(_)
-            | PipelineStage::NodeSimilarity(_)
-            | PipelineStage::SetCombine(_)
-            | PipelineStage::Iterate(_) => false,
-        })
-        || stop.is_none()
-            && (query
-                .order_by
-                .iter()
-                .any(|order| expr_has_similarity(&order.expr))
-                || matches!(&query.returns, ReturnClause::Expressions(items) if items.iter().any(|item| match &item.kind {
-                    ReturnExprKind::Scalar(expr) => expr_has_similarity(expr),
-                    ReturnExprKind::Aggregate(_, inner) => return_kind_has_similarity(inner),
-                    _ => false,
-                })))
-}
-
-fn return_kind_has_similarity(kind: &ReturnExprKind) -> bool {
-    match kind {
-        ReturnExprKind::Scalar(expr) => expr_has_similarity(expr),
-        ReturnExprKind::Aggregate(_, inner) => return_kind_has_similarity(inner),
-        _ => false,
-    }
-}
-
-fn expr_has_similarity(expr: &TqlExpr) -> bool {
-    match expr {
-        TqlExpr::Similarity { .. } => true,
-        TqlExpr::Binary { left, right, .. } => {
-            expr_has_similarity(left) || expr_has_similarity(right)
+/// 从消费表达式向前追踪分数的产生位置。WITH 同时重命名所有节点，
+/// RANK 只替换指定绑定的分数，新的 EXPAND 不会覆盖上一个绑定。
+fn expansion_scores(query: &TqlQuery) -> BTreeSet<usize> {
+    fn expr<'a>(value: &'a TqlExpr, projected: bool, need: &mut BTreeSet<&'a str>) {
+        match value {
+            TqlExpr::Similarity { var } => {
+                need.insert(var);
+            }
+            TqlExpr::Variable(var) if projected => {
+                need.insert(var);
+            }
+            TqlExpr::Binary { left, right, .. } => {
+                expr(left, false, need);
+                expr(right, false, need);
+            }
+            TqlExpr::Coalesce(values) => {
+                for value in values {
+                    expr(value, projected, need);
+                }
+            }
+            TqlExpr::IsNull { expr: value, .. } => expr(value, false, need),
+            _ => {}
         }
-        TqlExpr::Coalesce(values) => values.iter().any(expr_has_similarity),
-        TqlExpr::IsNull { expr, .. } => expr_has_similarity(expr),
-        _ => false,
     }
-}
-
-fn predicate_has_similarity(predicate: &Predicate) -> bool {
-    match predicate {
-        Predicate::Compare { left, right, .. } => {
-            expr_has_similarity(left) || expr_has_similarity(right)
+    fn predicate<'a>(value: &'a Predicate, need: &mut BTreeSet<&'a str>) {
+        match value {
+            Predicate::Compare { left, right, .. } => {
+                expr(left, false, need);
+                expr(right, false, need);
+            }
+            Predicate::And(left, right) | Predicate::Or(left, right) => {
+                predicate(left, need);
+                predicate(right, need);
+            }
+            Predicate::Not(inner) => predicate(inner, need),
+            Predicate::DocFilter { .. } => {}
         }
-        Predicate::And(left, right) | Predicate::Or(left, right) => {
-            predicate_has_similarity(left) || predicate_has_similarity(right)
-        }
-        Predicate::Not(inner) => predicate_has_similarity(inner),
-        Predicate::DocFilter { .. } => false,
     }
+    let mut need = BTreeSet::new();
+    for order in &query.order_by {
+        expr(&order.expr, false, &mut need);
+    }
+    if let ReturnClause::Expressions(items) = &query.returns {
+        // ORDER BY 中的节点别名在投影后解析，RETURN 各列则读取同一个输入作用域。
+        let mut ordered = std::mem::take(&mut need);
+        for item in items {
+            let projected = !ordered.is_empty()
+                && ordered.remove(super::tql_executor::return_column_name(item).as_str());
+            let mut kind = &item.kind;
+            while let ReturnExprKind::Aggregate(_, inner) = kind {
+                kind = inner;
+            }
+            match kind {
+                ReturnExprKind::Scalar(value) => expr(value, projected, &mut need),
+                ReturnExprKind::Var(var) if projected => {
+                    need.insert(var);
+                }
+                _ => {}
+            }
+        }
+        need.extend(ordered);
+    }
+    let mut stages = BTreeSet::new();
+    for (index, stage) in query.pipeline.iter().enumerate().rev() {
+        match stage {
+            PipelineStage::With(with) => {
+                let projected = std::mem::take(&mut need);
+                for item in &with.items {
+                    expr(
+                        &item.expr,
+                        projected.contains(item.alias.as_str()),
+                        &mut need,
+                    );
+                }
+            }
+            PipelineStage::Filter(value) => predicate(value, &mut need),
+            PipelineStage::Rank(rank) => {
+                if matches!(
+                    query.entry,
+                    QueryEntry::Search { .. }
+                        | QueryEntry::Candidates { .. }
+                        | QueryEntry::Pelorus { .. }
+                        | QueryEntry::Documents { .. }
+                ) {
+                    need.remove(rank.var.as_str());
+                } else {
+                    // 无检索向量时，显式排名只为目标绑定提供分数，其他未评分绑定仍返回空值。
+                    need.clear();
+                }
+            }
+            _ => {
+                if let Some(name) = stage.node_output()
+                    && need.remove(name)
+                    && matches!(stage, PipelineStage::Expand(_))
+                {
+                    stages.insert(index);
+                }
+            }
+        }
+    }
+    stages
 }
 
 fn predicate_is_property_only(predicate: &Predicate) -> bool {
@@ -1379,6 +1424,7 @@ fn source_alternative<T: VectorType>(
     mt: &MemTable<T>,
     rows: usize,
     selected_graph: Option<&crate::storage::memtable::GraphStats>,
+    find: Option<&NodeAccessPlan>,
 ) -> PhysicalAlternative {
     let operator = match &query.entry {
         QueryEntry::Match { .. } | QueryEntry::OptionalMatch { .. } if selected_graph.is_some() => {
@@ -1412,6 +1458,7 @@ fn source_alternative<T: VectorType>(
         }
         QueryEntry::Search { .. } if mt.quiver().is_some() => PhysicalOperator::QuiverVectorSearch,
         QueryEntry::Search { .. } => PhysicalOperator::ExactVectorSearch,
+        QueryEntry::Candidates { .. } => PhysicalOperator::ExactCandidateSearch,
         QueryEntry::Pelorus { request } => {
             let exact = crate::query::tql_pelorus::parse(request)
                 .is_ok_and(|request| request.options.exact);
@@ -1426,10 +1473,20 @@ fn source_alternative<T: VectorType>(
                 PhysicalOperator::PelorusExactSearch
             }
         }
-        QueryEntry::Find { filter } => match filter {
-            crate::filter::Filter::Eq(field, _) if mt.has_property_index(field) => {
-                PhysicalOperator::PropertyHashLookup
+        QueryEntry::Find { .. } => match find.map(|plan| &plan.access_path) {
+            Some(AccessPath::PropertyIndex { .. }) => PhysicalOperator::PropertyHashLookup,
+            Some(AccessPath::OrderedPropertyIndex { .. }) => {
+                PhysicalOperator::PropertyOrderedLookup
             }
+            Some(AccessPath::CompositePropertyIndex { .. }) => {
+                PhysicalOperator::PropertyCompositeLookup
+            }
+            Some(AccessPath::BitmapPropertyIndex { .. }) => PhysicalOperator::PropertyBitmapLookup,
+            Some(AccessPath::NgramPropertyIndex { .. }) => PhysicalOperator::PropertyNgramLookup,
+            Some(AccessPath::PropertyIndexIntersection { .. }) => {
+                PhysicalOperator::PropertyIndexIntersection
+            }
+            Some(AccessPath::EmptyResult) => PhysicalOperator::EmptyResult,
             _ => PhysicalOperator::NodeScan,
         },
         QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern }
@@ -1455,6 +1512,10 @@ fn source_alternative<T: VectorType>(
         PhysicalOperator::TextFirstSource | PhysicalOperator::DocumentTextSearch
     );
     let named_graph_source = operator == PhysicalOperator::NamedGraphMatch;
+    let vector_count = match &query.entry {
+        QueryEntry::Candidates { request } => super::tql_candidates::estimate(request).references,
+        _ => mt.node_count(),
+    };
     let document_source = matches!(
         operator,
         PhysicalOperator::DocumentTextSearch
@@ -1469,23 +1530,25 @@ fn source_alternative<T: VectorType>(
             }) as f64
         } else if approximate {
             rows.max(1).ilog2() as f64 * mt.dim() as f64
-        } else if text_source {
+        } else if text_source || find.is_some() {
             rows as f64
         } else {
-            mt.node_count() as f64 * mt.dim().max(1) as f64
+            vector_count as f64 * mt.dim().max(1) as f64
         },
         estimated_rows: rows,
         temp_bytes: rows.saturating_mul(std::mem::size_of::<crate::query::pipeline::NodeRow>()),
-        vector_page_reads: if text_source || named_graph_source {
+        vector_page_reads: if text_source || named_graph_source || find.is_some() {
             0
         } else {
             pages(
-                mt.node_count()
+                vector_count
                     .saturating_mul(mt.dim())
                     .saturating_mul(std::mem::size_of::<T>()),
             )
         },
-        payload_page_reads: if document_source {
+        payload_page_reads: if find.is_some() {
+            pages(rows.saturating_mul(128))
+        } else if document_source {
             pages(mt.node_count().saturating_mul(128))
         } else {
             0
@@ -1609,6 +1672,7 @@ fn properties_for(alternative: &PhysicalAlternative) -> PhysicalProperties {
             PathProperty::Unavailable,
         ),
         PhysicalOperator::ExactVectorSearch
+        | PhysicalOperator::ExactCandidateSearch
         | PhysicalOperator::PelorusExactSearch
         | PhysicalOperator::ExactRerankHeap => (
             OrderingProperty::SimilarityDesc,

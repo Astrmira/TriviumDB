@@ -239,7 +239,7 @@
     "sdk/shared.rs": "a4ac73589805f2154b1528e20f2143fb26b66eaa3fd380dd499fa96f9668c6cf",
     "storage/artifacts.rs": "7ff15b1fe7d377ca65b6a105120f2d266fb0d1fd8cf9789d6ad3f3e5fed6dec8",
     "storage/compaction.rs": "85bd42cb8dd6ffc4ee384573f2c5d85ba8b8e126e6660270950abad9617ae295",
-    "storage/document_publications.rs": "aaa84354f8b6db152abb78c84d86e0592823f664989d126e24fe38969d357cb9",
+    "storage/document_publications.rs": "bd681253d33af9c48e2ad30c0a152a138450db20ebf4bec8afd876a2a11bffca",
     "storage/edit_receipts.rs": "6dc3eea23beea61f05a9eb2eba59f7f6f2bb6575816cc949a0390d830435a1bd",
     "storage/file_format/publication.rs": "815ffb5672c84a8641aba3954e23dbd4ac7b8d12bbd91569b0928255cb0b7342",
     "storage/file_format.rs": "85e5a1f33fbb58bca08f1750941f60be6480028e5fbb9006d9dc31dd8434b9d7",

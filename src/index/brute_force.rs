@@ -4,54 +4,20 @@
 //! 以及质量 ground truth。最终按 score 降序、NodeId 升序稳定排序，确保线程数不改结果。
 
 use crate::VectorType;
+use crate::index::exact::{Candidate, QueryScorer, insert_candidate};
 use crate::node::{NodeId, SearchHit};
 use rayon::prelude::*;
-use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-#[derive(Clone, Copy)]
-struct Candidate {
-    id: NodeId,
-    score: f32,
-}
-impl PartialEq for Candidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for Candidate {}
-impl PartialOrd for Candidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Candidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .score
-            .total_cmp(&self.score)
-            .then_with(|| self.id.cmp(&other.id))
-    }
-}
-fn retain_best(heap: &mut BinaryHeap<Candidate>, candidate: Candidate, k: usize) {
-    if heap.len() < k {
-        heap.push(candidate);
-    } else if heap.peek().is_some_and(|worst| candidate < *worst) {
-        heap.pop();
-        heap.push(candidate);
-    }
-}
 fn finish(heap: BinaryHeap<Candidate>) -> Vec<SearchHit> {
-    let mut hits = heap
+    heap.into_sorted_vec()
         .into_iter()
         .map(|c| SearchHit {
             id: c.id,
             score: c.score,
             payload: serde_json::Value::Null,
         })
-        .collect::<Vec<_>>();
-    hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-    hits
+        .collect()
 }
 
 /// 并行分片只保留各自的 Top-K，合并时继续使用同一 NodeId 同分规则。
@@ -136,6 +102,7 @@ pub(crate) fn search_segments_controlled<T: VectorType>(
     {
         return Ok(Vec::new());
     }
+    let scorer = QueryScorer::new(query);
     let heap = base
         .par_chunks(dim)
         .chain(delta.par_chunks(dim))
@@ -147,16 +114,16 @@ pub(crate) fn search_segments_controlled<T: VectorType>(
                 control.check()?;
             }
             if let Some(id) = id_filter_map(slot) {
-                let score = T::similarity(query, vector);
+                let score = scorer.score(vector);
                 if score.is_finite() && score >= min_score {
-                    retain_best(&mut heap, Candidate { id, score }, top_k);
+                    insert_candidate(&mut heap, Candidate { id, score }, top_k);
                 }
             }
             Ok(heap)
         })
         .try_reduce(BinaryHeap::new, |mut left, right| {
             for candidate in right {
-                retain_best(&mut left, candidate, top_k);
+                insert_candidate(&mut left, candidate, top_k);
             }
             Ok::<_, crate::TriviumError>(left)
         })?;

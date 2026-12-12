@@ -128,10 +128,14 @@ pub fn request<T: VectorType + Serialize + DeserializeOwned>(
     }
     let result = (|| {
         if is_write || matches!(header.operation.as_str(), "search_vector" | "search_hybrid") {
-            let value: serde_json::Value = crate::storage::payload_store::decode_envelope(
-                request_json.as_bytes(),
-                ENVELOPE_DEPTH,
-            )
+            let value: serde_json::Value = if is_write {
+                decode_document_write(request_json.as_bytes(), ENVELOPE_DEPTH)
+            } else {
+                crate::storage::payload_store::decode_envelope(
+                    request_json.as_bytes(),
+                    ENVELOPE_DEPTH,
+                )
+            }
             .map_err(|error| {
                 crate::document::invalid(
                     "request_json",
@@ -306,6 +310,52 @@ pub fn request<T: VectorType + Serialize + DeserializeOwned>(
     } else {
         result
     }
+}
+
+/// 在计算上传指纹前拒绝会被 serde_json 自动舍入的整数字面量。向量沿用各自 dtype 的边界。
+fn decode_document_write(
+    bytes: &[u8],
+    envelope_depth: usize,
+) -> serde_json::Result<serde_json::Value> {
+    let mut payload_depth = None;
+    crate::storage::payload_store::decode_checked_envelope(
+        bytes,
+        envelope_depth,
+        |depth, delimiter, token| {
+            if delimiter == b':' {
+                // 键可能包含 Unicode 转义，每个 ASCII 字符最多编码为六个字节。
+                if payload_depth.is_none()
+                    && (token == br#""payload""#
+                        || (token.len() <= 2 + 6 * "payload".len()
+                            && token.contains(&b'\\')
+                            && serde_json::from_slice::<String>(token)
+                                .is_ok_and(|key| key == "payload")))
+                {
+                    payload_depth = Some(depth);
+                }
+            } else if let Some(parent) = payload_depth {
+                // 最短的越界整数连同可选负号也有 20 字节。小数和指数交由浮点解码器处理。
+                if token.len() >= 20
+                    && matches!(token.first(), Some(b'-' | b'0'..=b'9'))
+                    && !token.iter().any(|b| matches!(b, b'.' | b'e' | b'E'))
+                    && !std::str::from_utf8(token)
+                        .ok()
+                        .and_then(|text| text.parse::<i128>().ok())
+                        .is_some_and(|value| {
+                            (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&value)
+                        })
+                {
+                    return Err(serde::de::Error::custom(
+                        "JSON 整数超出 i64/u64 范围 (JSON integer exceeds i64/u64 range)",
+                    ));
+                }
+                if depth == parent {
+                    payload_depth = None;
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn validate_vector<T: VectorType>(value: &serde_json::Value, field: &str) -> Result<()> {

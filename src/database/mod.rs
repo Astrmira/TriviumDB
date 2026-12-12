@@ -3055,6 +3055,40 @@ impl<T: VectorType + serde::Serialize + serde::de::DeserializeOwned> Database<T>
         crate::index::exact::search(&read_or_recover(&self.memtable), query_vector, top_k)
     }
 
+    /// 在给定节点中精确评分，只读取向量，按分数降序、节点 ID 升序返回。
+    pub fn search_candidates(
+        &self,
+        query: &[T],
+        ids: &[NodeId],
+        config: &crate::CandidateSearchConfig,
+    ) -> Result<Vec<crate::CandidateHit>> {
+        let _operation = self.enter_operation()?;
+        crate::index::exact::search_candidates_metered(
+            &read_or_recover(&self.memtable),
+            query,
+            ids,
+            config,
+            || Ok(()),
+        )
+    }
+
+    /// 先按业务组挑选最佳片段，再按分数降序、组 ID 升序返回前 K 组。
+    pub fn search_grouped_candidates(
+        &self,
+        query: &[T],
+        groups: &[crate::CandidateGroup],
+        config: &crate::CandidateSearchConfig,
+    ) -> Result<Vec<crate::GroupedCandidateHit>> {
+        let _operation = self.enter_operation()?;
+        crate::index::exact::search_grouped_candidates_metered(
+            &read_or_recover(&self.memtable),
+            query,
+            groups,
+            config,
+            || Ok(()),
+        )
+    }
+
     pub fn search_advanced(
         &self,
         query_vector: &[T],

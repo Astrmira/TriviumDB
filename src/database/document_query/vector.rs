@@ -230,18 +230,13 @@ fn exact<T: VectorType>(
     control: &mut Control<'_>,
 ) -> Result<Vec<(NodeId, f32)>> {
     let mut scores = BTreeMap::new();
+    let scorer = crate::index::exact::QueryScorer::new(recall.vector);
     for &id in eligible {
         control.score()?;
         let vector = mt.get_vector(id).ok_or_else(|| {
             stored_error("文档表示缺少向量 (Document representation has no vector)")
         })?;
-        insert(
-            &mut scores,
-            id,
-            T::similarity(recall.vector, vector),
-            query,
-            recall.options,
-        )?;
+        insert(&mut scores, id, scorer.score(vector), query, recall.options)?;
     }
     Ok(ranked(scores))
 }

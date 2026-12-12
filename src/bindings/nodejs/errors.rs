@@ -11,6 +11,8 @@ pub(crate) fn to_napi_error(env: Env, error: crate::error::TriviumError) -> napi
     {
         *field = match field.as_str() {
             "min_score" => "minScore",
+            "top_k" => "topK",
+            "max_candidates" => "maxCandidates",
             "request_id" => "requestId",
             "timeout_ms" => "timeoutMs",
             "teleport_alpha" => "teleportAlpha",

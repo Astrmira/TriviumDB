@@ -1,0 +1,32 @@
+{
+  "nodes": [
+    {"id": 1, "vector": [1, 0]},
+    {"id": 2, "vector": [3, 4]},
+    {"id": 3, "vector": [0, 1]},
+    {"id": 4, "vector": [-1, 0]},
+    {"id": 5, "vector": [1, 0]},
+    {"id": 6, "vector": [1, 0]}
+  ],
+  "query": [1, 0],
+  "ids": [4, 2, 3, 2, 999],
+  "groups": [
+    {"group_id": 70, "ids": [5, 1, 1]},
+    {"group_id": 20, "ids": [2, 1]},
+    {"group_id": 0, "ids": [4]},
+    {"group_id": 11, "ids": [3]},
+    {"group_id": 11, "ids": [2]},
+    {"group_id": 8, "ids": []},
+    {"group_id": 9, "ids": [999]}
+  ],
+  "expected": [
+    {"node_id": 2, "score": 0.6},
+    {"node_id": 3, "score": 0},
+    {"node_id": 4, "score": -1}
+  ],
+  "expected_groups": [
+    {"group_id": 20, "node_id": 1, "score": 1},
+    {"group_id": 70, "node_id": 1, "score": 1},
+    {"group_id": 11, "node_id": 2, "score": 0.6},
+    {"group_id": 0, "node_id": 4, "score": -1}
+  ]
+}

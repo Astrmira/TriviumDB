@@ -9,6 +9,7 @@ import shutil
 import tempfile
 
 import triviumdb
+from candidates import run_candidates
 from documents import run_documents
 from quiver_ssd import run_quiver_ssd
 from named_graphs import run_named_graphs
@@ -400,11 +401,34 @@ def run_search_boundaries(root: str) -> None:
         reopened.close()
 
 
+def check_native_results(db: triviumdb.TriviumDB) -> None:
+    node = db.get(1)
+    assert node is not None and node.vector == [1.0, 0.0]
+    hit, = db.search_exact([1.0, 0.0], 1)
+    assert hit.id == 1 and hit.score == 1.0
+    assert db.dtype == "f32"
+    for obj, field, value in [(db, "dtype", "f16"), (node, "vector", [0.0, 1.0]), (hit, "score", 0.0)]:
+        try:
+            setattr(obj, field, value)
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError(f"{type(obj).__name__}.{field} 必须为只读属性")
+    for cls in (triviumdb.Transaction, triviumdb.NodeView, triviumdb.SearchHit):
+        try:
+            cls()
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"{cls.__name__} 不能直接实例化")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="triviumdb-python-public-api-") as root:
         run_quiver_ssd(root)
         run_documents(root)
         run_named_graphs(root)
+        run_candidates(root)
         run_search_boundaries(root)
         run_lifecycle_contract(root)
         run_resource_contract(root)
@@ -429,6 +453,7 @@ def main() -> None:
         db.insert_with_id(1, [1.0, 0.0], {"kind": "a", "score": 1, "tenant": "t", "region": "r"})
         db.insert_with_id(2, [0.9, 0.1], {"kind": "b", "score": 2, "tenant": "t", "region": "r"})
         db.link(1, 2, "next", 1.0)
+        check_native_results(db)
 
         stages: list[str] = []
 

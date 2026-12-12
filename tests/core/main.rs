@@ -4,6 +4,7 @@
 mod artifact;
 
 mod boundary;
+mod candidates;
 mod cognitive_boundaries;
 mod console_editing;
 mod console_host;

@@ -1634,15 +1634,14 @@ impl PropertyIndexRegistry {
         )
     }
 
-    /// 无显式排序的分页取最小实体 ID；范围按键访问，堆只保留当前页所需候选。
-    pub(crate) fn range_ids_by_identity(
+    /// 范围候选仍需复核谓词，允许调用方按实际命中数逐步准入。
+    pub(crate) fn range_cursor(
         &self,
         field: &str,
         op: Ordering,
         inclusive: bool,
         value: &Value,
-        limit: usize,
-    ) -> Option<Vec<NodeId>> {
+    ) -> Option<impl Iterator<Item = NodeId> + '_> {
         if !exact_range_bound(value) {
             return None;
         }
@@ -1653,7 +1652,7 @@ impl PropertyIndexRegistry {
             .iter_values(false, Some((key.0, op, inclusive)))
             .flatten()
             .copied();
-        Some(smallest(ids, limit))
+        Some(ids)
     }
 
     pub(crate) fn has_exact_ordered_index(&self, field: &str) -> bool {

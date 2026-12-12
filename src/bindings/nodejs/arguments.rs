@@ -214,7 +214,7 @@ fn array_value<T>(
     )
 }
 
-fn array_items<T>(
+pub(super) fn array_items<T>(
     env: Env,
     value: JsUnknown,
     field: &str,

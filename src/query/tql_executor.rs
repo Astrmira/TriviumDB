@@ -5,6 +5,7 @@
 //! - FIND: 文档过滤扫描
 //! - SEARCH: 向量检索 + 图扩散（桥接到现有管线）
 //! - TEXT / DOCUMENTS: 文本或文档来源及其证据
+//! - CANDIDATES: 指定节点或分组的精确评分
 //! - GRAPH 前缀: 命名图与默认图的显式拓扑作用域
 //!
 //! DML 写操作通过 execute_tql_mutation() 生成 MutationOp 指令，
@@ -331,7 +332,9 @@ impl ExecutionContext {
         if self.graph.is_some()
             || matches!(
                 query.entry,
-                QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. }
+                QueryEntry::Documents { .. }
+                    | QueryEntry::Pelorus { .. }
+                    | QueryEntry::Candidates { .. }
             )
         {
             let bytes = workspaces.iter().fold(
@@ -675,6 +678,11 @@ fn execute_tql_context_inner<T: VectorType>(
             .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Entry))?;
     }
     if query.explain {
+        if !query.analyze
+            && let QueryEntry::Candidates { request } = &query.entry
+        {
+            let _source = prepare_candidates(request, memtable, &limits, &memory)?;
+        }
         // EXPLAIN 与执行共用候选规划及行数预算，不能另走忽略 LIMIT 的路径。
         let mut page_lease = None;
         let find_plan = if query.pipeline.is_empty()
@@ -721,23 +729,25 @@ fn execute_tql_context_inner<T: VectorType>(
                     |bytes| memory.temporary(bytes),
                 )?,
             })
+        } else if !query.analyze
+            && let QueryEntry::Find { filter } = &query.entry
+        {
+            Some(super::planner::try_plan_filter(
+                filter,
+                Some(usize::MAX),
+                memtable,
+                &mut page_lease,
+                |bytes| memory.temporary(bytes),
+            )?)
         } else {
             None
         };
         if query.analyze {
             let started = std::time::Instant::now();
-            let mut executable = query.clone();
-            executable.explain = false;
-            executable.analyze = false;
-            if uses_pipeline(&executable) {
-                let (returned, profile) = project_pipeline(
-                    &executable,
-                    memtable,
-                    &limits,
-                    &memory,
-                    true,
-                    returning::finish,
-                )?;
+            // 管线直接读取原查询，避免在候选预算准入前复制整份 ID 列表。
+            if uses_pipeline(query) {
+                let (returned, profile) =
+                    project_pipeline(query, memtable, &limits, &memory, true, returning::finish)?;
                 return Ok(generate_explain_plan(
                     query,
                     memtable,
@@ -750,6 +760,9 @@ fn execute_tql_context_inner<T: VectorType>(
                     &limits,
                 ));
             }
+            let mut executable = query.clone();
+            executable.explain = false;
+            executable.analyze = false;
             let rows = execute_tql_values_context(&executable, memtable, limits.clone())?;
             return Ok(generate_explain_plan(
                 query,
@@ -893,6 +906,7 @@ fn execute_binding_rows_inner<T: VectorType>(
             (rows, false)
         }
         QueryEntry::Search { .. }
+        | QueryEntry::Candidates { .. }
         | QueryEntry::Text { .. }
         | QueryEntry::Documents { .. }
         | QueryEntry::Pelorus { .. } => {
@@ -964,6 +978,7 @@ fn test_parallelism_budget() -> crate::query::parallel::QueryParallelismBudget {
 #[derive(Debug, Clone)]
 struct PipelineExecutionProfile {
     plan: crate::query::cascades::CascadesPlan,
+    find_plan: Option<NodeAccessPlan>,
     metrics: Vec<crate::query::pipeline::PipelineStageMetrics>,
     return_actuals: Option<serde_json::Value>,
 }
@@ -982,10 +997,30 @@ fn uses_pipeline(query: &TqlQuery) -> bool {
         || matches!(
             query.entry,
             QueryEntry::Search { .. }
+                | QueryEntry::Candidates { .. }
                 | QueryEntry::Text { .. }
                 | QueryEntry::Documents { .. }
                 | QueryEntry::Pelorus { .. }
         )
+}
+
+fn prepare_candidates<T: VectorType>(
+    request: &TqlJson,
+    mt: &MemTable<T>,
+    limits: &ExecutionContext,
+    memory: &QueryMemory,
+) -> crate::Result<(
+    super::tql_candidates::CandidateSource<T>,
+    Vec<serde_json::Number>,
+    super::tql_candidates::Estimate,
+)> {
+    super::tql_candidates::CandidateSource::parse(
+        request,
+        mt,
+        limits.graph.as_ref().map(|_| limits.graph(mt)),
+        |bytes| memory.retain(bytes),
+    )
+    .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Entry))
 }
 
 fn execute_pipeline_set<T: VectorType>(
@@ -996,6 +1031,15 @@ fn execute_pipeline_set<T: VectorType>(
 ) -> Result<PipelineSetResult, TriviumError> {
     limits.check_cancelled()?;
     requested_row_limit(query, requires_full_input(query, false), limits, mt)?;
+    let source_memory = QueryMemory::new(limits.memory_limit, mt);
+    let (mut candidate_source, candidate_vector, candidates) = match &query.entry {
+        QueryEntry::Candidates { request } => {
+            let (source, vector, estimate) =
+                prepare_candidates(request, mt, limits, &source_memory)?;
+            (Some(source), Some(vector), Some(estimate))
+        }
+        _ => (None, None, None),
+    };
     let document_request = match &query.entry {
         QueryEntry::Documents { request } => Some(
             crate::query::tql_documents::DocumentRequest::<T>::parse(request)?,
@@ -1023,6 +1067,7 @@ fn execute_pipeline_set<T: VectorType>(
     };
     let source_vector = match &query.entry {
         QueryEntry::Search { vector, .. } => Some(vector.as_slice()),
+        QueryEntry::Candidates { .. } => candidate_vector.as_deref(),
         QueryEntry::Pelorus { .. } => pelorus_source
             .as_ref()
             .map(|source| source.vector_literals.as_slice()),
@@ -1034,12 +1079,42 @@ fn execute_pipeline_set<T: VectorType>(
     let shorthand_search =
         query.pipeline.is_empty() && matches!(query.entry, QueryEntry::Search { .. });
     let search_filter = shorthand_search_filter(query);
+    // 投影、过滤与聚合均可位于最终分页之前，入口不能按返回页大小裁剪候选。
+    let mut page_lease = None;
+    let mut find_plan = match &query.entry {
+        QueryEntry::Find { filter } => Some(
+            super::planner::try_plan_filter(
+                filter,
+                Some(usize::MAX),
+                mt,
+                &mut page_lease,
+                |bytes| source_memory.temporary(bytes),
+            )
+            .map_err(|error| limits.error(error, QueryErrorStage::Plan, SourceSelector::Entry))?,
+        ),
+        _ => None,
+    };
+    let candidate_bytes = find_plan.as_ref().map_or_else(
+        || candidates.as_ref().map_or(0, |plan| plan.decode_bytes),
+        |plan| {
+            plan.candidates
+                .capacity()
+                .saturating_mul(size_of::<NodeId>())
+        },
+    );
+    // 候选页在管线执行期间仍由入口持有，不能再次将其额度分给节点行。
+    let row_memory = if limits.memory_limit == 0 {
+        0
+    } else {
+        limits.memory_limit.saturating_sub(candidate_bytes).max(1)
+    };
     let plan = crate::query::cascades::optimize_pipeline_scoped(
         query,
         mt,
         crate::query::cascades::OptimizerBudget::default(),
         profile,
         limits.graph.as_ref().map(|graph| &graph.stats),
+        find_plan.as_ref(),
     );
     let mut operators: Vec<Box<dyn crate::query::pipeline::PipelineOperator<T>>> =
         (|| -> Result<Vec<Box<dyn crate::query::pipeline::PipelineOperator<T>>>, TriviumError> {
@@ -1094,6 +1169,9 @@ fn execute_pipeline_set<T: VectorType>(
                     ) => {
                         crate::query::pipeline::lower_search_entry(vector, *top_k, expand.as_ref())?
                     }
+                    (QueryEntry::Candidates { .. }, _) => {
+                        vec![Box::new(candidate_source.take().expect("已解析候选来源"))]
+                    }
                     (QueryEntry::Documents { request }, _) => {
                         vec![Box::new(crate::query::tql_documents::DocumentSource {
                             request: crate::query::tql_documents::DocumentRequest::<T>::parse(
@@ -1146,52 +1224,25 @@ fn execute_pipeline_set<T: VectorType>(
                             limits: source_limits,
                         })]
                     }
-                    (
-                        QueryEntry::Find {
-                            filter: crate::filter::Filter::Eq(field, value),
-                        },
-                        Some(crate::query::cascades::PhysicalOperator::PropertyHashLookup),
-                    ) => vec![Box::new(crate::query::pipeline::PropertyLookup {
-                        field: field.clone(),
-                        value: value.clone(),
-                    })],
-                    (
-                        QueryEntry::Find { filter },
-                        Some(crate::query::cascades::PhysicalOperator::NodeScan),
-                    ) => {
-                        record_scan_advice(limits.query_control.as_ref(), &AccessPath::FullNodeScan, Some(filter), false, mt);
-                        vec![Box::new(crate::query::pipeline::FilteredNodeScanSource {
-                            filter: filter.clone(),
-                        })]
-                    }
-                    _ => {
-                        let mut source_query = query.clone();
-                        source_query.pipeline.clear();
-                        source_query.predicate = None;
-                        source_query.rank = None;
-                        source_query.order_by.clear();
-                        source_query.limit = None;
-                        source_query.offset = None;
-                        source_query.returns = ReturnClause::All;
-                        let ids = execute_tql_context(
-                            &source_query,
-                            mt,
-                            ExecutionContext {
-                                graph: limits.graph.clone(),
-                                source: limits.source.clone(),
-                                focus: Some(SourceSelector::Entry),
-                                limits: TqlLimits {
-                                    max_query_rows: Some(0),
-                                    memory_limit: limits.memory_limit,
-                                    query_control: limits.query_control.clone(),
-                                    ..Default::default()
+                    (QueryEntry::Find { filter }, _) => {
+                        let source = find_plan.as_mut().ok_or_else(|| TriviumError::QueryExecution(
+                            "FIND 入口缺少访问计划 (Missing FIND source access plan)".into()
+                        ))?;
+                        record_scan_advice(limits.query_control.as_ref(), &source.access_path, Some(filter), false, mt);
+                        if matches!(source.access_path, AccessPath::FullNodeScan | AccessPath::ColdPayloadScan) {
+                            vec![Box::new(crate::query::pipeline::FilteredNodeScanSource {
+                                filter: filter.clone(),
+                            })]
+                        } else {
+                            vec![Box::new(crate::query::pipeline::IndexedFindSource {
+                                plan: NodeAccessPlan {
+                                    candidates: std::mem::take(&mut source.candidates),
+                                    access_path: source.access_path.clone(),
+                                    estimated_rows: source.estimated_rows,
                                 },
-                            },
-                        )?
-                        .into_iter()
-                        .flat_map(|row| row.into_values().map(|node| node.id))
-                        .collect();
-                        vec![Box::new(crate::query::pipeline::NodeIdsSource { ids })]
+                                filter: filter.clone(),
+                            })]
+                        }
                     }
                 },
             )
@@ -1202,6 +1253,9 @@ fn execute_pipeline_set<T: VectorType>(
     let mut columns = std::collections::BTreeSet::<String>::from(["_".into()]);
     if matches!(query.entry, QueryEntry::Documents { .. }) {
         columns.insert("document".into());
+    }
+    if let QueryEntry::Candidates { request } = &query.entry {
+        columns = super::tql_candidates::columns(request).collect();
     }
     if let QueryEntry::Match { pattern } | QueryEntry::OptionalMatch { pattern } = &query.entry {
         if let Some(var) = pattern.nodes.first().and_then(|node| node.var.clone()) {
@@ -1217,12 +1271,15 @@ fn execute_pipeline_set<T: VectorType>(
             .map(|stage| &stage.operator)
     };
     let mut operator_origins = vec![limits.origin(SourceSelector::Entry); operators.len()];
-    if shorthand_search || (pelorus_source.is_some() && query.pipeline.is_empty()) {
+    if shorthand_search
+        || ((pelorus_source.is_some() || candidates.is_some()) && query.pipeline.is_empty())
+    {
         if search_filter.is_none()
             && let Some(predicate) = &query.predicate
         {
             operators.push(Box::new(PipelinePredicateFilter {
                 predicate: predicate.clone(),
+                default_node: Some("_".into()),
             }));
             operator_origins.push(limits.origin(SourceSelector::Predicate));
         }
@@ -1329,7 +1386,7 @@ fn execute_pipeline_set<T: VectorType>(
                         }));
                     } else {
                         operators.push(Box::new(expand));
-                        if !disable_fusion && plan.exact_rerank_after.contains(&stage_index) {
+                        if plan.exact_rerank_after.contains(&stage_index) {
                             let vector = source_vector.ok_or_else(|| {
                             TriviumError::QueryExecution(
                                 "当前管线没有查询向量，不能计算 similarity() (Pipeline has no query vector for similarity())".into(),
@@ -1702,7 +1759,10 @@ fn execute_pipeline_set<T: VectorType>(
                             }
                         }
                     }
-                    operators.push(Box::new(PipelinePredicateFilter { predicate }));
+                    operators.push(Box::new(PipelinePredicateFilter {
+                        predicate,
+                        default_node: binding_scope.default_node.map(str::to_owned),
+                    }));
                 }
                 PipelineStage::Rank(rank) => {
                     // 与前一个 EXPAND 相邻时，已由 ExpandExactRerank 安全融合并执行，避免重复重排。
@@ -1735,6 +1795,10 @@ fn execute_pipeline_set<T: VectorType>(
                 columns.insert(current_name.clone());
                 operators.push(Box::new(TqlOutputBinding {
                     inner,
+                    ranked: !disable_fusion && matches!(
+                        physical_stage(stage_index),
+                        Some(crate::query::cascades::PhysicalOperator::ExpandExactRerank)
+                    ),
                     set_operation: matches!(stage, PipelineStage::SetCombine(_)),
                     per_node: matches!(stage, PipelineStage::GraphAlgorithm(graph) if graph.algorithm != GraphAlgorithmKind::SaPpr),
                     name: current_name.clone(),
@@ -1778,17 +1842,18 @@ fn execute_pipeline_set<T: VectorType>(
     let mut context = crate::query::pipeline::PipelineContext::with_profile(
         mt,
         crate::query::pipeline::PipelineBudget {
-            max_nodes: MAX_BUDGET.min(memory_row_cap(limits.memory_limit, mt)),
+            max_nodes: MAX_BUDGET.min(memory_row_cap(row_memory, mt)),
             max_node_set_bytes: MAX_BUDGET
                 .saturating_mul(std::mem::size_of::<crate::query::pipeline::NodeRow>())
-                .min(if limits.memory_limit == 0 {
+                .min(if row_memory == 0 {
                     usize::MAX
                 } else {
-                    limits.memory_limit
+                    row_memory
                 }),
             max_vector_read_bytes: mt
                 .node_count()
                 .max(document_vector_budget)
+                .max(candidates.as_ref().map_or(0, |source| source.references))
                 .saturating_mul(mt.dim())
                 .saturating_mul(std::mem::size_of::<T>())
                 .saturating_mul(
@@ -1798,7 +1863,8 @@ fn execute_pipeline_set<T: VectorType>(
                         .saturating_add(1)
                         .saturating_add(usize::from(pelorus_source.is_some()))
                         .saturating_add(usize::from(
-                            pelorus_source.is_some() && query.rank.is_some(),
+                            (pelorus_source.is_some() || candidates.is_some())
+                                && query.rank.is_some(),
                         )),
                 ),
             traversal: crate::graph::budget::TraversalBudget {
@@ -1820,10 +1886,10 @@ fn execute_pipeline_set<T: VectorType>(
         profile,
     );
     context.query_control = limits.query_control.clone();
-    context.workspace_limit = limits.memory_limit;
+    context.workspace_limit = row_memory;
     context.database_memory_limit = if matches!(
         query.entry,
-        QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. }
+        QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. } | QueryEntry::Candidates { .. }
     ) || limits.graph.is_some()
     {
         limits.memory_limit
@@ -1843,6 +1909,7 @@ fn execute_pipeline_set<T: VectorType>(
     limits.check_cancelled()?;
     let execution_profile = profile.then_some(PipelineExecutionProfile {
         plan,
+        find_plan,
         metrics: context.metrics,
         return_actuals: None,
     });
@@ -2900,17 +2967,16 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlScopeProj
     }
     fn apply(
         &self,
-        input: crate::query::pipeline::NodeSet,
+        mut input: crate::query::pipeline::NodeSet,
         context: &mut crate::query::pipeline::PipelineContext<'_, T>,
     ) -> Result<crate::query::pipeline::NodeSet, TriviumError> {
-        let mut rows = Vec::with_capacity(input.len());
-        for mut row in input.into_rows() {
+        for row in input.rows_mut() {
             // 同一 WITH 的所有右值读取进入阶段时的环境，再同时安装新作用域。
             let mut values = BTreeMap::new();
             for item in &self.projection.items {
-                let (value, source) = projected_value(&item.expr, &row, context.memtable);
+                let (value, source) = projected_value(&item.expr, row, context.memtable);
                 if let Some(source) = source {
-                    BoundMetric::copy_all(&row, source, &item.alias, &mut values);
+                    BoundMetric::copy_all(row, source, &item.alias, &mut values);
                 }
                 values.insert(item.alias.clone(), value);
             }
@@ -2925,20 +2991,18 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlScopeProj
                 if let Some(RuntimeValue::Node(id)) = values.get(primary) {
                     row.id = *id;
                 }
-                activate_projected_metrics(&mut row, primary, &values);
+                activate_projected_metrics(row, primary, &values);
                 BoundMetric::clear_snapshot(primary, &mut values);
                 values.insert(CURRENT_BINDING.into(), RuntimeValue::Str(primary.clone()));
             }
             row.bindings = Some(Arc::new(values));
-            rows.push(row);
         }
-        let output = crate::query::pipeline::NodeSet::from_rows(rows);
-        if output.estimated_bytes() > context.budget.max_node_set_bytes {
+        if input.estimated_bytes() > context.budget.max_node_set_bytes {
             return Err(TriviumError::QueryExecution(
                 "WITH 投影超过内存预算 (WITH projection exceeds memory budget)".into(),
             ));
         }
-        Ok(output)
+        Ok(input)
     }
 }
 
@@ -2978,7 +3042,7 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlBoundRank
                 })
             }
         };
-        self.rank.apply_by(
+        let mut ranked = self.rank.apply_by(
             input,
             context,
             target,
@@ -3000,7 +3064,9 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlBoundRank
                     .then_with(|| left.id.cmp(&right.id))
                     .then_with(|| crate::query::pipeline::compare_bindings(left, right))
             },
-        )
+        )?;
+        ranked.mark_ranked();
+        Ok(ranked)
     }
 }
 
@@ -3027,6 +3093,7 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlBoundNode
 }
 
 struct TqlOutputBinding<T: VectorType> {
+    ranked: bool,
     set_operation: bool,
     per_node: bool,
     inner: Box<dyn crate::query::pipeline::PipelineOperator<T>>,
@@ -3112,7 +3179,12 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlOutputBin
                 rows.push(row);
             }
         }
-        Ok(crate::query::pipeline::NodeSet::from_rows(rows))
+        let mut output = crate::query::pipeline::NodeSet::from_rows(rows);
+        if self.ranked {
+            // 融合排名与独立排名一样，后续投影即使丢弃评分列也要保留行序。
+            output.mark_ranked();
+        }
+        Ok(output)
     }
 }
 
@@ -3177,6 +3249,7 @@ fn property_index_strategy(
 
 struct PipelinePredicateFilter {
     predicate: Predicate,
+    default_node: Option<String>,
 }
 
 fn numeric_equality_keys(value: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -3225,20 +3298,19 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for TqlNumericIn
 
     fn apply(
         &self,
-        input: crate::query::pipeline::NodeSet,
+        mut input: crate::query::pipeline::NodeSet,
         context: &mut crate::query::pipeline::PipelineContext<'_, T>,
     ) -> Result<crate::query::pipeline::NodeSet, TriviumError> {
-        let mut rows = input.into_rows();
         for (field, value) in &self.equalities {
             let postings: Option<Vec<_>> = numeric_equality_keys(value)
                 .iter()
                 .map(|key| context.memtable.property_posting(field, key))
                 .collect();
             if let Some(postings) = postings {
-                rows.retain(|row| postings.iter().any(|posting| posting.contains(row.id)));
+                input.retain_rows(|row| postings.iter().any(|posting| posting.contains(row.id)));
             }
         }
-        Ok(crate::query::pipeline::NodeSet::from_rows(rows))
+        Ok(input)
     }
 }
 
@@ -3255,12 +3327,14 @@ impl<T: VectorType> crate::query::pipeline::PipelineOperator<T> for PipelinePred
         mut input: crate::query::pipeline::NodeSet,
         context: &mut crate::query::pipeline::PipelineContext<'_, T>,
     ) -> Result<crate::query::pipeline::NodeSet, TriviumError> {
-        let rows = input
-            .into_rows()
-            .into_iter()
-            .filter(|row| eval_pipeline_row_predicate(&self.predicate, row, context.memtable))
-            .collect::<Vec<_>>();
-        input = crate::query::pipeline::NodeSet::from_rows(rows);
+        input.retain_rows(|row| {
+            eval_pipeline_row_predicate(
+                &self.predicate,
+                row,
+                context.memtable,
+                self.default_node.as_deref(),
+            )
+        });
         Ok(input)
     }
 }
@@ -3367,6 +3441,7 @@ fn eval_pipeline_row_predicate<T: VectorType>(
     predicate: &Predicate,
     row: &crate::query::pipeline::NodeRow,
     mt: &MemTable<T>,
+    default_node: Option<&str>,
 ) -> bool {
     match predicate {
         Predicate::Compare { left, op, right } => compare_runtime(
@@ -3375,7 +3450,9 @@ fn eval_pipeline_row_predicate<T: VectorType>(
             &eval_pipeline_row_expr(right, row, mt),
         ),
         Predicate::DocFilter { var, filter } => {
-            let name = var.as_deref().unwrap_or_else(|| current_binding(row));
+            let Some(name) = var.as_deref().or(default_node) else {
+                return false;
+            };
             let implicit = RuntimeValue::Node(row.id);
             let bound = match row.bindings.as_deref() {
                 Some(values) => values.get(name),
@@ -3392,14 +3469,14 @@ fn eval_pipeline_row_predicate<T: VectorType>(
             }
         }
         Predicate::And(left, right) => {
-            eval_pipeline_row_predicate(left, row, mt)
-                && eval_pipeline_row_predicate(right, row, mt)
+            eval_pipeline_row_predicate(left, row, mt, default_node)
+                && eval_pipeline_row_predicate(right, row, mt, default_node)
         }
         Predicate::Or(left, right) => {
-            eval_pipeline_row_predicate(left, row, mt)
-                || eval_pipeline_row_predicate(right, row, mt)
+            eval_pipeline_row_predicate(left, row, mt, default_node)
+                || eval_pipeline_row_predicate(right, row, mt, default_node)
         }
-        Predicate::Not(inner) => !eval_pipeline_row_predicate(inner, row, mt),
+        Predicate::Not(inner) => !eval_pipeline_row_predicate(inner, row, mt, default_node),
     }
 }
 
@@ -3541,6 +3618,7 @@ impl<T: VectorType, R> RankAnchors<'_, T, R> {
         let mut ranked = BTreeMap::new();
         #[cfg(feature = "test-hooks")]
         crate::test_hooks::hit(crate::test_hooks::ConcurrencyPoint::GraphFirstScore);
+        let scorer = crate::index::exact::QueryScorer::new(&self.query_vector);
         for (anchor_id, (_, row)) in self.canonical {
             limits.check_cancelled().map_err(rank_error)?;
             let vector = mt
@@ -3551,7 +3629,7 @@ impl<T: VectorType, R> RankAnchors<'_, T, R> {
                     ))
                 })
                 .map_err(rank_error)?;
-            let score = T::similarity(&self.query_vector, vector);
+            let score = scorer.score(vector);
             if score.is_finite() {
                 let candidate = crate::index::exact::Candidate {
                     score,
@@ -4287,7 +4365,7 @@ fn lit_to_runtime(lit: &TqlLiteral) -> RuntimeValue {
     }
 }
 
-fn runtime_u64(value: u64) -> RuntimeValue {
+pub(super) fn runtime_u64(value: u64) -> RuntimeValue {
     i64::try_from(value).map_or(RuntimeValue::UInt(value), RuntimeValue::Int)
 }
 
@@ -4679,7 +4757,7 @@ fn generate_explain_plan<T: VectorType>(
     query: &TqlQuery,
     mt: &MemTable<T>,
     actual: Option<(usize, f64, Option<PipelineExecutionProfile>)>,
-    find_plan: Option<NodeAccessPlan>,
+    mut find_plan: Option<NodeAccessPlan>,
     limits: &ExecutionContext,
 ) -> TqlResult<T> {
     let mut plan = serde_json::Map::new();
@@ -4707,6 +4785,10 @@ fn generate_explain_plan<T: VectorType>(
     // 入口类型
     let (entry_type, entry_detail) = match &query.entry {
         QueryEntry::Pelorus { .. } => ("SEARCH PELORUS".to_owned(), "Poincaré".to_owned()),
+        QueryEntry::Candidates { .. } => (
+            "CANDIDATES".to_owned(),
+            "指定候选精确评分 (Exact candidate search)".to_owned(),
+        ),
         QueryEntry::Documents { .. } => (
             "DOCUMENTS".to_owned(),
             "文档分组与来源证据 (Document groups and source evidence)".to_owned(),
@@ -4737,10 +4819,15 @@ fn generate_explain_plan<T: VectorType>(
     plan.insert("detail".into(), serde_json::json!(entry_detail));
 
     let search_filter = shorthand_search_filter(query);
+    let executed = actual.as_ref().and_then(|(_, _, profile)| profile.as_ref());
     let (access_path, estimated_rows, reversed) = match &query.entry {
         QueryEntry::Find { filter } => {
-            let planned =
-                find_plan.unwrap_or_else(|| plan_filter_with_limit(filter, Some(usize::MAX), mt));
+            let planned = executed
+                .and_then(|profile| profile.find_plan.as_ref())
+                .unwrap_or_else(|| {
+                    find_plan
+                        .get_or_insert_with(|| plan_filter_with_limit(filter, Some(usize::MAX), mt))
+                });
             record_scan_advice(
                 limits.query_control.as_ref(),
                 &planned.access_path,
@@ -4748,7 +4835,7 @@ fn generate_explain_plan<T: VectorType>(
                 false,
                 mt,
             );
-            (planned.access_path, planned.estimated_rows, false)
+            (planned.access_path.clone(), planned.estimated_rows, false)
         }
         QueryEntry::Match { pattern } => {
             let planned = scoped_match_plan(query, pattern, mt, false, limits);
@@ -4769,6 +4856,16 @@ fn generate_explain_plan<T: VectorType>(
                 (planned.access_path, planned.estimated_rows, false)
             },
         ),
+        QueryEntry::Candidates { request } => {
+            let estimate = super::tql_candidates::estimate(request);
+            (
+                AccessPath::Candidates {
+                    grouped: estimate.grouped,
+                },
+                estimate.rows,
+                false,
+            )
+        }
         QueryEntry::Text { .. } | QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. } => {
             (AccessPath::FullNodeScan, mt.node_count(), false)
         }
@@ -4778,6 +4875,7 @@ fn generate_explain_plan<T: VectorType>(
         serde_json::to_value(&access_path).unwrap_or(serde_json::Value::Null),
     );
     let strategy = match &access_path {
+        AccessPath::Candidates { grouped } => format!("exact_candidate_search (grouped={grouped})"),
         AccessPath::NamedGraphMembers { graph_ids } => {
             format!("named_graph_members ({})", graph_ids.join(", "))
         }
@@ -4811,16 +4909,25 @@ fn generate_explain_plan<T: VectorType>(
     if !query.pipeline.is_empty()
         || matches!(
             query.entry,
-            QueryEntry::Documents { .. } | QueryEntry::Pelorus { .. }
+            QueryEntry::Documents { .. }
+                | QueryEntry::Pelorus { .. }
+                | QueryEntry::Candidates { .. }
         )
     {
-        let cascades = crate::query::cascades::optimize_pipeline_scoped(
-            query,
-            mt,
-            crate::query::cascades::OptimizerBudget::default(),
-            false,
-            limits.graph.as_ref().map(|graph| &graph.stats),
-        );
+        let planned;
+        let cascades = if let Some(profile) = executed {
+            &profile.plan
+        } else {
+            planned = crate::query::cascades::optimize_pipeline_scoped(
+                query,
+                mt,
+                crate::query::cascades::OptimizerBudget::default(),
+                false,
+                limits.graph.as_ref().map(|graph| &graph.stats),
+                find_plan.as_ref(),
+            );
+            &planned
+        };
         plan.insert("optimizer".into(), serde_json::json!("cascades_memo"));
         plan.insert(
             "optimizer_status".into(),
@@ -5207,6 +5314,9 @@ pub fn result_columns(query: &TqlQuery) -> Vec<String> {
         columns.insert("_".into());
         if matches!(query.entry, QueryEntry::Documents { .. }) {
             columns.insert("document".into());
+        }
+        if let QueryEntry::Candidates { request } = &query.entry {
+            columns = super::tql_candidates::columns(request).collect();
         }
     }
     for stage in &query.pipeline {
